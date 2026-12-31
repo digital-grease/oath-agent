@@ -65,7 +65,7 @@ use seccompiler::{
     SeccompRule, TargetArch, sock_filter,
 };
 
-use super::{SYSCALL_FILTER, SandboxRefusal};
+use super::{BROWSER_FILTER, SYSCALL_FILTER, SandboxRefusal};
 
 /// `struct seccomp_data`'s offsets: the call's number, then its architecture
 /// (`include/uapi/linux/seccomp.h`).
@@ -130,6 +130,11 @@ pub enum DenyClass {
     Mounts,
     /// `unshare`, `setns`, and `clone` with any namespace flag.
     Namespaces,
+    /// The same but for what a browser confines each of its pages by: `setns`,
+    /// and `unshare` and `clone` with the flag of any namespace but a user's, a
+    /// process's and a network's. In a browser's filter in place of
+    /// [`Self::Namespaces`], and in no other.
+    OtherNamespaces,
     /// The kernel keyring calls.
     Keyrings,
     /// `bpf`, `perf_event_open` and `userfaultfd`.
@@ -148,6 +153,22 @@ pub enum DenyClass {
 }
 
 impl DenyClass {
+    /// Every class the `BROWSER` filter denies: the default's, but that a
+    /// browser may make the namespaces it confines each page in.
+    pub const OF_A_BROWSER: &'static [Self] = &[
+        Self::ModulesAndKexec,
+        Self::HostAdministration,
+        Self::Mounts,
+        Self::OtherNamespaces,
+        Self::Keyrings,
+        Self::KernelInterfaces,
+        Self::IoUring,
+        Self::FileHandles,
+        Self::TerminalInjection,
+        Self::Personality,
+        Self::SocketFamilies,
+    ];
+
     /// Every class the `DEFAULT` filter denies, order.
     pub const ALL: &'static [Self] = &[
         Self::ModulesAndKexec,
@@ -171,6 +192,7 @@ impl DenyClass {
             Self::HostAdministration => "host administration",
             Self::Mounts => "mounts",
             Self::Namespaces => "namespaces",
+            Self::OtherNamespaces => "other namespaces",
             Self::Keyrings => "keyrings",
             Self::KernelInterfaces => "kernel interfaces",
             Self::IoUring => "io_uring",
@@ -212,6 +234,14 @@ impl DenyClass {
                  would make or join any namespace, so a gap in that is not the only \
                  guard. `clone` is denied only with a namespace flag, so a thread or a \
                  fork still works."
+            }
+            Self::OtherNamespaces => {
+                "A browser is its pages' own sandbox: it runs each where nothing is \
+                 to be seen or reached, in a user, a process and a network namespace it \
+                 makes, and a page that gets the better of it is still held by that. \
+                 Refused them it would run its pages without. Its pages' own processes \
+                 are denied them by a filter of its own. No mount can follow from one, \
+                 since the mount calls are denied, and the rest it has no use for."
             }
             Self::Keyrings => {
                 "The kernel's keyrings are the user's and the session's, not the \
@@ -306,20 +336,36 @@ impl DenyClass {
                 SYS_OPEN_TREE_ATTR,
                 libc::SYS_mount_setattr,
             ]),
-            Self::Namespaces => {
-                let mut calls: Vec<(i64, Vec<SeccompRule>)> =
-                    always(&[libc::SYS_unshare, libc::SYS_setns]);
-                // One rule a flag: any one set is enough to deny. Not
-                // `CLONE_NEWTIME`, whose bit `clone` reads as part of the
-                // child's exit signal; `clone` cannot ask for it.
-                let flags = NAMESPACE_FLAGS
-                    .iter()
-                    .map(|&flag| {
-                        SeccompRule::new(vec![word(0, SeccompCmpOp::MaskedEq(flag), flag)?])
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
-                calls.push((libc::SYS_clone, flags));
-                calls
+            Self::Namespaces | Self::OtherNamespaces => {
+                // One rule a flag: any one set is enough to deny.
+                let any_of = |flags: &[u64]| {
+                    flags
+                        .iter()
+                        .map(|&flag| {
+                            SeccompRule::new(vec![word(0, SeccompCmpOp::MaskedEq(flag), flag)?])
+                        })
+                        .collect::<Result<Vec<_>, _>>()
+                };
+                if self == Self::Namespaces {
+                    let mut calls: Vec<(i64, Vec<SeccompRule>)> =
+                        always(&[libc::SYS_unshare, libc::SYS_setns]);
+                    // Not `CLONE_NEWTIME`, whose bit `clone` reads as part of the
+                    // child's exit signal; `clone` cannot ask for it.
+                    calls.push((libc::SYS_clone, any_of(NAMESPACE_FLAGS)?));
+                    calls
+                } else {
+                    let others: Vec<u64> = NAMESPACE_FLAGS
+                        .iter()
+                        .copied()
+                        .filter(|flag| !A_BROWSERS_NAMESPACES.contains(flag))
+                        .collect();
+                    let mut calls: Vec<(i64, Vec<SeccompRule>)> = always(&[libc::SYS_setns]);
+                    calls.push((libc::SYS_clone, any_of(&others)?));
+                    // `unshare` can ask for a clock's.
+                    let with_time: Vec<u64> = others.into_iter().chain([CLONE_NEWTIME]).collect();
+                    calls.push((libc::SYS_unshare, any_of(&with_time)?));
+                    calls
+                }
             }
             Self::Keyrings => always(&[libc::SYS_add_key, libc::SYS_request_key, libc::SYS_keyctl]),
             Self::KernelInterfaces => always(&[
@@ -378,6 +424,16 @@ const NAMESPACE_FLAGS: &[u64] = &[
     libc::CLONE_NEWPID as u64,
     libc::CLONE_NEWNET as u64,
 ];
+
+/// Those a browser confines each page by.
+const A_BROWSERS_NAMESPACES: &[u64] = &[
+    libc::CLONE_NEWUSER as u64,
+    libc::CLONE_NEWPID as u64,
+    libc::CLONE_NEWNET as u64,
+];
+
+/// `CLONE_NEWTIME`, which `unshare` takes.
+const CLONE_NEWTIME: u64 = 0x80;
 
 /// The socket families a sandboxed process may open.
 const ALLOWED_SOCKET_FAMILIES: &[u64] = &[
@@ -476,13 +532,14 @@ impl SyscallFilterProgram {
 /// Returns [`FilterUnavailable`] for a version this build has no program
 /// for, or a host of another architecture.
 pub fn program(filter: SyscallFilter) -> Result<SyscallFilterProgram, FilterUnavailable> {
-    if filter != SYSCALL_FILTER {
-        return Err(FilterUnavailable::UnknownVersion {
-            name: filter.name,
-            version: filter.version,
-        });
-    }
-    compile(DenyClass::ALL, libc::EPERM.unsigned_abs())
+    let classes = match filter {
+        SYSCALL_FILTER => DenyClass::ALL,
+        BROWSER_FILTER => DenyClass::OF_A_BROWSER,
+        SyscallFilter { name, version } => {
+            return Err(FilterUnavailable::UnknownVersion { name, version });
+        }
+    };
+    compile(classes, libc::EPERM.unsigned_abs())
 }
 
 /// The program the sandbox `spec` describes is to run under.
@@ -739,6 +796,7 @@ mod tests {
         // A version this build does not know is refused, not launched under the
         // nearest one it does.
         assert!(program(SYSCALL_FILTER).is_ok());
+        assert!(program(BROWSER_FILTER).is_ok());
         for version in [0, 2, u32::MAX] {
             assert_eq!(
                 program(SyscallFilter {

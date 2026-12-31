@@ -222,6 +222,8 @@ exactly what `oath uninstall` removes.
 - [Your editor](guide/editor.md): Neovim through ACP, and Fresh.
 - [Searching the web](guide/web-search.md): who searches for your agents, what
   you are asked, and what each costs.
+- [A browser for your agents](guide/browser.md): what they do in it, what
+  you are asked, and what a page may do.
 - [Agent programs as workers](guide/agent-programs.md): giving tasks to
   Antigravity, on the plan you have, or to any other agent you run.
 - [The sandbox](guide/sandbox.md): what an agent's commands can see, your

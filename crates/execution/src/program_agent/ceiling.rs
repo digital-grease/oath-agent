@@ -15,13 +15,16 @@
 use oath_core::agent::{CapabilityCeiling, EpistemicRole};
 use oath_core::capability::DelegationPolicy;
 
-/// What one that only reads may hold.
+/// What one that only reads may hold: a site is asked for by the browser it reads pages in.
 const READING: &[&str] = &[
     "filesystem.read",
     "artifact.read",
     "memory.read",
     "history.read",
     "web.search",
+    "browser.read",
+    "network.connect",
+    "network.lan",
     "integration.skill.read",
     "integration.mcp.read",
     "integration.program.search",
@@ -32,7 +35,7 @@ const RUNNING: &[&str] = &[
     "process.exec",
     "process.spawn_background",
     "process.signal",
-    "network.connect",
+    "browser.act",
     "secrets.use",
 ];
 

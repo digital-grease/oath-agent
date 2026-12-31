@@ -216,3 +216,104 @@ fn a_secret_read_since_asks_again_whatever_was_allowed() {
     reads_a_secret(&w, w.task_id);
     assert_eq!(decide(&w, &tavily), AuthorizationDecision::ApprovalRequired);
 }
+
+// An answer covers what was so of its task when it was asked for and nothing that came after,
+// whichever came first: a secret read after private data was, or private data after a secret.
+#[test]
+fn an_answer_covers_nothing_that_came_about_after_it_was_asked_for() {
+    for private_first in [true, false] {
+        let w = World::new();
+        let mail = crate::private_data_taint::integration(
+            &w,
+            "mail",
+            oath_core::extension::ExtensionSource::User,
+            Some(oath_core::extension::DataClass::Private),
+        );
+        let tavily = search(&w, "tavily");
+        let comes = |private: bool| {
+            if private {
+                crate::private_data_taint::taint(&w, w.task_id, mail);
+            } else {
+                reads_a_secret(&w, w.task_id);
+            }
+        };
+        comes(private_first);
+        answered(&w, &tavily, ApprovalResolution::AllowedTask).unwrap();
+        assert!(matches!(
+            decide(&w, &tavily),
+            AuthorizationDecision::Authorized { .. }
+        ));
+        comes(!private_first);
+        assert_eq!(decide(&w, &tavily), AuthorizationDecision::ApprovalRequired);
+        let asked = desk(&w)
+            .raise(&tavily, None, "the agent asked", ApprovalRisk::Unknown)
+            .unwrap();
+        for named in ["may be a secret", "integration mail"] {
+            assert!(asked.reason.contains(named), "{}", asked.reason);
+        }
+        answered(&w, &tavily, ApprovalResolution::AllowedTask).unwrap();
+        assert!(matches!(
+            decide(&w, &tavily),
+            AuthorizationDecision::Authorized { .. }
+        ));
+    }
+}
+
+// Searches asked about side by side are one question, unless something came about between them;
+// two changes to publish never are, whatever is answered of one.
+#[test]
+fn only_searches_asked_about_side_by_side_are_one_question() {
+    let w = World::new();
+    let desk = desk(&w);
+    let raise = |request: &CapabilityRequest| {
+        desk.raise(request, None, "the agent asked", ApprovalRisk::Unknown)
+            .unwrap()
+    };
+    let beside = |request: &CapabilityRequest, between: &dyn Fn()| {
+        let first = raise(request);
+        between();
+        let second = raise(request);
+        desk.resolve(first.id, ApprovalResolution::AllowedTask, w.principal_id)
+            .unwrap();
+        let covered = desk
+            .covered_by(&first, ApprovalResolution::AllowedTask)
+            .unwrap();
+        (second.id, covered)
+    };
+    let (second, covered) = beside(&search(&w, "tavily"), &|| {});
+    assert_eq!(covered, [second]);
+    let (_, covered) = beside(&search(&w, "exa"), &|| reads_a_secret(&w, w.task_id));
+    assert_eq!(covered, []);
+    let (_, covered) = beside(&w.request("workspace.publish"), &|| {});
+    assert_eq!(covered, []);
+}
+
+// One allowed once is allowed for its own words: let go of with its call never sent, it answers
+// no other search, which its scope could not tell from it.
+#[test]
+fn a_search_allowed_once_answers_no_other() {
+    let w = World::new();
+    let grant = answered(&w, &search(&w, "tavily"), ApprovalResolution::AllowedOnce).unwrap();
+    assert_eq!(grant.held_for_operation_id, None);
+    let mut other = search(&w, "tavily");
+    other.operation = Some(oath_execution::OperationBinding {
+        operation_id: w.ids.next_id(),
+        requested_by: w.ids.next_id(),
+    });
+    assert_eq!(decide(&w, &other), AuthorizationDecision::ApprovalRequired);
+}
+
+// A policy file that denies it is answered by nobody: not by what a person allows, and no
+// question is raised.
+#[test]
+fn a_policys_refusal_is_no_question() {
+    use oath_core::capability::{PolicyEffect, PolicyLayer};
+    let w = World::new();
+    let tavily = search(&w, "tavily");
+    answered(&w, &tavily, ApprovalResolution::AllowedTask).unwrap();
+    w.rule("web.search", PolicyLayer::User, PolicyEffect::Deny, true);
+    assert!(matches!(
+        decide(&w, &tavily),
+        AuthorizationDecision::Denied { .. }
+    ));
+}

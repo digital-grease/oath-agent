@@ -190,6 +190,7 @@ pub mod approval;
 pub mod authority;
 pub mod background;
 pub mod broker;
+pub mod browser;
 pub mod capability;
 pub mod cloud_access;
 pub mod credential;

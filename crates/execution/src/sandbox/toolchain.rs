@@ -1471,6 +1471,7 @@ mod tests {
             masks: None,
             landlock: None,
             toolchain: Some(placed.binding()),
+            files: None,
         }
     }
 

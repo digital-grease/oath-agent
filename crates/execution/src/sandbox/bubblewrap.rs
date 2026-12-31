@@ -442,6 +442,7 @@ impl BubblewrapBackend {
         check_shared(spec, bindings)?;
         check_tools(spec, bindings)?;
         check_reader(spec, bindings)?;
+        check_browser(spec, bindings)?;
         // Before the gateway's check, whose environment holds the cache's
         // variables.
         check_toolchain(spec, bindings)?;
@@ -483,7 +484,6 @@ impl BubblewrapBackend {
             "--unshare-pid",
             "--unshare-uts",
             "--unshare-cgroup",
-            "--disable-userns",
             "--die-with-parent",
             "--new-session",
             "--cap-drop",
@@ -495,6 +495,10 @@ impl BubblewrapBackend {
             "--clearenv",
         ] {
             push(&[flag.as_ref()]);
+        }
+        // Only a browser makes one of its own, for each page.
+        if spec.browser.is_none() {
+            push(&["--disable-userns".as_ref()]);
         }
         // `PATH` is the person's declared entries, checked above, then the
         // constant; the rest constants.
@@ -733,6 +737,13 @@ impl BubblewrapBackend {
                         return Err(unenforced("a /tmp its worker's commands share"));
                     };
                     push(&["--bind".as_ref(), shared.tmp().as_os_str(), target]);
+                }
+                // What a browser and its host pass files by, checked above.
+                MountSource::BrowserFiles => {
+                    let Some(files) = &bindings.files else {
+                        return Err(unenforced("a folder a browser passes files by"));
+                    };
+                    push(&["--bind".as_ref(), files.as_os_str(), target]);
                 }
                 // The host's tools for an agent program: their socket, and what
                 // it starts to reach it, each read-only whatever the spec says,
@@ -1310,8 +1321,11 @@ fn check_gateway(spec: &SandboxSpec, bindings: &HostBindings) -> Result<(), Sand
                 ));
             }
         }
-        NetworkPolicy::Gateway { destinations } => {
-            if destinations.is_empty() {
+        NetworkPolicy::Gateway {
+            destinations,
+            local_network,
+        } => {
+            if destinations.is_empty() && local_network.is_empty() && spec.browser.is_none() {
                 return Err(failed("a sandbox's gateway names no destination"));
             }
             environment.extend(
@@ -1508,6 +1522,72 @@ fn check_reader(spec: &SandboxSpec, bindings: &HostBindings) -> Result<(), Sandb
     }
     if bindings.reader.is_none() {
         return Err(unenforced("the reading of a file, which it does not do"));
+    }
+    Ok(())
+}
+
+/// A browser of the host's holds together, or is refused: its filter and no other's
+/// names it, and its sandbox shows nothing of a project, holds no secret, is given
+/// none of the host's tools and reaches what it does through a gateway alone; its
+/// agent's own pages are on the loopback its agent shares, and no other browser is.
+fn check_browser(spec: &SandboxSpec, bindings: &HostBindings) -> Result<(), SandboxRefusal> {
+    use oath_core::sandbox::{BrowserPages, SyscallFilterName};
+    let failed = |why: &str| SandboxRefusal::new(SandboxDenialReason::BackendFailed, why);
+    let filtered = spec
+        .syscall_filter
+        .is_some_and(|filter| filter.name == SyscallFilterName::Browser);
+    let folders: Vec<_> = spec
+        .mounts
+        .iter()
+        .filter(|m| m.source == MountSource::BrowserFiles)
+        .collect();
+    let Some(pages) = spec.browser else {
+        return if filtered || !folders.is_empty() || bindings.files.is_some() {
+            Err(failed(
+                "a sandbox that is no browser's names a browser's filter or its folder",
+            ))
+        } else {
+            Ok(())
+        };
+    };
+    let passes = matches!(folders.as_slice(), [folder]
+        if folder.target == super::BROWSER_FILES_TARGET
+            && folder.access == MountAccess::ReadWrite);
+    if !passes
+        || !bindings
+            .files
+            .as_deref()
+            .is_some_and(super::shared::private)
+    {
+        return Err(SandboxRefusal::new(
+            SandboxDenialReason::RestrictionUnavailable,
+            "the folder a browser and its host pass files by is not this user's alone",
+        ));
+    }
+    let shows = spec.mounts.iter().any(|m| {
+        !matches!(
+            m.source,
+            MountSource::HostSystem
+                | MountSource::Proc
+                | MountSource::Dev
+                | MountSource::LocalNames
+                | MountSource::PrivateTmpfs
+                | MountSource::WorkerTmp
+                | MountSource::BrowserFiles
+                | MountSource::ExtensionPackage
+                | MountSource::CertificateBundle
+                | MountSource::EgressSocket
+                | MountSource::HostBinary
+        )
+    });
+    if !filtered
+        || shows
+        || !spec.secrets.is_empty()
+        || bindings.tools.is_some()
+        || spec.network == oath_core::sandbox::NetworkPolicy::Off
+        || spec.shared_loopback != (pages == BrowserPages::Own)
+    {
+        return Err(failed("a browser's sandbox is not what one is given"));
     }
     Ok(())
 }
@@ -2150,6 +2230,7 @@ impl SandboxBackend for BubblewrapBackend {
             masks: None,
             landlock: None,
             toolchain: None,
+            files: None,
         };
         let prepared = self.prepared(&spec, &bindings)?;
         #[cfg(target_os = "linux")]
@@ -2491,6 +2572,7 @@ mod tests {
             masks: None,
             landlock: None,
             toolchain: None,
+            files: None,
         };
         let backend = BubblewrapBackend::locate();
         let mut prepared = runtime
@@ -2556,6 +2638,7 @@ mod tests {
             masks: None,
             landlock: None,
             toolchain: None,
+            files: None,
         }
     }
 
@@ -2714,6 +2797,7 @@ mod tests {
             masks: None,
             landlock: None,
             toolchain: None,
+            files: None,
         };
         let spec = derive_spec(WorkspaceAccess::ReadWrite, true, &bindings.layout);
         let rw: Vec<String> = BubblewrapBackend::options(&spec, &bindings)
@@ -2746,6 +2830,7 @@ mod tests {
             masks: None,
             landlock: None,
             toolchain: None,
+            files: None,
         };
         let spec = derive_spec(WorkspaceAccess::ReadWrite, false, &bindings.layout);
         Ok(BubblewrapBackend::options(&spec, &bindings)?
@@ -2833,6 +2918,7 @@ mod tests {
             masks: None,
             landlock: None,
             toolchain: None,
+            files: None,
         };
         let context = crate::capability::CapabilityContext {
             principal_id: oath_core::ids::PrincipalId::generate(),
@@ -2916,6 +3002,7 @@ mod tests {
             masks: None,
             landlock: None,
             toolchain: None,
+            files: None,
         };
         let mut spec = derive_spec(WorkspaceAccess::ReadWrite, false, &bindings.layout);
         spec.mounts.push(oath_core::sandbox::SandboxMount {
@@ -3011,6 +3098,7 @@ mod tests {
             masks: None,
             landlock: None,
             toolchain: None,
+            files: None,
         };
         let mut spec = derive_spec(WorkspaceAccess::ReadWrite, false, &bindings.layout);
         for n in 0..=crate::protected::MAX_BOUND_PATHS {
@@ -3673,6 +3761,7 @@ mod tests {
         crate::sandbox::with_gateway(
             spec,
             &["api.example.com:443".parse().unwrap()],
+            &[],
             &gateway_layout(),
         )
     }
@@ -3832,6 +3921,7 @@ mod tests {
         crate::sandbox::with_gateway(
             derive_spec(WorkspaceAccess::ReadWrite, false, &gateway_layout()),
             &["crates.io:443".parse().unwrap()],
+            &[],
             &gateway_layout(),
         )
     }
@@ -3925,6 +4015,7 @@ mod tests {
         let mut no_destination = spec.clone();
         no_destination.network = oath_core::sandbox::NetworkPolicy::Gateway {
             destinations: Vec::new(),
+            local_network: Vec::new(),
         };
         malformed.push(no_destination);
         let mut no_socket = spec.clone();

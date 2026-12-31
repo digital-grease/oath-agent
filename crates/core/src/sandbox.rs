@@ -140,6 +140,10 @@ pub enum MountSource {
     /// kept as long as the worker's view is and shown to nobody else's
     /// sandbox. Symbolic: where the folder is on the host is not recorded.
     WorkerTmp,
+    /// The folder a browser and its host pass files by, writable, at `/run/oath/files`: what
+    /// its pages give, and what its agent gives them. One browser's alone, and gone with it.
+    /// Symbolic: where the folder is on the host is not recorded.
+    BrowserFiles,
     /// The Unix socket of the host's server of tools for one task given to an
     /// agent program, always read-only at `/run/oath/tools.sock` and in that
     /// program's sandbox alone. Symbolic, like the gateway's.
@@ -199,16 +203,37 @@ pub enum NetworkPolicy {
     /// Loopback alone inside, and the named destinations through the
     /// host's egress gateway.
     Gateway {
-        /// Where the process may connect, at least one, each covered by a
+        /// Where the process may connect, each covered by a
         /// `network.connect` the process holds.
         destinations: Vec<NetworkDestination>,
+        /// Where on its person's own network it may, each covered by a
+        /// `network.lan` it holds: names, and the addresses they were at when
+        /// it was asked for. At least one of the two lists names something.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        local_network: Vec<NetworkDestination>,
     },
+}
+
+/// Which pages a browser the host runs is for. Closed.
+///
+/// A worker may have one of each, apart: a page of the web never speaks to what
+/// its agent serves, and a page the agent wrote sends nothing out unasked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum BrowserPages {
+    /// Its agent's own: what it serves on the loopback its processes share, and
+    /// files of its project.
+    Own,
+    /// The web's, at the sites its person said yes to.
+    Web,
+    /// Those of one site its person signed in to for it.
+    SignedIn,
 }
 
 /// Which syscall filter a sandbox asks for, by name. Closed.
 ///
-/// One member, the one filter every sandbox asks for. Another arrives with the
-/// program that defines it.
+/// Another arrives with the program that defines it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -216,6 +241,9 @@ pub enum SyscallFilterName {
     /// The default filter: the host's own architecture only, and the calls a
     /// sandboxed process has no use for denied.
     Default,
+    /// The default with what a browser confines each page by given back: a user,
+    /// a process and a network namespace of its own making.
+    Browser,
 }
 
 /// A syscall filter, named with its version.
@@ -393,6 +421,13 @@ pub struct SandboxSpec {
     /// digest.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub shared_loopback: bool,
+    /// Which pages it is for, where its process is a browser the host runs. Such
+    /// a sandbox may name no destination yet: its gateway is told of each site as
+    /// its worker's person says yes to it.
+    ///
+    /// Absent from every other spec, and left out of the serialization then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser: Option<BrowserPages>,
 }
 
 impl SandboxSpec {
@@ -580,6 +615,7 @@ mod tests {
             secrets: Vec::new(),
             landlock: None,
             path: Vec::new(),
+            browser: None,
         }
     }
 
@@ -597,6 +633,7 @@ mod tests {
                 "crates.io:443".parse().unwrap(),
                 "*.github.com:443".parse().unwrap(),
             ],
+            local_network: Vec::new(),
         };
         let binding: CredentialBindingId = "credential_00000000-0000-4000-8000-000000000001"
             .parse()
@@ -821,6 +858,7 @@ mod tests {
                 "crates.io:80".parse().unwrap(),
                 "*.github.com:443".parse().unwrap(),
             ],
+            local_network: Vec::new(),
         };
         variants.push(port);
         let mut off = completed();

@@ -53,13 +53,14 @@ use crate::budget::{ROOT_MAX_CHILDREN, ROOT_MAX_RUNNING_CHILDREN, TurnSpend};
 
 /// The built-in explorer's name.
 pub const EXPLORER: &str = "explorer";
-/// Its version: 3, whose `explorer@3` may search the web, asked about as its
-/// parent's searches are. A version is never changed once recorded, so the
-/// wider ceiling is a new one.
-pub const EXPLORER_VERSION: u32 = 3;
+/// Its version: 4, whose `explorer@4` may open pages in a browser and read them,
+/// each site asked about, as `explorer@3` may search the web. A version is never
+/// changed once recorded, so the wider ceiling is a new one.
+pub const EXPLORER_VERSION: u32 = 4;
 
-/// The capabilities `explorer@3` may hold: the delegable read capabilities,
-/// searching the web, proposing memory and noting its own working memory, messaging its parent,
+/// The capabilities `explorer@4` may hold: the delegable read capabilities,
+/// searching the web, opening pages and reading them, each site and machine of theirs asked of
+/// its person, proposing memory and noting its own working memory, messaging its parent,
 /// and the read items a delegation hands it: declarative skills and MCP tools
 /// classified read, each over that item alone.
 pub const EXPLORER_CEILING: &[&str] = &[
@@ -68,6 +69,9 @@ pub const EXPLORER_CEILING: &[&str] = &[
     "memory.read",
     "history.read",
     "web.search",
+    "browser.read",
+    "network.connect",
+    "network.lan",
     "memory.propose",
     "memory.note",
     "agents.message",
@@ -77,14 +81,15 @@ pub const EXPLORER_CEILING: &[&str] = &[
 
 /// The built-in implementer's name.
 pub const IMPLEMENTER: &str = "implementer";
-/// Its version: 4, whose `implementer@4` may search the web, as
-/// `implementer@3`, which may ask its person for a site a command of its
-/// needs, or for a credential through a stand-in, could not.
-pub const IMPLEMENTER_VERSION: u32 = 4;
+/// Its version: 5, whose `implementer@5` may ask its person for a machine of
+/// their own network, as `implementer@4`, which may search the web and ask for a
+/// site or a stand-in a command of its needs, could not.
+pub const IMPLEMENTER_VERSION: u32 = 5;
 
-/// The capabilities `implementer@4` may hold: the explorer's, and every
+/// The capabilities `implementer@5` may hold: the explorer's, and every
 /// filesystem mutation and `exec`, each delegated only over its own
-/// `OVERLAY_RW` view. A site and a stand-in are asked about for each process,
+/// `OVERLAY_RW` view. A site, a machine of its person's own network and a
+/// stand-in are asked about for each process,
 /// and a credential's value and a secret path are never among them. No background process and no signal; Python is refused to
 /// every delegated agent, whatever it holds. Every item a delegation may hand:
 /// skills, MCP tools read or write, and executable skills' exports, each over
@@ -95,6 +100,7 @@ pub const IMPLEMENTER_CEILING: &[&str] = &[
     "memory.read",
     "history.read",
     "web.search",
+    "browser.read",
     "memory.propose",
     "memory.note",
     "filesystem.create",
@@ -103,6 +109,8 @@ pub const IMPLEMENTER_CEILING: &[&str] = &[
     "filesystem.rename",
     "process.exec",
     "network.connect",
+    "network.lan",
+    "browser.act",
     "secrets.use",
     "agents.message",
     "integration.skill.read",
@@ -113,13 +121,14 @@ pub const IMPLEMENTER_CEILING: &[&str] = &[
 
 /// The built-in verifier's name.
 pub const VERIFIER: &str = "verifier";
-/// Its version: 5, whose `verifier@5` may search the web, as `verifier@4`,
-/// which prefers a model family other than its implementer's, may be handed
-/// read items and may ask its person for a site or a stand-in a check needs,
-/// could not. A version is never changed once recorded, so each is a new one.
-pub const VERIFIER_VERSION: u32 = 5;
+/// Its version: 6, whose `verifier@6` may ask its person for a machine of their
+/// own network, as `verifier@5`, which prefers a model family other than its
+/// implementer's, may be handed read items, may search the web and may ask for a
+/// site or a stand-in a check needs, could not. A version is never changed once
+/// recorded, so each is a new one.
+pub const VERIFIER_VERSION: u32 = 6;
 
-/// The capabilities `verifier@5` may hold: the explorer's, and `exec` over its
+/// The capabilities `verifier@6` may hold: the explorer's, and `exec` over its
 /// own `EPHEMERAL` view, which is mounted read-write so it can build and test
 /// what it judges without being able to change it with its tools, with what the
 /// implementer's processes may ask for; and, as the explorer, the read items a
@@ -130,10 +139,13 @@ pub const VERIFIER_CEILING: &[&str] = &[
     "memory.read",
     "history.read",
     "web.search",
+    "browser.read",
     "memory.propose",
     "memory.note",
     "process.exec",
     "network.connect",
+    "network.lan",
+    "browser.act",
     "secrets.use",
     "agents.message",
     "integration.skill.read",
@@ -1474,22 +1486,24 @@ impl AgentHost {
                 .iter()
                 .filter(|g| &g.capability == capability)
                 .collect();
-            // Each it was answered about a search by, since each is another's.
-            let (each, alone): (Vec<&CapabilityGrant>, _) =
-                if capability.to_string() == crate::searching::CAPABILITY {
-                    (parents.clone(), None)
-                } else {
-                    let one = parents
-                        .iter()
-                        .find(|g| g.delegation_policy.allowed)
-                        .or_else(|| parents.first());
-                    (Vec::new(), one.copied())
-                };
+            // Each it was answered about a search by, since each is another's. One that
+            // cannot be passed on, or was never asked for, is not: the child asks its
+            // person itself.
+            let asks_itself = capability.to_string() == crate::searching::CAPABILITY;
+            let (each, alone): (Vec<&CapabilityGrant>, _) = if asks_itself {
+                (parents.clone(), None)
+            } else {
+                let one = parents
+                    .iter()
+                    .find(|g| g.delegation_policy.allowed)
+                    .or_else(|| parents.first());
+                (Vec::new(), one.copied())
+            };
             if each.is_empty() && alone.is_none() {
                 // Not held at all: a child asking for its whole ceiling gets
                 // what its parent can give, and a named request that the
                 // parent cannot cover is refused.
-                if request.capabilities.is_empty() {
+                if request.capabilities.is_empty() || asks_itself {
                     continue;
                 }
                 return Err(refused(format!(
@@ -1532,7 +1546,7 @@ impl AgentHost {
                 ) {
                     Ok(grant) => grants.push(grant),
                     // The ceiling is an upper bound, not a demand.
-                    Err(_) if request.capabilities.is_empty() => {}
+                    Err(_) if request.capabilities.is_empty() || asks_itself => {}
                     Err(reason) => {
                         return Err(refused(format!(
                             "`{capability}` cannot be delegated: {reason}"
@@ -1609,7 +1623,7 @@ impl AgentHost {
         // What the host finds of its checks among the processes it ran on
         // its task, as they are at this commit: its own runs, in its view,
         // that exited 0.
-        let runs = oath_store::repository::process::list_for_task(reader, child.task_id)?;
+        let runs = oath_store::repository::process::runs_for_task(reader, child.task_id, view)?;
         let evidence = details.evidence(child.id, view, &runs);
         Ok(Some((
             oath_core::workspace::ChangeSetVerification {
@@ -1774,7 +1788,10 @@ fn children_charge(
 
 /// What those of a session's events, `all`, that are `theirs` spent, with what
 /// the models the host asked for their calls were charged.
-fn spent_by(all: &[EventEnvelope], theirs: impl Fn(&EventEnvelope) -> bool) -> TurnSpend {
+pub(crate) fn spent_by(
+    all: &[EventEnvelope],
+    theirs: impl Fn(&EventEnvelope) -> bool,
+) -> TurnSpend {
     let mut spent = spend_of(all.iter().filter(|e| theirs(e)));
     add_host_calls(&mut spent, all, theirs);
     spent
@@ -1961,7 +1978,7 @@ impl AgentHost {
             Some(turn),
         )?;
         drop(reader);
-        let mut used = spend_of(all.iter().filter(|e| e.turn_id == Some(turn)));
+        let mut used = spent_by(&all, |e| e.turn_id == Some(turn));
         let others = children_charge(&self.db, &all, parent_id, Some(turn), Some(child.id), true)?;
         used.model_calls = used.model_calls.saturating_add(others.model_calls);
         used.tool_calls = used.tool_calls.saturating_add(others.tool_calls);
@@ -3494,7 +3511,7 @@ impl AgentHost {
         }
 
         // What the host knows of it.
-        let spend = spend_of(mine.iter().copied());
+        let spend = spent_by(&all, |e| e.agent_id == Some(child_id));
         let usage = AgentUsage {
             model_calls: spend.model_calls,
             tool_calls: spend.tool_calls,
@@ -3901,8 +3918,9 @@ pub fn render_contract(task: &Task, required: &[String]) -> String {
                  showed. A PASS rests on at least one check that PASSED and none that \
                  FAILED. A check of a command you ran names it as its subject as you ran it, \
                  its program and arguments separated by spaces, or the script you gave a \
-                 shell: the host finds your run by that, and a pass resting on no run it \
-                 finds is asked of the person before it is published.\n"
+                 shell; one of a page you served and checked with `expect` in `browser`, as \
+                 `browser localhost:3000/login`: the host finds your run by that, and a pass \
+                 resting on no run it finds is asked of the person before it is published.\n"
             ));
             // The person's checks for the folder, their words quoted as
             // commands, the host's words first.
@@ -4117,6 +4135,11 @@ mod tests {
         assert_eq!((spent.model_calls, spent.tool_calls), (0, 1));
         assert_eq!(spent.cost_micros, 9_000 + 1_200);
         assert_eq!(spent.output_tokens, 500 + 20);
+        // One in flight as its host stopped is ended by the next, which its end says it was
+        // caused by: it was that worker's still.
+        events[1].causation_id = Some(world.next_id());
+        let spent = spent_by(&events, |event| event.agent_id == Some(worker));
+        assert_eq!(spent.cost_micros, 9_000 + 1_200);
     }
 
     // The schema a verifier delivers against and the domain's record of its
@@ -4189,7 +4212,7 @@ mod tests {
         }
         assert_eq!(
             (EXPLORER_VERSION, IMPLEMENTER_VERSION, VERIFIER_VERSION),
-            (3, 4, 5)
+            (4, 5, 6)
         );
     }
 

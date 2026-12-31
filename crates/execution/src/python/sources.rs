@@ -37,6 +37,10 @@ pub const SOURCES: &[(&str, &str)] = &[
         include_str!("../../../../python/runtime-sdk/src/oath/artifacts.py"),
     ),
     (
+        "oath/browser.py",
+        include_str!("../../../../python/runtime-sdk/src/oath/browser.py"),
+    ),
+    (
         "oath/errors.py",
         include_str!("../../../../python/runtime-sdk/src/oath/errors.py"),
     ),

@@ -458,6 +458,7 @@ impl Kernel {
             // same, and refuses a host call whose arguments carry what it
             // holds.
             scrubber: _,
+            gateway: _,
         } = channelled;
         let mut reader = FrameReader::new(stdout);
         let first = tokio::time::timeout(HELLO_TIMEOUT, reader.read()).await;

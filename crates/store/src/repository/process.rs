@@ -201,6 +201,42 @@ pub fn list_for_task(connection: &Connection, task_id: TaskId) -> StoreResult<Ve
     list_where(connection, "task_id", &task_id.to_string())
 }
 
+/// What was run on `task_id` in the view `view`, oldest first, for a verdict to rest on: every
+/// process, and the checks of each page as a run of `browser` that exited 0 where all held.
+///
+/// # Errors
+///
+/// Returns [`StoreError::CorruptRow`] if a stored value cannot be decoded.
+pub fn runs_for_task(
+    connection: &Connection,
+    task_id: TaskId,
+    view: oath_core::ids::WorkspaceId,
+) -> StoreResult<Vec<Process>> {
+    let mut runs = list_for_task(connection, task_id)?;
+    for (checks, browser) in super::browser::checks_for_task(connection, task_id)? {
+        let Some(browser) = get(connection, browser)? else {
+            continue;
+        };
+        runs.push(Process {
+            operation_id: Some(checks.operation_id),
+            workspace_id: Some(view),
+            command: oath_core::process::CommandLine {
+                program: oath_core::browser::CHECKS.to_owned(),
+                args: vec![checks.page],
+            },
+            status: oath_core::process::ProcessStatus::Exited,
+            started_at: checks.checked_at,
+            ended_at: Some(checks.checked_at),
+            exit_code: Some(i32::from(!checks.held)),
+            stdout_artifact_id: None,
+            stderr_artifact_id: None,
+            ..browser
+        });
+    }
+    runs.sort_by_key(|run| run.started_at);
+    Ok(runs)
+}
+
 /// Every process recorded as not yet ended, oldest first: what a host that
 /// starts finds its predecessor left, to be recorded `LOST`.
 ///

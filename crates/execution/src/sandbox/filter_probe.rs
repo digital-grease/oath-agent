@@ -200,6 +200,32 @@ pub fn probes_of(class: DenyClass) -> Vec<Probe> {
                 [NO_FD, 0, 0, 0, 0, 0],
             ),
         ],
+        // Those of the class above that a browser is denied too: every one but the
+        // three it makes, and a clock's, which `unshare` alone can ask for.
+        C::OtherNamespaces => probes_of(C::Namespaces)
+            .into_iter()
+            .filter(|probe| {
+                !["clone_newuser", "clone_newpid", "clone_newnet", "unshare"].contains(&probe.name)
+            })
+            .chain([
+                denied(
+                    class,
+                    "unshare_newns",
+                    libc::SYS_unshare,
+                    [i64::from(libc::CLONE_NEWNS), 0, 0, 0, 0, 0],
+                ),
+                denied(
+                    class,
+                    "unshare_newtime",
+                    libc::SYS_unshare,
+                    [0x80, 0, 0, 0, 0, 0],
+                ),
+            ])
+            .map(|probe| Probe {
+                class: Some(class),
+                ..probe
+            })
+            .collect(),
         C::Namespaces => vec![
             denied(class, "setns", libc::SYS_setns, [NO_FD, 0, 0, 0, 0, 0]),
             ns("clone_newns", libc::CLONE_NEWNS),

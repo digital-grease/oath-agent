@@ -7,13 +7,14 @@ it names, decided, recorded and refused as the model's call of that tool is,
 and each result names the operation it was.
 
     from oath import fs, proc, artifacts, memory, history, agents
-    from oath import integrations, workspace, task, skills, web
+    from oath import browser, integrations, workspace, task, skills, web
 
     text = await fs.read("src/lib.rs")
     run = await proc.run(["cargo", "test"])
     server = await proc.start(["npm", "run", "dev"])
     hits = await memory.search("how deploys go out")
     pages = await web.search("tokio 2.0 release notes")
+    seen = await browser.run([{"do": "navigate", "url": "localhost:3000"}])
     child = await agents.delegate("find where add is defined", "explorer")
     issues = await integrations.mcp.github.list_issues(state="open")
     mine = await task.current()
@@ -23,6 +24,7 @@ and each result names the operation it was.
 from . import (
     agents,
     artifacts,
+    browser,
     fs,
     history,
     integrations,
@@ -64,6 +66,7 @@ __all__ = [
     "Unsupported",
     "agents",
     "artifacts",
+    "browser",
     "fs",
     "history",
     "integrations",

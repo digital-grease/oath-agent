@@ -328,6 +328,10 @@ define_id!(
     KernelId => "kernel"
 );
 define_id!(
+    /// One run of a browser the host started for an agent.
+    BrowserId => "browser"
+);
+define_id!(
     /// A saved durable Python namespace.
     KernelSnapshotId => "ksnapshot"
 );

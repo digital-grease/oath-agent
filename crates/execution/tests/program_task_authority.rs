@@ -183,6 +183,7 @@ fn given_to(
         project_files: Vec::new(),
         description: None,
         data,
+        local_network: Vec::new(),
     };
     let commit = |stream, event, mutations| {
         w.writer

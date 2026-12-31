@@ -371,6 +371,29 @@ fn removing_any_one_class_lets_its_probes_through_and_no_other_class_s() {
     }
 }
 
+// A browser is given back the three namespaces it confines each of its pages in, and nothing
+// else of what every sandbox is denied: no mount, no other namespace, by `clone` or by
+// `unshare`, and none joined.
+#[test]
+fn a_browsers_filter_gives_back_only_what_it_confines_its_pages_by() {
+    let bytes =
+        oath_execution::sandbox::syscall_filter::program(oath_execution::sandbox::BROWSER_FILTER)
+            .unwrap()
+            .to_bytes();
+    let its_own = ["clone_newuser", "clone_newpid", "clone_newnet", "unshare"];
+    for probe in denied_probes()
+        .into_iter()
+        .chain(filter_probe::probes_of(DenyClass::OtherNamespaces))
+    {
+        let expected = if its_own.contains(&probe.name) {
+            RET_ALLOW
+        } else {
+            RET_ERRNO | EPERM
+        };
+        assert_eq!(evaluate_probe(&bytes, &probe), expected, "{}", probe.name);
+    }
+}
+
 #[test]
 fn the_marked_program_differs_from_the_default_only_in_the_errno_it_returns() {
     // What makes the kernel tests below evidence of the filter: the marked
@@ -774,6 +797,7 @@ fn a_spec_naming_no_filter_or_an_unknown_version_is_refused_before_anything_runs
         masks: None,
         landlock: None,
         toolchain: None,
+        files: None,
     };
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()

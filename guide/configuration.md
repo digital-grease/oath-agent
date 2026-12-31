@@ -97,6 +97,10 @@ Yours and the system's, never a project's. Every key is optional.
 | `[search] address`, `local_network` | none, `false` | where your SearXNG is, and whether that may be another machine of your network, by plain HTTP |
 | `[search] searches` | `3` | how many searches a model may make for one question, 1 to 10 |
 | `[search] country`, `region`, `city`, `timezone` | none | where you are, told to whoever searches, for what is found near you |
+| `[browser] executable` | the first found | the browser your agents open pages in ([A browser](browser.md)): Chromium, Chrome, Brave, Edge or Vivaldi, or another made from Chromium, by where it is |
+| `[browser] max` | `6` | the most that run at once, all your agents' together, 0 to 64; 0 gives them none |
+| `[browser] idle_minutes` | `30` | one unused this long is ended, and its pages with it, 1 to 10,080 |
+| `[browser] loads` | `true` | whether a page of a site you said yes to loads what it needs from others |
 | `[turn] max_model_calls`, `max_tool_calls` | none | the most model calls, and tool calls, one turn makes before it stops, 1 to 1,000,000; without them a turn has no limit on either. A child agent's share is carved from what is left |
 | `[turn] max_iterations_without_progress` | `8` | how many steps in a row may change nothing before a turn is stopped, 1 to 1,000. Halfway there, oath tells the model so, once, so it can change course before it is stopped |
 | `[turn] max_running_minutes` | none | the most minutes one turn runs before it stops, 1 to 10,080: time it works, never time it waits on you, a sign-in, a process or a pause. Checked before each call, so a turn ends the call it is in |
@@ -115,7 +119,7 @@ Yours and the system's, never a project's. Every key is optional.
 | `[[verify.required]] folder`, `checks` | none | for a folder, by its absolute path, and every folder within it, the commands a verifier must have run, and listed, before a `policy` answer publishes its pass without asking you; one to 64, each as the verifier would run it ([below](#required-checks)) |
 
 A daemon applies a change to `[sandbox]`, `[python]`, `[memory]`,
-`[notify]`, `[search]`, `[turn]` and `[verify]` at `oath daemon restart`. A turn keeps the `[turn]`
+`[notify]`, `[search]`, `[browser]`, `[turn]` and `[verify]` at `oath daemon restart`. A turn keeps the `[turn]`
 limits it started with to its end, through a wait and a restart; a change
 bounds the turns that start after it.
 
@@ -448,7 +452,8 @@ decided as it is.
   system's, never a project's. `oath theme list` lists them and `oath theme
   check` checks one ([Themes](shell.md#themes)).
 - `integrations/<name>.toml`: an MCP server, run on this machine in a
-  sandbox (`transport = "stdio"`, `command`, `network`, `[env]` naming
+  sandbox (`transport = "stdio"`, `command`, `network`, `local_network` for
+  machines of your own network, as `["nas.local:5000"]`, `[env]` naming
   bindings) or reached over the network, a remote agent, or an agent program
   as a worker (`protocol = "program"`, yours or the system's, never a
   project's: [Agent programs](agent-programs.md)). `oath extension list` shows

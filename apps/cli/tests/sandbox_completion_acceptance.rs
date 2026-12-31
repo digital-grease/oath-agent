@@ -346,7 +346,9 @@ fn a_process_holds_only_what_its_references_give_and_the_credential_is_nowhere()
     assert!(environment.contains(&format!("SIGNING_KEY={REVEALED}")));
     assert!(!environment.contains(CREDENTIAL), "the credential never");
     assert!(
-        environment.contains("HTTPS_PROXY=http://127.0.0.1:3128"),
+        environment
+            .lines()
+            .any(|line| line.starts_with("HTTPS_PROXY=http://127.") && line.ends_with(":3128")),
         "a stand-in's destinations give it the gateway"
     );
 
@@ -432,8 +434,9 @@ fn a_process_reaches_only_what_it_was_granted_through_the_gateway() {
     let probe = r#"
 import os, socket, sys
 port = int(sys.argv[1])
+gateway = os.environ["HTTP_PROXY"].removeprefix("http://").removesuffix(":3128")
 def ask(head):
-    s = socket.create_connection(("127.0.0.1", 3128), timeout=10)
+    s = socket.create_connection((gateway, 3128), timeout=10)
     s.sendall(head.encode())
     line = s.recv(200).split(b"\r\n")[0].decode()
     s.close()
@@ -449,7 +452,7 @@ lines = [
     "connect=" + ask(f"CONNECT 127.0.0.1:{port} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
     "other=" + ask("CONNECT other.invalid:443 HTTP/1.1\r\nHost: other.invalid:443\r\n\r\n"),
     "direct=" + direct(),
-    "proxy=" + os.environ.get("HTTP_PROXY", "none"),
+    "gateway=" + gateway,
 ]
 open("granted.out", "w").write("\n".join(lines) + "\n")
 "#;
@@ -491,7 +494,10 @@ open("ungranted.out", "w").write("proxy=" + proxy + "\nvariable=" + os.environ.g
     assert!(line("connect").contains(" 403 "), "{granted}");
     assert!(line("other").contains(" 403 "), "{granted}");
     assert!(line("direct").starts_with("refused"), "{granted}");
-    assert_eq!(line("proxy"), "http://127.0.0.1:3128");
+    assert!(
+        line("gateway").starts_with("127.") && line("gateway") != "127.0.0.1",
+        "at an address of its own on the loopback its agent's commands share: {granted}"
+    );
     assert_eq!(
         server.connections.load(Ordering::SeqCst),
         0,

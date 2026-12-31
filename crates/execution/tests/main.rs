@@ -8,6 +8,7 @@ mod approval_flow;
 mod artifact_tools;
 mod artifact_view;
 mod attenuation;
+mod browsers;
 mod capability_sdk;
 mod denial_constraints;
 mod dispatch_mark;

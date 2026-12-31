@@ -18,7 +18,8 @@
 //! # A process's own grants and secret references
 //!
 //! `exec` and `process.start` take `grants`, capability requests for that
-//! process alone, `network.connect` over destinations, and `env_refs`,
+//! process alone, `network.connect` over destinations and `network.lan` over
+//! those of its person's own network, and `env_refs`,
 //! environment variables and the `process:<name>` bindings to put in them. Each
 //! is asked of the broker by the agent, for the process
 //! ([`crate::broker::CapabilityRequest::process`]), and what is minted is the
@@ -232,17 +233,18 @@ impl ProcessElevation {
 
 /// One capability request a process makes for itself.
 ///
-/// Two kinds: `network.connect` over destinations, `workspace.secret_path_read`
-/// over secret paths its sandbox then leaves unmasked. A secret is asked for by
+/// Three kinds: `network.connect` over destinations, `network.lan` over those
+/// of its person's own network, and `workspace.secret_path_read` over secret paths its sandbox then leaves unmasked. A secret is asked for by
 /// naming it in `env_refs`, never here.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProcessGrantRequest {
-    /// The capability, `network.connect` or `workspace.secret_path_read`.
+    /// The capability, `network.connect`, `network.lan` or
+    /// `workspace.secret_path_read`.
     pub capability: String,
     /// Where it may connect, each as a person writes one: `crates.io:443`,
-    /// `*.example.com:443`, `203.0.113.0/24:443`. For `network.connect`
-    /// alone.
+    /// `*.example.com:443`, `203.0.113.0/24:443`; and for `network.lan`,
+    /// `nas.local:5000`, `192.168.1.13:5000`. For those two alone.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub destinations: Vec<String>,
     /// The secret paths it may read, each relative to the workspace's root.
@@ -261,6 +263,8 @@ pub struct ProcessAuthority {
     pub(crate) process_id: ProcessId,
     /// Where its `network.connect` reaches.
     pub(crate) destinations: Vec<NetworkDestination>,
+    /// Where its `network.lan` does, each name with its addresses.
+    pub(crate) local_network: Vec<NetworkDestination>,
     /// Its references, by variable.
     pub(crate) secrets: Vec<SecretReference>,
     /// The extension whose launch the process is: a local MCP server's or
@@ -284,19 +288,53 @@ fn worker_value_refused(name: &str) -> String {
     )
 }
 
-/// A process's elevation, checked: the destinations its grants name, each
-/// once, and its references as (variable, binding name).
-pub type CheckedElevation = (Vec<NetworkDestination>, Vec<(String, String)>);
+/// A process's elevation, checked, each thing it names once.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CheckedElevation {
+    /// The destinations its `network.connect` grants name.
+    pub destinations: Vec<NetworkDestination>,
+    /// Those its `network.lan` grants name of its person's own network.
+    pub local_network: Vec<NetworkDestination>,
+    /// Its references as (variable, binding name).
+    pub references: Vec<(String, String)>,
+}
 
-/// `elevation` checked: the destinations its grants name, each once, and
-/// its references as (variable, binding name), within the bounds.
+impl CheckedElevation {
+    /// The same, each name of its person's own network with the addresses `own`
+    /// found it at.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CapabilityError::NamesToFind`] for names not found yet,
+    /// [`CapabilityError::InvalidArguments`] for what is not on it, and
+    /// [`CapabilityError::UnsupportedOperation`] where this host runs no gateway.
+    pub fn placed(
+        mut self,
+        own: Option<&crate::egress::own_network::OwnNetwork>,
+    ) -> CapabilityResult<Self> {
+        if !self.local_network.is_empty() {
+            let own = own.ok_or_else(|| CapabilityError::UnsupportedOperation {
+                detail: "this host runs no egress gateway, which network.lan needs".to_owned(),
+            })?;
+            use crate::egress::own_network::NotPlaced;
+            self.local_network = own.placed(&self.local_network).map_err(|why| match why {
+                NotPlaced::ToFind(names) => CapabilityError::NamesToFind { names },
+                NotPlaced::Refused(detail) => CapabilityError::InvalidArguments { detail },
+            })?;
+        }
+        Ok(self)
+    }
+}
+
+/// `elevation` checked: what its grants name, each once, and its references,
+/// within the bounds.
 ///
 /// # Errors
 ///
 /// Returns [`CapabilityError::InvalidArguments`] naming what is wrong.
 pub fn check_elevation(elevation: &ProcessElevation) -> CapabilityResult<CheckedElevation> {
     let invalid = |detail: String| CapabilityError::InvalidArguments { detail };
-    let mut destinations: Vec<NetworkDestination> = Vec::new();
+    let mut checked = CheckedElevation::default();
     for grant in &elevation.grants {
         // A secret path's read, checked by [`check_secret_paths`].
         if grant.capability == "workspace.secret_path_read" {
@@ -309,36 +347,45 @@ pub fn check_elevation(elevation: &ProcessElevation) -> CapabilityResult<Checked
             }
             continue;
         }
-        if grant.capability != "network.connect" {
+        let capability = &grant.capability;
+        type Read = fn(&str) -> oath_core::DomainResult<NetworkDestination>;
+        let (destinations, read): (_, Read) = match capability.as_str() {
+            "network.connect" => (&mut checked.destinations, str::parse),
+            "network.lan" => (
+                &mut checked.local_network,
+                NetworkDestination::on_own_network,
+            ),
+            _ => {
+                return Err(invalid(format!(
+                    "a process's grants name network.connect, network.lan or \
+                     workspace.secret_path_read alone, not {capability}; a secret is named in \
+                     env_refs"
+                )));
+            }
+        };
+        if !grant.paths.is_empty() {
             return Err(invalid(format!(
-                "a process's grants name network.connect or workspace.secret_path_read alone, \
-                 not {}; a secret is named in env_refs",
-                grant.capability
+                "a {capability} grant names destinations, not paths"
             )));
         }
-        if !grant.paths.is_empty() {
-            return Err(invalid(
-                "a network.connect grant names destinations, not paths".to_owned(),
-            ));
-        }
         if grant.destinations.is_empty() {
-            return Err(invalid(
-                "a network.connect grant names at least one destination".to_owned(),
-            ));
+            return Err(invalid(format!(
+                "a {capability} grant names at least one destination"
+            )));
         }
         for text in &grant.destinations {
-            let destination: NetworkDestination = text
-                .parse()
-                .map_err(|error| invalid(format!("destination {text:?}: {error}")))?;
+            let destination =
+                read(text).map_err(|error| invalid(format!("destination {text:?}: {error}")))?;
             if !destinations.contains(&destination) {
                 destinations.push(destination);
             }
         }
     }
-    if destinations.len() > MAX_PROCESS_DESTINATIONS {
+    let named = checked.destinations.len() + checked.local_network.len();
+    if named > MAX_PROCESS_DESTINATIONS {
         return Err(invalid(format!(
-            "a process names at most {MAX_PROCESS_DESTINATIONS} destinations; these grants name {}",
-            destinations.len()
+            "a process names at most {MAX_PROCESS_DESTINATIONS} destinations; these grants name \
+             {named}"
         )));
     }
     if elevation.env_refs.len() > MAX_SECRET_REFERENCES {
@@ -347,15 +394,14 @@ pub fn check_elevation(elevation: &ProcessElevation) -> CapabilityResult<Checked
             elevation.env_refs.len()
         )));
     }
-    let mut references = Vec::with_capacity(elevation.env_refs.len());
     for (variable, binding) in &elevation.env_refs {
         check_variable(variable).map_err(invalid)?;
         if binding.is_empty() {
             return Err(invalid(format!("{variable} names no binding")));
         }
-        references.push((variable.clone(), binding.clone()));
+        checked.references.push((variable.clone(), binding.clone()));
     }
-    Ok((destinations, references))
+    Ok(checked)
 }
 
 /// The secret paths `elevation`'s grants name, each once, within
@@ -495,6 +541,11 @@ impl ExecOutcome {
 /// Two forms, as for the filesystem: authorize and then run, so the runtime can
 /// journal the authorization in between, or both in one call.
 pub trait ProcessCapability: Send + Sync + std::fmt::Debug {
+    /// Find `names` on its person's own network, for a question to say where each
+    /// is: those an authorization was refused for want of
+    /// ([`CapabilityError::NamesToFind`]).
+    async fn find(&self, names: &[NetworkDestination]);
+
     /// Authorize running a process, and what it asks for itself
     /// (`elevation`): every request decided now, each refusal or question as
     /// any request's is. A Python kernel's authorization asks for nothing
@@ -677,6 +728,12 @@ fn signal_capability() -> Capability {
     "process.signal"
         .parse()
         .expect("process.signal is a valid capability")
+}
+
+fn network_lan_capability() -> Capability {
+    "network.lan"
+        .parse()
+        .expect("network.lan is a valid capability")
 }
 
 fn network_connect_capability() -> Capability {
@@ -869,9 +926,18 @@ pub struct LocalProcess {
     /// Where its processes' secret references are resolved, for a delegated
     /// worker's through stand-ins alone; `None` refuses every reference.
     secrets: Option<Arc<dyn crate::process_secrets::ProcessSecrets>>,
-    /// The loopback its processes share with one another, for a delegated
-    /// worker's; `None` gives each its own.
-    shared: Option<crate::sandbox::shared::Shared>,
+    /// The loopback and the `/tmp` its processes share with one another; `None`
+    /// gives each its own.
+    shared: Option<Sharing>,
+}
+
+/// What one agent's processes share, made or to be made.
+#[derive(Debug)]
+enum Sharing {
+    /// A delegated program's, made as it was set to work.
+    Made(crate::sandbox::shared::Shared),
+    /// An agent's of this host's.
+    Own(Arc<crate::sandbox::shared::Own>),
 }
 
 impl LocalProcess {
@@ -914,7 +980,8 @@ impl LocalProcess {
     /// gives its value, is refused; the elevation is checked; each reference's
     /// binding is found and a revoked one refused, and a stand-in's
     /// destinations join those the process asks `network.connect` over,
-    /// within the same bound; the process's identity is minted, for the
+    /// within the same bound, and each name of its person's own network is given
+    /// the addresses it was found at; the process's identity is minted, for the
     /// grants to name; `secret.reveal.requested` is recorded for each value
     /// asked for, before any decision; and `base`, `network.connect` over
     /// every destination, `secrets.reveal` over each binding giving a value
@@ -930,7 +997,7 @@ impl LocalProcess {
         if elevation.is_empty() {
             return scoped.authorize_all(self.broker.as_ref(), &[base]);
         }
-        let (destinations, references) = check_elevation(elevation)?;
+        let checked = check_elevation(elevation)?.placed(self.supervisor.own_network())?;
         let secret_paths = check_secret_paths(elevation, &self.classified.secrets().rules())?;
         if self.view.is_some() {
             if !secret_paths.is_empty() {
@@ -938,7 +1005,7 @@ impl LocalProcess {
                     detail: WORKER_SECRET_PATH_REFUSED.to_owned(),
                 });
             }
-            for (_, name) in &references {
+            for (_, name) in &checked.references {
                 let gives_its_value = match &self.secrets {
                     Some(source) => source.binding(name)?.is_some_and(|b| b.reveal),
                     None => false,
@@ -956,7 +1023,7 @@ impl LocalProcess {
             self.secrets.as_deref(),
             self.supervisor.next_process_id(),
             vec![scoped.request_for(&base)],
-            (destinations, references),
+            checked,
             secret_paths,
             None,
         )
@@ -966,16 +1033,25 @@ impl LocalProcess {
     /// values read now, at its launch, and a stand-in made now for each
     /// binding that gives one, with the credential it stands for, which its
     /// gateway alone is given.
-    fn elevated(
+    async fn elevated(
         &self,
         authorization: &Authorization,
     ) -> CapabilityResult<crate::supervisor::Elevated> {
-        elevate(authorization, self.secrets.as_deref()).map(|elevated| {
-            crate::supervisor::Elevated {
-                shared: self.shared.clone(),
-                ..elevated
-            }
-        })
+        let elevated = elevate(authorization, self.secrets.as_deref())?;
+        let shared = match &self.shared {
+            None => None,
+            Some(Sharing::Made(shared)) => Some(shared.clone()),
+            // Without it a command runs as well, and reaches no other's
+            // server.
+            Some(Sharing::Own(own)) => match own.get().await {
+                Ok(shared) => Some(shared),
+                Err(error) => {
+                    tracing::warn!(%error, "an agent's commands share no loopback");
+                    None
+                }
+            },
+        };
+        Ok(crate::supervisor::Elevated { shared, ..elevated })
     }
 
     /// The same capability, its processes sharing `loopback` with one another:
@@ -983,7 +1059,15 @@ impl LocalProcess {
     /// before it.
     #[must_use]
     pub fn sharing(mut self, loopback: crate::sandbox::shared::Shared) -> Self {
-        self.shared = Some(loopback);
+        self.shared = Some(Sharing::Made(loopback));
+        self
+    }
+
+    /// The same capability, its processes sharing `own` with one another, made
+    /// when the first of them needs it: one agent's of this host's.
+    #[must_use]
+    pub fn sharing_its_own(mut self, own: Arc<crate::sandbox::shared::Own>) -> Self {
+        self.shared = Some(Sharing::Own(own));
         self
     }
 
@@ -1021,7 +1105,12 @@ impl LocalProcess {
         out.extend(
             self.shared
                 .iter()
-                .flat_map(|shared| shared.shows())
+                .filter_map(|shared| match shared {
+                    Sharing::Made(shared) => Some(shared.shows()),
+                    // What an agent of this host's is shown is its mounts'.
+                    Sharing::Own(_) => None,
+                })
+                .flatten()
                 .cloned(),
         );
         Ok(out)
@@ -1097,6 +1186,12 @@ pub const MAX_COMMAND_BYTES: usize = 16 * 1024;
 
 #[async_trait]
 impl ProcessCapability for LocalProcess {
+    async fn find(&self, names: &[NetworkDestination]) {
+        if let Some(own) = self.supervisor.own_network() {
+            own.find(names).await;
+        }
+    }
+
     fn authorize_exec(
         &self,
         context: &CapabilityContext,
@@ -1125,7 +1220,7 @@ impl ProcessCapability for LocalProcess {
         let access = self.access(&context);
         let cwd = self.sandbox_cwd(request.cwd.as_ref(), access)?;
         let extensions = self.extensions(&context)?;
-        let elevated = self.elevated(&authorization)?;
+        let elevated = self.elevated(&authorization).await?;
         let started = self
             .supervisor
             .start(Launch {
@@ -1334,7 +1429,7 @@ impl ProcessCapability for LocalProcess {
 
         let context = *authorization.context();
         let mut access = self.access(&context);
-        let mut elevated = self.elevated(&authorization)?;
+        let mut elevated = self.elevated(&authorization).await?;
         if request.reads_only {
             request.checked()?;
             if access == WorkspaceAccess::ReadWrite {
@@ -1464,7 +1559,7 @@ fn authorize_elevated(
     secrets_source: Option<&dyn crate::process_secrets::ProcessSecrets>,
     process_id: ProcessId,
     mut requests: Vec<crate::broker::CapabilityRequest>,
-    (mut destinations, references): CheckedElevation,
+    checked: CheckedElevation,
     secret_paths: Vec<String>,
     launching: Option<ExtensionId>,
 ) -> CapabilityResult<Authorization> {
@@ -1473,6 +1568,11 @@ fn authorize_elevated(
             detail: "a process's own grants are asked for by an operation".to_owned(),
         });
     }
+    let CheckedElevation {
+        mut destinations,
+        local_network,
+        references,
+    } = checked;
     let mut secrets: Vec<SecretReference> = Vec::with_capacity(references.len());
     for (variable, name) in references {
         let source = secrets_source.ok_or_else(|| CapabilityError::UnsupportedOperation {
@@ -1553,6 +1653,14 @@ fn authorize_elevated(
             },
         ));
     }
+    if !local_network.is_empty() {
+        requests.push(for_process(
+            network_lan_capability(),
+            ResourceScope::Network {
+                destinations: local_network.clone(),
+            },
+        ));
+    }
     // Each secret path its sandbox is to leave unmasked, asked as a process's
     // own read, which the built-in rule asks a person about.
     for path in &secret_paths {
@@ -1596,6 +1704,7 @@ fn authorize_elevated(
             .for_process(ProcessAuthority {
                 process_id,
                 destinations,
+                local_network,
                 secrets,
                 extension_id: launching,
             }),
@@ -1605,17 +1714,18 @@ fn authorize_elevated(
 
 /// Authorize the launch of `extension_id`'s process, a local MCP server or
 /// an executable skill's runner, as `process_id`, holding what `declared`
-/// says: its `network` and `env`, asked for as an `exec`'s `grants` and
+/// says: its `network`, `local_network` and `env`, asked for as an `exec`'s `grants` and
 /// `env_refs` are, each for that process alone. Built-in rules,
-/// `network.connect` and `secrets.use` are asked unless a person's standing
-/// answer waives them, and `secrets.reveal` is asked each time and never
+/// `network.connect`, `network.lan` and `secrets.use` are asked unless a person's
+/// standing answer waives them, and `secrets.reveal` is asked each time and never
 /// waived; while the task is tainted, the network is the taint rule's question
 /// ([`crate::taint::OpenWorldSend::ExtensionNetwork`]).
 ///
 /// Joined to the authorization of the call that needs the launch, so its
 /// questions are asked, and its grants minted for the process, before
 /// anything of the call is sent. `context` is the call's, with its
-/// operation; `secrets` is the host's, a root agent's alone.
+/// operation; `secrets` is the host's, a root agent's alone; and `own` is where
+/// names on its person's own network were found.
 ///
 /// # Errors
 ///
@@ -1631,20 +1741,24 @@ pub fn authorize_launch(
     process_id: ProcessId,
     extension_id: ExtensionId,
     declared: &LaunchDeclaration,
+    own: Option<&crate::egress::own_network::OwnNetwork>,
 ) -> CapabilityResult<Authorization> {
     let elevation = ProcessElevation {
-        grants: if declared.network.is_empty() {
-            Vec::new()
-        } else {
-            vec![ProcessGrantRequest {
-                capability: "network.connect".to_owned(),
-                destinations: declared.network.iter().map(ToString::to_string).collect(),
-                paths: Vec::new(),
-            }]
-        },
+        grants: [
+            ("network.connect", &declared.network),
+            ("network.lan", &declared.local_network),
+        ]
+        .into_iter()
+        .filter(|(_, destinations)| !destinations.is_empty())
+        .map(|(capability, destinations)| ProcessGrantRequest {
+            capability: capability.to_owned(),
+            destinations: destinations.iter().map(ToString::to_string).collect(),
+            paths: Vec::new(),
+        })
+        .collect(),
         env_refs: declared.env.clone(),
     };
-    let checked = check_elevation(&elevation)?;
+    let checked = check_elevation(&elevation)?.placed(own)?;
     // A launch's declaration names no secret path: its sandbox masks every
     // one.
     authorize_elevated(
@@ -1678,6 +1792,9 @@ pub fn elevate(
     };
     if !process.destinations.is_empty() {
         authorization.require(&[network_connect_capability()])?;
+    }
+    if !process.local_network.is_empty() {
+        authorization.require(&[network_lan_capability()])?;
     }
     let secret_paths = authorization.secret_paths().to_vec();
     if !secret_paths.is_empty() {
@@ -1725,13 +1842,13 @@ pub fn elevate(
         }
     }
     Ok(crate::supervisor::Elevated {
-        shared: None,
-        tools: None,
         process_id: Some(process.process_id),
         destinations: process.destinations.clone(),
+        local_network: process.local_network.clone(),
         secrets: values,
         stand_ins,
         secret_paths,
+        ..crate::supervisor::Elevated::none()
     })
 }
 

@@ -51,20 +51,22 @@ pub fn keeps_conversations(config: &ProgramAgentConfig) -> bool {
 #[must_use]
 pub fn declared(config: &ProgramAgentConfig) -> oath_core::extension::LaunchDeclaration {
     oath_core::extension::LaunchDeclaration {
-        network: Vec::new(),
         env: config.env.clone(),
+        ..Default::default()
     }
 }
 
 /// Every host a program's sandbox may reach as it works, `host:port`, in
-/// order. A host this build cannot read is refused with its configuration, so
+/// order, one of its person's own network said to be. A host this build cannot read is refused with its configuration, so
 /// none is left out here.
 #[must_use]
 pub fn reaches(config: &ProgramAgentConfig) -> Vec<String> {
+    let own = known::local_network(config).unwrap_or_default();
     known::destinations(config, false)
         .unwrap_or_default()
         .iter()
         .map(ToString::to_string)
+        .chain(own.iter().map(|at| format!("{at} on your own network")))
         .collect()
 }
 

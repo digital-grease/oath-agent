@@ -2282,7 +2282,7 @@ fn setup_shows_every_setting_and_writes_those_changed_with_the_rest() {
         "",
         "",
         // Elsewhere, and on.
-        "16",
+        "17",
         "",
         "y",
     ];

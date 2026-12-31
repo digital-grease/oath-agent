@@ -1636,6 +1636,9 @@ parity! {
     web_search_where_nobody_can_search_is_refused_as_web_search_is:
         "web"."search" is "web.search",
         |_| json!({"queries": ["marmalade"]}), Expect::Fails("unsupported"), Shown::Same;
+    browser_run_of_no_step_is_refused_as_browser_is:
+        "browser"."run" is "browser",
+        |_| json!({"steps": []}), Expect::Fails("invalid_arguments"), Shown::Same;
     workspace_publish_where_no_child_can_be_had_is_refused_as_changeset_publish_is:
         "workspace"."publish" is "changeset.publish",
         |_| json!({"changeset_id": unknown::<oath_core::ids::ChangeSetId>()}),

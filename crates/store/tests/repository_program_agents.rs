@@ -84,6 +84,7 @@ fn config() -> ProgramAgentConfig {
         project_files: Vec::new(),
         description: None,
         data: None,
+        local_network: Vec::new(),
     }
 }
 
@@ -313,6 +314,7 @@ fn start(
             environment: Vec::new(),
             syscall_filter: None,
             path: Vec::new(),
+            browser: None,
         },
         status: SandboxStatus::Active,
         created_at: h.now(),

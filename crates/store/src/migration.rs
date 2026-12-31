@@ -421,6 +421,12 @@ pub const MIGRATIONS: &[Migration] = &[
         sql: include_str!("migrations/0058_said_to_a_turn.sql"),
         rebuilds_tables: false,
     },
+    Migration {
+        version: 59,
+        name: "browsers",
+        sql: include_str!("migrations/0059_browsers.sql"),
+        rebuilds_tables: false,
+    },
 ];
 
 /// Every migration of the evaluation store, `eval.db`, in ascending version
@@ -1641,6 +1647,7 @@ mod tests {
         assert!(filtered("nameless", None, Some(1)).is_err());
         assert!(filtered("versionless", Some("DEFAULT"), None).is_err());
         assert!(filtered("zero", Some("DEFAULT"), Some(0)).is_err());
+        filtered("browser", Some("BROWSER"), Some(1)).unwrap();
         assert!(filtered("permissive", Some("PERMISSIVE"), Some(1)).is_err());
 
         // A binding for processes: destinations or reveal, exactly one, an

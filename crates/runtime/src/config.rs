@@ -278,6 +278,8 @@ pub struct RuntimeConfig {
     /// Who searches the web for an agent, `[search]`'s: by default a model
     /// whose provider does.
     pub search: crate::settings::SearchSettings,
+    /// The browsers this host's agents have.
+    pub browser: crate::browsers::BrowserSettings,
     /// The checks a pass must have run, by folder, before a person's
     /// standing answer publishes it, `[verify]`'s: given to every broker,
     /// workspace service and publish question the runtime builds, and named in
@@ -330,6 +332,13 @@ pub struct RuntimeConfig {
     /// runtime directory, `$XDG_RUNTIME_DIR/oath/egress`; a directory of its
     /// own for a test, so nothing it runs leaves a socket among the host's.
     pub egress_root: Option<PathBuf>,
+    /// What the egress gateways ask for names and dial through, in place of the
+    /// system's: a test's own.
+    #[cfg(feature = "egress-test-seam")]
+    pub(crate) egress_seam: Option<(
+        std::sync::Arc<dyn oath_execution::egress::resolve::Resolver>,
+        std::sync::Arc<dyn oath_execution::egress::resolve::Connector>,
+    )>,
     /// The step a sandbox runs before its command to apply Landlock's
     /// restriction on named sockets, where the kernel offers it: the
     /// installed binary's hidden subcommand, which the command line names.
@@ -438,6 +447,19 @@ pub enum EmbeddingConfig {
     },
 }
 
+impl EmbeddingConfig {
+    /// Whether what it is given goes no further than this computer or this host's network.
+    #[must_use]
+    pub fn stays_near(&self) -> bool {
+        match self {
+            Self::Local { .. } => true,
+            Self::Endpoint {
+                url, local_network, ..
+            } => *local_network || oath_inference::http::is_this_machine(url),
+        }
+    }
+}
+
 impl RuntimeConfig {
     /// A configuration that authorizes nothing.
     ///
@@ -463,6 +485,7 @@ impl RuntimeConfig {
             kernels: crate::kernels::KernelBounds::default(),
             notify: crate::settings::NotifySettings::default(),
             search: crate::settings::SearchSettings::default(),
+            browser: crate::browsers::BrowserSettings::default(),
             required_checks: crate::required_checks::VerifySettings::none(),
             state_dir: None,
             reserved_paths: Vec::new(),
@@ -474,6 +497,8 @@ impl RuntimeConfig {
             file_reader: None,
             egress_authority: None,
             egress_root: None,
+            #[cfg(feature = "egress-test-seam")]
+            egress_seam: None,
             program_agents: None,
             landlock_step: None,
             landlock_probe: None,
@@ -724,6 +749,20 @@ impl RuntimeConfig {
         self
     }
 
+    /// Have the egress gateways ask `resolver` for names and dial through `connector`: a
+    /// test's server in the web's place, the address policy unchanged.
+    #[cfg(feature = "egress-test-seam")]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_egress_seam(
+        mut self,
+        resolver: std::sync::Arc<dyn oath_execution::egress::resolve::Resolver>,
+        connector: std::sync::Arc<dyn oath_execution::egress::resolve::Connector>,
+    ) -> Self {
+        self.egress_seam = Some((resolver, connector));
+        self
+    }
+
     /// Apply Landlock's restriction on named sockets in every sandbox through
     /// `step`, where the kernel offers it.
     #[must_use]
@@ -827,6 +866,13 @@ impl RuntimeConfig {
     #[must_use]
     pub fn with_notify(mut self, notify: crate::settings::NotifySettings) -> Self {
         self.notify = notify;
+        self
+    }
+
+    /// Run agents' browsers as `browser`, `[browser]`'s, says.
+    #[must_use]
+    pub fn with_browser(mut self, browser: crate::browsers::BrowserSettings) -> Self {
+        self.browser = browser;
         self
     }
 
@@ -1003,6 +1049,9 @@ pub fn tool_capabilities() -> Vec<&'static str> {
         // The agent's own working memory.
         "memory.note",
         "history.read",
+        // Pages: what an agent serves itself, and sites each asked about.
+        "browser.read",
+        "browser.act",
         // Delegating to, joining and cancelling a child agent.
         "agents.spawn",
         "agents.cancel",
@@ -1103,7 +1152,7 @@ mod tests {
     #[test]
     fn the_named_tool_set_parses_and_covers_every_tool() {
         let config = config().granting(tool_capabilities()).unwrap();
-        assert_eq!(config.granted_capabilities.len(), 16);
+        assert_eq!(config.granted_capabilities.len(), 18);
         // Every namespace the tools reach, and nothing else: no network and
         // no secrets. Agents, to delegate, join and cancel, and to message.
         for capability in &config.granted_capabilities {
@@ -1112,6 +1161,7 @@ mod tests {
                 oath_core::capability::CapabilityNamespace::Filesystem
                     | oath_core::capability::CapabilityNamespace::Process
                     | oath_core::capability::CapabilityNamespace::Artifact
+                    | oath_core::capability::CapabilityNamespace::Browser
                     | oath_core::capability::CapabilityNamespace::Memory
                     | oath_core::capability::CapabilityNamespace::History
                     | oath_core::capability::CapabilityNamespace::Agents

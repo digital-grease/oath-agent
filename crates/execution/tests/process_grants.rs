@@ -1812,10 +1812,6 @@ fn a_process_not_granted_a_reference_never_sees_it() {
                 dispatch: None,
                 protection: oath_execution::protected::Protection::fixed(),
                 elevated: oath_execution::supervisor::Elevated {
-                    shared: None,
-                    tools: None,
-                    process_id: None,
-                    destinations: Vec::new(),
                     secrets: vec![(
                         oath_core::sandbox::SecretReference {
                             variable: VARIABLE.into(),
@@ -1824,8 +1820,7 @@ fn a_process_not_granted_a_reference_never_sees_it() {
                         },
                         Secret::new(VALUE.to_owned()),
                     )],
-                    stand_ins: Vec::new(),
-                    secret_paths: Vec::new(),
+                    ..oath_execution::supervisor::Elevated::none()
                 },
             }),
         )
@@ -1855,6 +1850,7 @@ fn a_launch_delivers_only_the_values_its_spec_names() {
         masks: None,
         landlock: None,
         toolchain: None,
+        files: None,
     };
     let rt = runtime();
     let plain = rt

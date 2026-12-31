@@ -262,6 +262,7 @@ impl Lab {
                 },
                 environment: vec!["PATH".into()],
                 syscall_filter: None,
+                browser: None,
             },
             status: SandboxStatus::Active,
             created_at: now,

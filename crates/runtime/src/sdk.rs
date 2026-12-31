@@ -119,6 +119,7 @@ pub const SDK_METHODS: &[SdkMethod] = &[
     SdkMethod::tool("artifacts", "read", "artifact.read"),
     SdkMethod::tool("artifacts", "search", "artifact.search"),
     SdkMethod::tool("web", "search", "web.search"),
+    SdkMethod::tool("browser", "run", "browser"),
     SdkMethod::export("skills", "invoke"),
     SdkMethod::tool("memory", "search", "memory.search"),
     SdkMethod::tool("memory", "get", "memory.get"),
@@ -421,6 +422,13 @@ pub fn result_authority(
                 .is_some_and(|by| by.starts_with("deployment:")) =>
         {
             EvidenceAuthority::AgentInference
+        }
+        // What the agent serves itself is as its commands find it, and what a page of the web
+        // says is that page's.
+        crate::browsers::TOOL
+            if value.is_none_or(|value| value["outside"] != serde_json::json!(false)) =>
+        {
+            EvidenceAuthority::ExternalSource
         }
         mcp if crate::resources::answers_from_a_server(mcp) => EvidenceAuthority::ExternalSource,
         crate::remote_tasks::TOOL => EvidenceAuthority::ExternalAgentAssertion,

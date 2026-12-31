@@ -187,7 +187,8 @@ impl CommandLine {
     /// this command, with runs of spaces and tabs taken as one space and the
     /// ends trimmed: its program and arguments joined by spaces, or split as a
     /// POSIX shell splits words, the program as given or by its file name; or,
-    /// for a shell given `-c` and a script, that script. A line break is never
+    /// for a shell given `-c` and a script, that script; or, for the checks of a page
+    /// ([`crate::browser::CHECKS`]), the page by its address. A line break is never
     /// taken as a space: a script of two lines is named only by its two lines,
     /// so a subject cannot show one command where the run held two, as `cargo
     /// test #` and `exit 0` on the next line would.
@@ -218,6 +219,11 @@ impl CommandLine {
             {
                 return true;
             }
+        }
+        if self.program == crate::browser::CHECKS
+            && let ([page], Some(("browser", said))) = (self.args.as_slice(), said.split_once(' '))
+        {
+            return crate::browser::page_of(said) == *page;
         }
         SCRIPT_SHELLS.contains(&file_name)
             && self.args.len() >= 2

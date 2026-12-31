@@ -581,6 +581,8 @@ pub(crate) struct PythonHost {
     artifacts: Arc<dyn ArtifactStore>,
     clock: Arc<dyn Clock>,
     supervisor: Arc<ProcessSupervisor>,
+    /// What its agent's other processes share, which a kernel is among.
+    loopbacks: Arc<crate::loopbacks::Loopbacks>,
     roots: crate::roots::RootDirectories,
     data_dir: Option<PathBuf>,
     kernels: std::sync::Mutex<HashMap<SessionId, Slot>>,
@@ -601,8 +603,10 @@ impl PythonHost {
         roots: crate::roots::RootDirectories,
         data_dir: Option<PathBuf>,
         bounds: KernelBounds,
+        loopbacks: Arc<crate::loopbacks::Loopbacks>,
     ) -> Self {
         Self {
+            loopbacks,
             db,
             writer,
             artifacts,
@@ -830,10 +834,17 @@ impl PythonHost {
         let workspace_root = self.roots.path(owner.workspace_id).ok_or_else(|| {
             RuntimeError::Configuration("the session's workspace is not open on this host".into())
         })?;
+        let shared = match self.loopbacks.of(owner.session_id, owner.agent_id) {
+            Some(own) => own.get().await.ok(),
+            None => None,
+        };
         let channelled = self
             .supervisor
             .start_channelled(Launch {
-                elevated: oath_execution::supervisor::Elevated::none(),
+                elevated: oath_execution::supervisor::Elevated {
+                    shared,
+                    ..oath_execution::supervisor::Elevated::none()
+                },
                 context: &context,
                 access,
                 workspace_root: &workspace_root,

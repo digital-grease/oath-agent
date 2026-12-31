@@ -2,14 +2,17 @@
 //!
 //! Every sandbox has a network namespace of its own with loopback alone, so a
 //! server one command starts is reached by nothing another command does, and a
-//! `/tmp` of its own, so what one leaves there the next does not find. A
-//! delegated worker's commands may be given one of each between them instead:
+//! `/tmp` of its own, so what one leaves there the next does not find. One
+//! agent's commands are given one of each between them instead:
 //! the same nothing, a namespace with loopback and no way out, and an empty
 //! folder, joined by each of its sandboxes and by nobody else's. A test then
 //! reaches the server started before it at `localhost`, or at a socket in
 //! `/tmp`, and neither reaches the host or any other worker's.
 //!
 //! # Made once, joined by each launch
+//!
+//! A delegated program's is made as it is set to work, and an agent's when a
+//! command of its first runs ([`Own`]).
 //!
 //! The namespace is made by bubblewrap, which brings its loopback up, holding
 //! nothing else, and is then let go of: what keeps it is the two descriptors
@@ -253,6 +256,56 @@ impl Shared {
         &self.tmp
     }
 
+    /// Leave `bytes` in its `/tmp` for its commands, as `name` or as near to it as is free, and
+    /// say where they find it.
+    ///
+    /// # Errors
+    ///
+    /// Why it could not be written.
+    pub fn leave(&self, name: &str, bytes: &[u8]) -> io::Result<String> {
+        use rustix::fs::{Mode, OFlags, ResolveFlags};
+        use std::io::Write as _;
+        if name.is_empty() || name.contains('/') || matches!(name, "." | "..") {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a file's name is no path",
+            ));
+        }
+        let tmp = rustix::fs::open(
+            &*self.tmp,
+            OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        let (stem, ending) = match name.rsplit_once('.') {
+            Some((stem, ending)) if !stem.is_empty() => (stem, format!(".{ending}")),
+            _ => (name, String::new()),
+        };
+        for again in 1..=1_000 {
+            let named = if again == 1 {
+                name.to_owned()
+            } else {
+                format!("{stem}-{again}{ending}")
+            };
+            // Made anew and through no link: its commands write there too.
+            let made = rustix::fs::openat2(
+                &tmp,
+                &named,
+                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
+                Mode::from(0o600),
+                ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS,
+            );
+            match made {
+                Ok(made) => {
+                    std::fs::File::from(made).write_all(bytes)?;
+                    return Ok(format!("{}/{named}", super::TMP_TARGET));
+                }
+                Err(rustix::io::Errno::EXIST) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Err(io::Error::other("too many files there have that name"))
+    }
+
     /// The words before bubblewrap's own path that join it.
     pub(super) fn joining() -> Vec<std::ffi::OsString> {
         [
@@ -278,6 +331,121 @@ impl Shared {
             (USER_DESCRIPTOR, self.namespaces.user.try_clone()?),
             (NETWORK_DESCRIPTOR, self.namespaces.network.try_clone()?),
         ])
+    }
+}
+
+/// A folder of the host's for one agent's sandboxes, this user's alone, removed
+/// once nothing holds this.
+#[derive(Debug)]
+pub struct Folder {
+    path: PathBuf,
+    /// Held while this stands, so that a host that starts can tell a folder in
+    /// use from one its host died with.
+    lock: Option<std::fs::File>,
+}
+
+/// The file in each such folder that is locked while it is in use.
+const LOCK: &str = "in-use";
+
+impl Folder {
+    /// The one at `path`, made if it is not there.
+    ///
+    /// # Errors
+    ///
+    /// Why it could not be made and held.
+    pub fn at(path: impl Into<PathBuf>) -> io::Result<Self> {
+        let path: PathBuf = path.into();
+        folder_of_its_own(&path)?;
+        let lock = std::fs::File::create(path.join(LOCK))?;
+        rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive)?;
+        Ok(Self {
+            path,
+            lock: Some(lock),
+        })
+    }
+
+    /// Where it is.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Remove every such folder below `all` whose host is gone.
+    pub fn sweep(all: &Path) {
+        let Ok(folders) = std::fs::read_dir(all) else {
+            return;
+        };
+        for folder in folders.flatten().map(|entry| entry.path()) {
+            let unused = match std::fs::File::open(folder.join(LOCK)) {
+                Ok(lock) => {
+                    rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive)
+                        .is_ok()
+                }
+                // Made and not yet locked, or none of these: left.
+                Err(_) => false,
+            };
+            if unused && private(&folder) {
+                remove(&folder);
+            }
+        }
+    }
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        remove(&self.path);
+        drop(self.lock.take());
+    }
+}
+
+/// One agent's [`Shared`], made when a command of its first needs it, and the
+/// folder it is in removed once nothing holds this.
+#[derive(Debug)]
+pub struct Own {
+    // Let go of first: what is in the folder is in use while it stands.
+    made: tokio::sync::Mutex<Option<Result<Shared, String>>>,
+    launcher: PathBuf,
+    folder: Folder,
+}
+
+impl Own {
+    /// One in `folder`, made if it is not there, whose namespace the bubblewrap
+    /// at `launcher` will make.
+    ///
+    /// # Errors
+    ///
+    /// Why the folder could not be made and held.
+    pub fn at(launcher: impl Into<PathBuf>, folder: impl Into<PathBuf>) -> io::Result<Self> {
+        Ok(Self {
+            made: tokio::sync::Mutex::default(),
+            launcher: launcher.into(),
+            folder: Folder::at(folder)?,
+        })
+    }
+
+    /// The network and the folder themselves. Must be called within a Tokio
+    /// runtime.
+    ///
+    /// # Errors
+    ///
+    /// Why they could not be made, which is not tried again.
+    pub async fn get(&self) -> Result<Shared, String> {
+        let mut made = self.made.lock().await;
+        if let Some(made) = &*made {
+            return made.clone();
+        }
+        let shared = Shared::make(&self.launcher, self.folder.path().join("tmp"))
+            .await
+            .map_err(|error| error.to_string());
+        made.insert(shared).clone()
+    }
+}
+
+/// Remove `folder` and what an agent's commands left in it.
+fn remove(folder: &Path) {
+    if let Err(error) = crate::isolation::remove_whole(folder) {
+        let folder = folder.display();
+        tracing::warn!(%folder, %error, "a folder an agent's commands shared was not removed");
     }
 }
 

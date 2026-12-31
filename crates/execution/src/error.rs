@@ -52,6 +52,17 @@ pub enum CapabilityError {
         resource_scope: oath_core::capability::ResourceScope,
     },
 
+    /// What was asked for names machines on a person's own network, and where
+    /// each is has to be found before the question can say so.
+    ///
+    /// Not a refusal, and nothing was decided: whoever asked finds them
+    /// ([`crate::egress::own_network::OwnNetwork::find`]) and asks again.
+    #[error("where these are on the network is not known yet: {}", names.iter().map(ToString::to_string).collect::<Vec<_>>().join(", "))]
+    NamesToFind {
+        /// The names.
+        names: Vec<oath_core::egress::NetworkDestination>,
+    },
+
     /// The authorization presented does not cover what the call needs.
     ///
     /// A programming error in the caller, not a refusal: authority was never
@@ -312,6 +323,7 @@ impl CapabilityError {
             | Self::Timeout { .. }
             | Self::Cancelled { .. }
             | Self::Interrupted { .. }
+            | Self::NamesToFind { .. }
             | Self::Storage(_)
             | Self::Io { .. } => "failed",
         }

@@ -40,6 +40,9 @@ ALLOWED: dict[str, set[str]] = {
     # installed binary may link it, whose hidden subcommand it is. No crate of the
     # host's has a parser of such a file beside its state.
     "oath-look": {"oath-core"},
+    # What works a browser over its own protocol: the domain, and nothing of the
+    # host's, which starts the browser and hands it the pipe.
+    "oath-browser": {"oath-core"},
     "oath-cognition": {"oath-core", "oath-store"},
     "oath-inference": {"oath-core", "oath-telemetry"},
     "oath-execution": {"oath-core", "oath-store", "oath-telemetry"},
@@ -47,6 +50,7 @@ ALLOWED: dict[str, set[str]] = {
     "oath-protocol": {"oath-core"},
     "oath-runtime": {
         "oath-core",
+        "oath-browser",
         "oath-store",
         "oath-cognition",
         "oath-inference",
@@ -103,6 +107,8 @@ ALLOWED: dict[str, set[str]] = {
 TESTS_ONLY: dict[str, set[str]] = {
     # The sandbox a stranger's file is read in, driven with the installed binary.
     "oath-cli": {"oath-execution"},
+    # What speaks to a browser, driving one in the sandbox it is started in.
+    "oath-execution": {"oath-browser"},
     # What reads such a file, called as it is where a library's test has no binary.
     "oath-runtime": {"oath-look"},
 }

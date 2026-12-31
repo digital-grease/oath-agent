@@ -96,6 +96,9 @@ pub struct PreparedRun {
     pub command: CommandLine,
     /// Where it may connect.
     pub destinations: Vec<NetworkDestination>,
+    /// Where on its person's own network it may, as its file names each: whoever
+    /// launches it finds where they are first.
+    pub local_network: Vec<NetworkDestination>,
     /// What it is told first on its standard input, before any conversation:
     /// what opens its keyring, for a program that has one.
     pub first_line: Option<zeroize::Zeroizing<Vec<u8>>>,
@@ -238,6 +241,7 @@ impl ProgramRun<'_> {
                 &known.arguments(),
             ),
             destinations: program.destinations,
+            local_network: Vec::new(),
             first_line: sign_in.first_line(),
             tools: self.tools.cloned(),
             words_left_out,
@@ -360,6 +364,7 @@ impl ProgramRun<'_> {
                 &program.arguments,
             ),
             destinations: program.destinations,
+            local_network: super::known::local_network(self.config)?,
             first_line: self.sign_in.and_then(ProgramSignIn::first_line),
             tools: self.tools.filter(|_| converses).cloned(),
             words_left_out,

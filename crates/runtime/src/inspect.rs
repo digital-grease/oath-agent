@@ -350,7 +350,7 @@ pub fn agent(
     let result = agent_repo::result_for_agent(&reader, agent_id)?;
     drop(reader);
     let all = events.read(&EventQuery::for_session(session_id))?;
-    let spent = crate::agents::spend_of(all.iter().filter(|e| e.agent_id == Some(agent_id)));
+    let spent = crate::agents::spent_by(&all, |e| e.agent_id == Some(agent_id));
     Ok(Some(AgentInspection {
         instance,
         profile,

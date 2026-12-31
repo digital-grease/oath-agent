@@ -140,6 +140,7 @@ pub mod address;
 pub mod agent;
 pub mod artifact;
 pub mod authority;
+pub mod browser;
 pub mod budget;
 pub mod capability;
 pub mod checkpoint;

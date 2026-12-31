@@ -1184,7 +1184,7 @@ fn named(source: &Source, format: &str) -> String {
 
 /// `bytes`, a picture a sandbox made, held to what any image shown is held to: itself, or
 /// a copy where it is too large.
-fn checked(media_type: &str, bytes: Vec<u8>) -> Option<(ImageFacts, Vec<u8>)> {
+pub(crate) fn checked(media_type: &str, bytes: Vec<u8>) -> Option<(ImageFacts, Vec<u8>)> {
     match oath_core::image::inspect(media_type, &bytes) {
         Ok(facts) => Some((facts, bytes)),
         Err(_) => copy_of(media_type, &bytes).ok(),

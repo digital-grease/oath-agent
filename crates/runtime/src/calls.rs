@@ -121,7 +121,13 @@ impl CallLedger<'_> {
             // person's MCP prompt arguments are their own words and never a
             // call; a `patch`'s content and an `exec`'s command stay on the
             // host, and what a process sends is the egress gateway's.
-            name if name.starts_with("mcp.") || name == crate::resources::TOOL => {
+            // And a search's, whose words go to whoever answers it.
+            name if name.starts_with("mcp.")
+                || name == crate::resources::TOOL
+                || name == crate::searching::TOOL
+                // And what is typed at a page of the web, or the address it is sent to.
+                || matches!(name, crate::browsers::GO | crate::browsers::DO) =>
+            {
                 crate::extensions::screen_sent(&call.arguments).map(|reason| {
                     format!(
                         "withheld: the call's arguments hold {reason}, so they were not recorded \
@@ -210,11 +216,12 @@ impl CallLedger<'_> {
                 }],
             )
         };
+        let (capabilities, grant_ids) = prepared.granted();
         let authorized = step(
             DomainEvent::OperationAuthorized(oath_core::event::OperationAuthorized {
                 operation_id,
-                capabilities: prepared.authorization().capabilities(),
-                grant_ids: prepared.authorization().grant_ids(),
+                capabilities,
+                grant_ids,
             }),
             OperationStatus::Authorized,
             caused_by,
@@ -513,7 +520,11 @@ impl CallLedger<'_> {
             workspace_id,
             operation: None,
         };
-        let mut reason = match self.catalog.search_question(&context, call) {
+        let worded = self
+            .catalog
+            .search_question(&context, call)
+            .or_else(|| browsers_question(call, capability, resource_scope));
+        let mut reason = match worded {
             Some(question) => match asker {
                 Asker::Model => question,
                 Asker::Code => format!("from Python, {question}"),
@@ -695,6 +706,11 @@ pub(crate) fn question_reason(
                 named.join(", ")
             )
         }
+        ("network.lan", ResourceScope::Network { destinations }) => format!(
+            "{tool} asks that {process} reach {} through the host's egress gateway \
+             (network.lan){declared}",
+            on_your_network(destinations)
+        ),
         ("workspace.protected_path_write", ResourceScope::WorkspacePath { path, .. }) => {
             // A control character, which a path may hold, and every character
             // no person can see, as its escape, so the reason stays one line
@@ -728,5 +744,76 @@ pub(crate) fn question_reason(
             )
         }
         _ => format!("{tool} needs {capability}"),
+    }
+}
+
+/// What a person is asked of a call of a browser's that is to go to a site: `None` for any other.
+fn browsers_question(
+    call: &ToolCall,
+    capability: &oath_core::capability::Capability,
+    scope: &oath_core::capability::ResourceScope,
+) -> Option<String> {
+    use oath_core::capability::ResourceScope;
+    use oath_core::egress::NetworkDestination::{Host, HostSuffix};
+    let steps = crate::browsers::in_question(&call.name, &call.arguments)?;
+    let ResourceScope::Network { destinations } = scope else {
+        return None;
+    };
+    let capability = capability.to_string();
+    let to = if capability == "network.lan" {
+        on_your_network(destinations)
+    } else {
+        let mut names: Vec<String> = Vec::new();
+        let mut below = false;
+        for destination in destinations {
+            let name = match destination {
+                Host { host, .. } => host.as_str().to_owned(),
+                HostSuffix { .. } => {
+                    below = true;
+                    continue;
+                }
+                other => other.to_string(),
+            };
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        let names = names.join(", ");
+        if below {
+            format!("{names} and what is below that name")
+        } else {
+            names
+        }
+    };
+    Some(format!(
+        "its browser would go to {to}, until it leaves there ({capability}); {steps}"
+    ))
+}
+
+/// Where on its person's own network `destinations` say, in the words of a
+/// question: each machine by its name, and the addresses it is at, one of this
+/// computer's own said to be.
+fn on_your_network(destinations: &[oath_core::egress::NetworkDestination]) -> String {
+    use oath_core::egress::NetworkDestination::AddressRange;
+    let (addresses, names): (Vec<_>, Vec<_>) = destinations
+        .iter()
+        .partition(|destination| matches!(destination, AddressRange { .. }));
+    let addresses: Vec<String> = addresses
+        .into_iter()
+        .map(|destination| match destination {
+            AddressRange { range, .. }
+                if oath_execution::egress::own_network::is_this_computer(range.address()) =>
+            {
+                format!("{destination}, which is this computer")
+            }
+            _ => destination.to_string(),
+        })
+        .collect();
+    let names: Vec<String> = names.into_iter().map(ToString::to_string).collect();
+    let addresses = addresses.join(", ");
+    if names.is_empty() {
+        format!("{addresses} on your own network")
+    } else {
+        format!("{} on your own network, at {addresses}", names.join(", "))
     }
 }

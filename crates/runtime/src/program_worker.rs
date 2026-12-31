@@ -829,6 +829,7 @@ impl Worker {
         let outcome = self.through(&mut inbox, &mut so_far).await;
         // Nothing of its may still write in its view as that is read.
         self.supervisor.shutdown_of(self.calls.starter()).await;
+        self.calls.end_browser(&self.context).await;
         if let Err(error) = self.record(outcome, so_far) {
             tracing::error!(%error, task = %self.given.id, "what became of a program's task could not be recorded");
         }
@@ -1078,10 +1079,17 @@ impl Worker {
             runtime: Some(&self.host.runtime),
         }
         .prepare();
-        match prepared {
-            Ok(prepared) => Ok((prepared, folder, server)),
-            Err(error) => Err(error.to_string()),
+        let mut prepared = prepared.map_err(|error| error.to_string())?;
+        // Where each machine of its person's own network is as it starts: it
+        // reaches them there and nowhere else until it is started again.
+        if !prepared.local_network.is_empty() {
+            let own = self
+                .supervisor
+                .own_network()
+                .ok_or("this host runs no egress gateway, which `local_network` needs")?;
+            prepared.local_network = own.found(&prepared.local_network).await?;
         }
+        Ok((prepared, folder, server))
     }
 
     /// The launch of `prepared` as `process_id`.
@@ -1119,6 +1127,7 @@ impl Worker {
             elevated: Elevated {
                 process_id: Some(process_id),
                 destinations,
+                local_network: prepared.local_network.clone(),
                 secrets: credentials.secrets,
                 stand_ins: credentials.stand_ins,
                 tools: prepared.tools.clone(),

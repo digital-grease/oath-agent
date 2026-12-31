@@ -847,6 +847,7 @@ mod tests {
             masks: None,
             landlock: None,
             toolchain: None,
+            files: None,
         };
         let backend = BubblewrapBackend::locate();
         let mut prepared = runtime

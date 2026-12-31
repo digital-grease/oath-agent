@@ -679,7 +679,7 @@ impl Outside<'_> {
         mounts.extend(program.mounts.iter().cloned());
         let layout = SystemLayout::discover();
         let spec = derive_spec(WorkspaceAccess::ReadWrite, false, &layout);
-        let mut spec = with_gateway(spec, &program.destinations, &layout);
+        let mut spec = with_gateway(spec, &program.destinations, &[], &layout);
         if tools.is_some() {
             spec = with_tools(spec);
         }
@@ -712,6 +712,7 @@ impl Outside<'_> {
             masks: None,
             landlock: self.landlock.step().cloned(),
             toolchain: None,
+            files: None,
         };
         let prepared = self
             .backend

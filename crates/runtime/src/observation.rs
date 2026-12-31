@@ -457,10 +457,12 @@ impl Observation {
         self.answered(standing, fragment)
     }
 
-    /// Whether it is an `artifact.view`'s that showed an image.
+    /// Whether it is an `artifact.view`'s that showed an image, or a browser's that did.
     #[must_use]
     pub fn is_a_look(&self) -> bool {
-        self.tool == "artifact.view" && !self.failed
+        !self.failed
+            && (self.tool == "artifact.view"
+                || self.tool == crate::browsers::TOOL && !self.shown.is_empty())
     }
 
     /// A result the same as the one `earlier` returned before it in the
@@ -612,8 +614,9 @@ impl Observation {
         let shown = Rendering::new(
             Fidelity::Full,
             format!(
-                "{line}\n{follows} operation {} (artifact.view) {} this result",
+                "{line}\n{follows} operation {} ({}) {} this result",
                 self.operation_id,
+                self.tool,
                 if pending.viewed.len() == 1 {
                     "follows"
                 } else {

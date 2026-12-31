@@ -43,8 +43,9 @@
 //!
 //! **Provisional**: the IANA special-purpose registries' ranges that are not
 //! globally reachable, read strictly, with `192.0.0.0/24` refused whole and
-//! Azure's endpoint added. `network.lan` is not built, so a private address is
-//! refused whatever is granted.
+//! Azure's endpoint added. A private address is refused whatever `network.connect`
+//! reaches: only `network.lan`, asked for by name and address, reaches one, and
+//! only one that is on a person's own network ([`on_own_network`]).
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
@@ -79,6 +80,17 @@ pub const METADATA_ENDPOINTS: [IpAddr; 2] = [
     IpAddr::V6(Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254)),
 ];
 
+/// Where clouds answer for a machine's credentials at an address that looks
+/// like a person's own network: Amazon's, Google's and Alibaba's.
+const PRIVATE_METADATA: [(u128, u32); 3] = [
+    // `fd00:ec2::/32`, all of it Amazon's own services.
+    (0xfd00_0ec2_0000_0000_0000_0000_0000_0000, 32),
+    // `fd20:ce::254`.
+    (0xfd20_00ce_0000_0000_0000_0000_0000_0254, 128),
+    // `100.100.100.200`, as an IPv4-mapped address.
+    (0x0000_0000_0000_0000_0000_ffff_6464_64c8, 128),
+];
+
 /// Azure's platform endpoint, which answers its virtual machines' metadata
 /// and agent requests at an address no other class covers.
 const AZURE_PLATFORM: Ipv4Addr = Ipv4Addr::new(168, 63, 129, 16);
@@ -100,6 +112,24 @@ pub fn refused(address: IpAddr) -> Option<RefusedClass> {
 #[must_use]
 pub fn canonical(address: IpAddr) -> IpAddr {
     address.to_canonical()
+}
+
+/// Whether `address` is one of a person's own network, which `network.lan` may
+/// reach: private, or shared as a private overlay's are, and no cloud's metadata
+/// endpoint. One carried in another address's form is not: what answers there is
+/// the network that translates it.
+#[must_use]
+pub fn on_own_network(address: IpAddr) -> bool {
+    let address = canonical(address);
+    let bits = match address {
+        IpAddr::V4(v4) => u128::from(v4.to_ipv6_mapped()),
+        IpAddr::V6(v6) if in_v6(v6, 0xfc00_0000_0000_0000_0000_0000_0000_0000, 7) => u128::from(v6),
+        IpAddr::V6(_) => return false,
+    };
+    refused(address) == Some(RefusedClass::Private)
+        && !PRIVATE_METADATA
+            .iter()
+            .any(|(network, prefix)| in_v6(Ipv6Addr::from(bits), *network, *prefix))
 }
 
 /// Of the refused classes, those a fetch may still reach because the
@@ -316,6 +346,44 @@ mod tests {
             canonical("::ffff:93.184.215.14".parse().unwrap()),
             "93.184.215.14".parse::<IpAddr>().unwrap()
         );
+    }
+
+    // A person's own network is what is private and nothing else: never this
+    // computer's loopback, never where a cloud keeps a machine's credentials, and
+    // never an address another one carries.
+    #[test]
+    fn a_persons_own_network_holds_no_loopback_and_no_metadata() {
+        let own = |text: &str| on_own_network(text.parse().unwrap());
+        for address in [
+            "10.0.0.1",
+            "172.17.0.2",
+            "192.168.1.13",
+            "100.64.0.7",
+            "::ffff:192.168.1.13",
+            "fd12:3456:789a::1",
+        ] {
+            assert!(own(address), "{address}");
+        }
+        for address in [
+            "127.0.0.1",
+            "::1",
+            "0.0.0.0",
+            "169.254.169.254",
+            "169.254.1.1",
+            "fe80::1",
+            "100.100.100.200",
+            "::ffff:100.100.100.200",
+            "168.63.129.16",
+            "fd00:ec2::254",
+            "fd00:ec2::23",
+            "fd20:ce::254",
+            "64:ff9b::c0a8:10d",
+            "2002:c0a8:010d::1",
+            "93.184.215.14",
+            "224.0.0.251",
+        ] {
+            assert!(!own(address), "{address}");
+        }
     }
 
     // A fetch follows a remote server's URL to loopback, link-local or a

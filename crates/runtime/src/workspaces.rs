@@ -44,6 +44,13 @@ pub fn recover_processes(
             "recorded kernels a previous host left as lost"
         );
     }
+    let browsers = crate::browsers::recover(db, writer, clock, cause)?;
+    if browsers > 0 {
+        tracing::info!(
+            count = browsers,
+            "recorded browsers a previous host left as lost"
+        );
+    }
     let lost = oath_execution::background::recover_processes(db, writer, clock, cause)?;
     if !lost.is_empty() {
         tracing::info!(

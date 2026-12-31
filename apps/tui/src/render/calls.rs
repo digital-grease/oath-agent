@@ -147,6 +147,36 @@ fn summary(tool: &str, arguments: Option<&Value>, changed: Option<(String, u32)>
                 format!("searched the web for {}", queries.join(" and "))
             }
         }
+        "browser" => {
+            let steps: Vec<String> = field("steps")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .map(oath_core::browser::in_words)
+                .collect();
+            if steps.is_empty() {
+                "worked its browser".to_owned()
+            } else {
+                format!(
+                    "in its browser: {}",
+                    cut(&steps.join(", "), SUMMARY_VALUE * 2)
+                )
+            }
+        }
+        "browser.go" => or(
+            text("url").map(|url| format!("its browser went on to {url}")),
+            "its browser went on",
+        ),
+        "browser.do" => {
+            let step = field("step").map(oath_core::browser::in_words);
+            let at = text("at");
+            match (step, at) {
+                (Some(step), Some(at)) => {
+                    format!("in its browser: {} at {at}", cut(&step, SUMMARY_VALUE))
+                }
+                _ => "worked its browser".to_owned(),
+            }
+        }
         "python.execute" => {
             let code = field("code").and_then(Value::as_str).unwrap_or("");
             let mut lines = code.lines().map(str::trim).filter(|line| !line.is_empty());
@@ -588,6 +618,23 @@ mod tests {
                 serde_json::json!({ "queries": ["rust 2.0", "tokio news"] })
             ),
             "searched the web for \"rust 2.0\" and \"tokio news\""
+        );
+        assert_eq!(
+            said(
+                "browser",
+                serde_json::json!({ "steps": [
+                    { "do": "navigate", "url": "localhost:3000" },
+                    { "do": "left_click", "ref": "ref_3" }
+                ] })
+            ),
+            "in its browser: navigate localhost:3000, left_click ref_3"
+        );
+        assert_eq!(
+            said(
+                "browser.do",
+                serde_json::json!({ "step": { "do": "key", "keys": "Enter" }, "at": "https://shop.example/" })
+            ),
+            "in its browser: key Enter at https://shop.example/"
         );
         assert_eq!(
             said(

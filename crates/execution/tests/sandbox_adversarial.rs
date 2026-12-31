@@ -1861,6 +1861,7 @@ fn the_hosts_probe_says_offered_exactly_where_a_sandbox_can_be_restricted() {
         masks: None,
         landlock: Some(test_landlock_step()),
         toolchain: None,
+        files: None,
     };
     let prepared = runtime().block_on(bubblewrap().prepare(&spec, &bindings));
     match probe() {

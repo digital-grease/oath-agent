@@ -75,6 +75,7 @@ fn process(h: &Harness, b: &Bootstrap) -> Process {
             environment: vec!["PATH".into()],
             syscall_filter: None,
             path: Vec::new(),
+            browser: None,
         },
         status: SandboxStatus::Active,
         created_at: h.now(),

@@ -23,8 +23,8 @@ use oath_runtime::policy_files::{
 };
 use oath_runtime::required_checks::{VERIFY_KEYS, VERIFY_REQUIRED_KEYS};
 use oath_runtime::settings::{
-    GRANTS_KEYS, MEMORY_KEYS, NOTIFY_KEYS, PYTHON_KEYS, SANDBOX_KEYS, SEARCH_KEYS, SHELL_KEYS,
-    TURN_KEYS, TURN_UNATTENDED_KEYS,
+    BROWSER_KEYS, GRANTS_KEYS, MEMORY_KEYS, NOTIFY_KEYS, PYTHON_KEYS, SANDBOX_KEYS, SEARCH_KEYS,
+    SHELL_KEYS, TURN_KEYS, TURN_UNATTENDED_KEYS,
 };
 use oath_store::repository::policy;
 use oath_store::{Database, DatabaseConfig, EventWriter};
@@ -48,6 +48,7 @@ const CLASSIFIED: &[(&str, &[(&str, bool)])] = &[
             ("notify", true),
             // Whom the words of a search go to.
             ("search", true),
+            ("browser", true),
             // What a turn may spend before it is stopped; a file naming it that
             // is set aside refuses a start, as one naming `[grants]` does.
             ("turn", true),
@@ -110,6 +111,17 @@ const CLASSIFIED: &[(&str, &[(&str, bool)])] = &[
             ("region", true),
             ("city", true),
             ("timezone", true),
+        ],
+    ),
+    (
+        "config.toml [browser]",
+        &[
+            // A program the host runs, and whom its pages may speak to.
+            ("executable", true),
+            ("loads", true),
+            ("max", true),
+            // How long one nobody uses is kept.
+            ("idle_minutes", false),
         ],
     ),
     (
@@ -220,6 +232,7 @@ const CLASSIFIED: &[(&str, &[(&str, bool)])] = &[
             ("prompts", true),
             ("data", true),
             ("network", true),
+            ("local_network", true),
             ("env", true),
             ("pin", true),
             // An agent program's: what is run and as whom, what it may do and
@@ -261,6 +274,7 @@ fn read_keys() -> Vec<(&'static str, &'static [&'static str])> {
         ("config.toml [shell]", SHELL_KEYS),
         ("config.toml [notify]", NOTIFY_KEYS),
         ("config.toml [search]", SEARCH_KEYS),
+        ("config.toml [browser]", BROWSER_KEYS),
         ("config.toml [turn]", TURN_KEYS),
         ("config.toml [turn.unattended]", TURN_UNATTENDED_KEYS),
         ("config.toml [verify]", VERIFY_KEYS),
@@ -353,6 +367,20 @@ fn no_configuration_key_allows_more_empty_or_absent_than_today() {
         let search = config(text).search;
         assert_eq!((search.by, search.local_network), (None, None), "{text:?}");
     }
+
+    // No browser is run in place of the first found, and pages load what they need, only as a
+    // person's own words say otherwise.
+    for text in ["", "[browser]\n", "[browser]\nidle_minutes = 5\n"] {
+        let browser = config(text).browser;
+        assert_eq!(
+            (browser.executable, browser.loads, browser.max),
+            (None, None, None)
+        );
+    }
+    assert!(
+        parse_config_values("schema_version = 1\n[browser]\nexecutable = \"chromium\"\n").is_err(),
+        "a browser is named by where it is, never looked for by a name"
+    );
 
     // The checks a pass must have run before a standing answer publishes
     // it: absent or empty, none is required, as today, which narrows nothing

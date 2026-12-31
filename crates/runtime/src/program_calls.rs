@@ -184,11 +184,20 @@ pub(crate) struct Parts {
     pub(crate) heard: Arc<dyn Heard>,
     /// What is left, in micro-units, of what the turn it was delegated in may
     /// cost, where that is bounded.
-    pub(crate) cost_left: CostLeft,
+    pub(crate) left: TurnLeft,
 }
 
 /// Says what is left of what a turn may cost.
-pub(crate) type CostLeft = Box<dyn Fn() -> Option<u64> + Send + Sync>;
+pub(crate) type TurnLeft = Box<dyn Fn() -> Left + Send + Sync>;
+
+/// How much is left of a turn's bounds; none of one it has none of.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Left {
+    /// Of what it may cost, in micro-units.
+    pub(crate) cost_micros: Option<u64>,
+    /// Of what it may have models write, in tokens.
+    pub(crate) output_tokens: Option<u64>,
+}
 
 /// The calls of one program's task, for as long as it works.
 #[derive(Clone)]
@@ -320,6 +329,9 @@ struct Command {
     seconds: Option<u64>,
     #[serde(default)]
     sites: Vec<String>,
+    /// Machines of its person's own network it is to reach.
+    #[serde(default)]
+    local_sites: Vec<String>,
     #[serde(default)]
     credentials: BTreeMap<String, String>,
 }
@@ -434,11 +446,19 @@ impl Command {
             Some(seconds) => arguments["timeout_ms"] = seconds.saturating_mul(1_000).into(),
             None => {}
         }
-        if !self.sites.is_empty() {
-            let sites: Vec<String> = self.sites.iter().map(|written| site(written)).collect();
-            arguments["grants"] = json!([{
-                "capability": "network.connect", "destinations": sites
-            }]);
+        let grants: Vec<Value> = [
+            ("network.connect", &self.sites),
+            ("network.lan", &self.local_sites),
+        ]
+        .into_iter()
+        .filter(|(_, sites)| !sites.is_empty())
+        .map(|(capability, sites)| {
+            let sites: Vec<String> = sites.iter().map(|written| site(written)).collect();
+            json!({ "capability": capability, "destinations": sites })
+        })
+        .collect();
+        if !grants.is_empty() {
+            arguments["grants"] = grants.into();
         }
         if !self.credentials.is_empty() {
             arguments["env_refs"] = json!(self.credentials);
@@ -507,6 +527,11 @@ impl ProgramCalls {
     #[must_use]
     pub fn starter(&self) -> oath_execution::background::Starter {
         self.0.parts.starter()
+    }
+
+    /// End the browser its calls worked, where they did.
+    pub(crate) async fn end_browser(&self, context: &CapabilityContext) {
+        self.0.parts.catalog.end_browser(context).await;
     }
 }
 
@@ -590,6 +615,7 @@ impl Parts {
                     .filter(|_| !self.searches_itself),
             )
             .filter(|tool| as_they_are(&tool.name))
+            .chain(self.catalog.browser_descriptor_for(self.runs()))
             .collect();
         if let Some(extensions) = self.catalog.extensions() {
             // One that cannot be read costs the program what it was handed,
@@ -703,6 +729,11 @@ fn commands() -> Vec<OfferedTool> {
             "sites": {
                 "type": "array", "items": {"type": "string"},
                 "description": "Each site it needs to reach, such as registry.npmjs.org.",
+            },
+            "local_sites": {
+                "type": "array", "items": {"type": "string"},
+                "description": "Each machine of the person's own network it needs to reach, such \
+                                as nas.local:5000 or 192.168.1.13:443.",
             },
             "credentials": {
                 "type": "object", "additionalProperties": {"type": "string"},
@@ -1041,14 +1072,18 @@ impl Inner {
         &self,
         call: &ToolCall,
         mut stop: watch::Receiver<bool>,
-        within: Option<EventId>,
+        within: Option<Within>,
     ) -> RuntimeResult<ToolOutcome> {
         let parts = &self.parts;
-        let asks = within.is_none() && parts.waits.asks_a_person();
+        let asks = within.is_none_or(|within| within.asks) && parts.waits.asks_a_person();
         let ledger = parts.ledger();
         let started = *parts.started.lock().unwrap_or_else(PoisonError::into_inner);
-        let (operation_id, requested) =
-            ledger.requested(call, &call.arguments, None, within.unwrap_or(started))?;
+        let (operation_id, requested) = ledger.requested(
+            call,
+            &call.arguments,
+            None,
+            within.map_or(started, |it| it.caused_by),
+        )?;
         let mut last = requested;
         let context = parts.context(parts.task.task_id, operation_id, requested);
         // What may not leave this host is refused before anything is asked.
@@ -1095,6 +1130,10 @@ impl Inner {
         let mut prepared = loop {
             let prepared = match parts.catalog.prepare(operation_id, &context, call) {
                 Ok(prepared) => prepared,
+                Err(refused) if !refused.to_find.is_empty() => {
+                    parts.catalog.find(&refused.to_find).await;
+                    continue;
+                }
                 Err(refused) => {
                     match self
                         .refused(
@@ -1123,6 +1162,7 @@ impl Inner {
                 Cut::Ended(ended) => return Ok(*ended),
             }
         };
+        let left = (parts.left)();
         prepared.on_route(ViewRoute {
             takes_images: true,
             // Pictures and words are what such a program's protocol carries.
@@ -1131,8 +1171,8 @@ impl Inner {
             on_host: false,
             room: None,
             page_tokens: (0, 0),
-            may_spend_micros: (parts.cost_left)(),
-            may_write: None,
+            may_spend_micros: left.cost_micros,
+            may_write: left.output_tokens,
         });
         // As a turn does: no process of a tainted task goes on with network
         // its taint did not answer while a call runs.
@@ -1146,9 +1186,24 @@ impl Inner {
             marked: false,
             failure: None,
         };
-        let mut outcome = if prepared.skill().is_some() {
-            let mut calls = SkillsCalls {
-                started: mark.last,
+        let mut outcome = if prepared.works_a_browser() {
+            let mut calls = InnerCalls {
+                within: Within {
+                    caused_by: mark.last,
+                    asks: true,
+                },
+                of_a_browser: true,
+                inner: self,
+                mark: &mut mark,
+            };
+            Box::pin(parts.catalog.execute_browser(prepared, &mut calls, stop)).await
+        } else if prepared.skill().is_some() {
+            let mut calls = InnerCalls {
+                within: Within {
+                    caused_by: mark.last,
+                    asks: false,
+                },
+                of_a_browser: false,
                 inner: self,
                 mark: &mut mark,
             };
@@ -1637,11 +1692,23 @@ impl oath_execution::DispatchMark for Mark<'_> {
 /// its program could make, carried out as they are, and the reading and editing
 /// of files that program does by itself. Nothing an agent of this host's does
 /// for itself, its notes and its children among it.
-struct SkillsCalls<'a, 'm> {
+///
+/// And what a list of a browser's steps asks of it as it is done, which its person is asked about
+/// as they are of the program's own calls.
+struct InnerCalls<'a, 'm> {
     inner: &'a Inner,
-    /// The skill's own start, which its calls are caused by.
-    started: EventId,
+    within: Within,
+    of_a_browser: bool,
     mark: &'m mut Mark<'a>,
+}
+
+/// What a call is made inside of.
+#[derive(Debug, Clone, Copy)]
+struct Within {
+    /// Its start, which the call is caused by.
+    caused_by: EventId,
+    /// Whether the program's person may be asked about the call.
+    asks: bool,
 }
 
 impl Parts {
@@ -1658,7 +1725,7 @@ impl Parts {
     }
 }
 
-impl oath_execution::DispatchMark for SkillsCalls<'_, '_> {
+impl oath_execution::DispatchMark for InnerCalls<'_, '_> {
     fn dispatched(
         &mut self,
         files: Vec<oath_core::event::DispatchedFile>,
@@ -1668,7 +1735,7 @@ impl oath_execution::DispatchMark for SkillsCalls<'_, '_> {
 }
 
 #[async_trait]
-impl HostCallHandler for SkillsCalls<'_, '_> {
+impl HostCallHandler for InnerCalls<'_, '_> {
     async fn call(
         &mut self,
         service: &str,
@@ -1680,15 +1747,22 @@ impl HostCallHandler for SkillsCalls<'_, '_> {
             kind: kind.to_owned(),
             message,
         };
-        let row = crate::sdk::method(service, method).ok_or_else(|| {
-            failed(
-                "unsupported",
-                format!("the host offers no `{service}.{method}`"),
-            )
-        })?;
-        let Some((tool, arguments)) = crate::sdk::tool_call(row, arguments)?
-            .filter(|(tool, _)| self.inner.parts.may_a_skill_call(tool))
-        else {
+        let named = if self.of_a_browser {
+            Some((
+                crate::browsers::inner(service, method)?.to_owned(),
+                arguments,
+            ))
+        } else {
+            let row = crate::sdk::method(service, method).ok_or_else(|| {
+                failed(
+                    "unsupported",
+                    format!("the host offers no `{service}.{method}`"),
+                )
+            })?;
+            crate::sdk::tool_call(row, arguments)?
+                .filter(|(tool, _)| self.inner.parts.may_a_skill_call(tool))
+        };
+        let Some((tool, arguments)) = named else {
             return Err(failed(
                 "unsupported",
                 format!("`{service}.{method}` is not for a skill an agent program uses"),
@@ -1702,7 +1776,7 @@ impl HostCallHandler for SkillsCalls<'_, '_> {
         }
         match self
             .inner
-            .carry_out(&called(&tool, &arguments), stop, Some(self.started))
+            .carry_out(&called(&tool, &arguments), stop, Some(self.within))
             .await
         {
             Ok(outcome) if outcome.status == OperationStatus::Completed => Ok(

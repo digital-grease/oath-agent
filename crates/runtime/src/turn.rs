@@ -4156,6 +4156,7 @@ impl<'a> TurnRunner<'a> {
                         may_spend_micros: budget
                             .cost_left_micros()
                             .map(|left| left / reads.len() as u64),
+                        may_write: budget.output_left().map(|left| left / reads.len() as u64),
                         ..progress.view_route.unwrap_or_default()
                     });
                     running.push((operation_id, call, prepared));
@@ -4548,6 +4549,19 @@ impl<'a> TurnRunner<'a> {
                     stop,
                 )
                 .await?
+            } else if prepared.works_a_browser() {
+                self.run_browser(
+                    handle,
+                    turn_id,
+                    progress,
+                    budget,
+                    operation_id,
+                    call,
+                    prepared,
+                    origin,
+                    stop,
+                )
+                .await?
             } else if prepared.command().is_some() && matches!(origin, CallOrigin::Model) {
                 let ran = Box::pin(self.run_command(
                     handle,
@@ -4654,6 +4668,10 @@ impl<'a> TurnRunner<'a> {
                 matches!(origin, CallOrigin::HostJoin),
             ) {
                 Ok(prepared) => prepared,
+                Err(refused) if !refused.to_find.is_empty() => {
+                    self.catalog.find(&refused.to_find).await;
+                    continue;
+                }
                 Err(refused) => {
                     if let Some(asked) = &refused.approval_required {
                         if origin.can_wait() {
@@ -5096,6 +5114,7 @@ impl<'a> TurnRunner<'a> {
             tools.extend(ToolCatalog::agent_descriptors_for(others));
         }
         tools.extend(self.catalog.web_descriptor());
+        tools.extend(self.catalog.browser_descriptor());
         tools.extend(self.catalog.remote_descriptor());
         tools.extend(self.catalog.program_descriptor());
         // A session's root may ask its person, since its turn waits durably
@@ -5460,6 +5479,56 @@ impl<'a> TurnRunner<'a> {
             .execute_skill(prepared, &mut calls, Some(stop))
             .await;
         // The ledger refused a host call's record: the turn cannot go on.
+        if let Some(stop) = calls.failure.take() {
+            return Err(stop);
+        }
+        Ok(outcome)
+    }
+
+    /// Do a list of steps in the agent's browser. Where a page leads elsewhere its person is
+    /// asked, and what is done on a page of the web is recorded, as calls of the host's own
+    /// caused by the list's start; one that waits for an answer waits as code's does, inside
+    /// what waits for the list.
+    #[allow(clippy::too_many_arguments)]
+    async fn run_browser(
+        &self,
+        handle: &SessionHandle,
+        turn_id: TurnId,
+        progress: &mut TurnProgress,
+        budget: &mut TurnBudget,
+        operation_id: OperationId,
+        call: &oath_inference::contract::ToolCall,
+        prepared: crate::tools::PreparedCall,
+        origin: &CallOrigin,
+        stop: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<ToolOutcome, StopReason> {
+        let started = progress.last_event;
+        let dispatching = Dispatching::new(
+            operation_id,
+            self.catalog.recovery_of(&call.name, &call.arguments),
+        );
+        let mut calls = SdkCalls::new(
+            self,
+            handle,
+            turn_id,
+            progress,
+            budget,
+            started,
+            Some(dispatching),
+        );
+        calls.of_a_browser = true;
+        calls = if origin.can_wait() {
+            calls.waiting_inside()
+        } else {
+            SdkCalls {
+                inside: origin.inside().cloned(),
+                ..calls
+            }
+        };
+        let outcome = self
+            .catalog
+            .execute_browser(prepared, &mut calls, stop)
+            .await;
         if let Some(stop) = calls.failure.take() {
             return Err(stop);
         }
@@ -6128,7 +6197,9 @@ impl<'a> TurnRunner<'a> {
         if call.name == crate::searching::TOOL && outcome.status == OperationStatus::Completed {
             progress
                 .pages
-                .extend(crate::searching::seen(&outcome.observation));
+                .extend(crate::searching::seen_of(&outcome.observation, |id| {
+                    self.words_kept(id)
+                }));
         }
         progress.results.push(crate::observation::Observation {
             tool: call.name.clone(),
@@ -6588,7 +6659,10 @@ impl<'a> TurnRunner<'a> {
                     .filter(|result| result.is_a_look())
                     .filter_map(|result| crate::files::looked_at(&result.text));
                 progress.looked = looked.into_iter().chain(since).collect();
-                progress.pages = crate::searching::seen_by_any(&self.session_events(handle));
+                progress.pages =
+                    crate::searching::seen_by_any(&self.session_events(handle), |id| {
+                        self.words_kept(id)
+                    });
                 earlier
             }
         };
@@ -6605,7 +6679,7 @@ impl<'a> TurnRunner<'a> {
             let events = self.session_events(handle);
             let theirs = crate::citing::looked_at_by_any(&events);
             progress.looked.splice(0..0, theirs);
-            progress.pages = crate::searching::seen_by_any(&events);
+            progress.pages = crate::searching::seen_by_any(&events, |id| self.words_kept(id));
         }
         crate::looks::make_room(
             &mut earlier,
@@ -7431,6 +7505,9 @@ struct SdkCalls<'r, 'a> {
     /// How these calls wait inside their execution; `None` for a skill's
     /// invocation, whose calls never wait.
     inside: Option<Inside>,
+    /// Whether they are the host's own, made as a list of a browser's steps is done, and no
+    /// code's.
+    of_a_browser: bool,
 }
 
 impl<'r, 'a> SdkCalls<'r, 'a> {
@@ -7459,6 +7536,7 @@ impl<'r, 'a> SdkCalls<'r, 'a> {
             joined: crate::sdk::JoinRead::new(),
             displaying: None,
             inside: None,
+            of_a_browser: false,
         }
     }
 
@@ -7692,12 +7770,20 @@ impl HostCallHandler for SdkCalls<'_, '_> {
             kind: "unsupported".to_owned(),
             message,
         };
-        let Some(row) = crate::sdk::method(service, method) else {
-            return Err(unsupported(format!(
-                "the host offers no `{service}.{method}`"
-            )));
+        let named = if self.of_a_browser {
+            Some((
+                crate::browsers::inner(service, method)?.to_owned(),
+                arguments,
+            ))
+        } else {
+            let Some(row) = crate::sdk::method(service, method) else {
+                return Err(unsupported(format!(
+                    "the host offers no `{service}.{method}`"
+                )));
+            };
+            crate::sdk::tool_call(row, arguments)?
         };
-        let Some((tool, arguments)) = crate::sdk::tool_call(row, arguments)? else {
+        let Some((tool, arguments)) = named else {
             // `task.current`, the one method with no tool: the agent's own
             // task as the turn holds it, which its context already shows,
             // so no capability is asked and nothing is recorded.
@@ -8534,6 +8620,7 @@ pub(crate) fn not_run(
         spent: Vec::new(),
         needs_sign_in: false,
         taints: Vec::new(),
+        to_find: Vec::new(),
     }
 }
 

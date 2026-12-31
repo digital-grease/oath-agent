@@ -457,6 +457,8 @@ pub(crate) enum ToolKind {
     Search,
     /// Runs something.
     Execute,
+    /// Brings something from outside.
+    Fetch,
     /// Thinks aloud, or notes.
     Think,
     /// Anything else.

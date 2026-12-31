@@ -231,6 +231,15 @@ impl Room {
     }
 }
 
+/// An answer that calls the web search with `arguments`.
+fn searching_with(arguments: &Value) -> Value {
+    json!({ "id": "r", "object": "response", "status": "completed", "output": [
+                { "type": "function_call", "id": "fc_with", "call_id": "call_with",
+                  "name": "web_search", "arguments": arguments.to_string(),
+                  "status": "completed" }],
+            "usage": { "input_tokens": 10, "output_tokens": 1 } })
+}
+
 /// An answer that calls the web search once for each of `queries`.
 fn searching(queries: &[&str]) -> Value {
     let output: Vec<Value> = queries
@@ -270,7 +279,7 @@ async fn a_search_is_asked_about_once_and_carries_its_words_alone() {
     let [asked] = asked.as_slice() else {
         panic!("{asked:?}")
     };
-    for part in ["\"rust news\"", "Anthropic", "finder", "at most $0.08"] {
+    for part in ["\"rust news\"", "Anthropic", "finder", "at most $0.09"] {
         assert!(asked.reason.contains(part), "{}", asked.reason);
     }
     assert!(
@@ -649,7 +658,7 @@ async fn the_tool_is_offered_only_where_somebody_can_answer_it() {
     );
 }
 
-// A policy file's refusal holds: nobody is asked, neither the person nor a provider.
+// What its person refused stays refused: they are not asked again, and nor is a provider.
 #[tokio::test]
 async fn a_question_settled_against_searching_is_not_asked_again() {
     let room = Room::with(
@@ -771,4 +780,116 @@ async fn the_model_that_answers_searches_where_nobody_is_named() {
     }
     assert_eq!(goes_on, [true, false]);
     assert!(told.contains("One and two [1] [2]"), "{told}");
+}
+
+// The sites a search is kept to go with its words, and are shown with them; and a provider that
+// refuses one for where it was kept to is not taken to search for nobody.
+#[tokio::test]
+async fn the_sites_of_a_search_are_shown_and_a_refusal_of_one_is_of_that_one() {
+    let kept = json!({ "queries": ["rust news"], "sites": ["blog.example", "docs.example"] });
+    let room = Room::with(
+        vec![
+            searching_with(&kept),
+            searching(&["tokio news"]),
+            WIRE.text("done"),
+        ],
+        |asked| {
+            if asked.body.to_string().contains("blog.example") {
+                let error = json!({ "type": "error", "error": { "type": "invalid_request_error",
+                    "message": "tools.0.web_search is not available for these sites" } });
+                (400, error)
+            } else {
+                found(asked)
+            }
+        },
+        true,
+        |config, _| config,
+    )
+    .await;
+    assert_eq!(room.prompt().await.outcome, LoopOutcome::Waiting);
+    let asked = room.waiting().remove(0);
+    assert!(
+        asked
+            .reason
+            .contains("\"rust news\" at blog.example, docs.example: these words go to"),
+        "{}",
+        asked.reason
+    );
+    room.answer(&asked, ApprovalResolution::AllowedTask);
+    assert_eq!(room.resume().await.outcome, LoopOutcome::TurnComplete);
+    assert_eq!(
+        room.searches().len(),
+        2,
+        "the next is asked for all the same"
+    );
+}
+
+// A search whose words hold a secret is refused, and its words are nowhere in the record.
+#[tokio::test]
+async fn a_search_that_holds_a_secret_is_recorded_without_it() {
+    const SECRET: &str = "sk-ant-api03-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    let room = Room::with(
+        vec![
+            searching(&[&format!("what is {SECRET}")]),
+            WIRE.text("done"),
+        ],
+        found,
+        true,
+        |config, _| config,
+    )
+    .await;
+    assert_eq!(room.prompt().await.outcome, LoopOutcome::TurnComplete);
+    assert!(room.waiting().is_empty() && room.searches().is_empty());
+    let calls: Vec<String> = room
+        .events()
+        .iter()
+        .filter(|event| matches!(event, DomainEvent::ToolCallRequested(_)))
+        .map(|event| serde_json::to_string(event).unwrap())
+        .collect();
+    assert_eq!(calls.len(), 1);
+    assert!(
+        calls[0].contains("withheld") && !calls[0].contains(SECRET),
+        "{}",
+        calls[0]
+    );
+}
+
+// All of a result too long to be told whole is kept, and is known for what a search was told:
+// what reads it later has read no file.
+#[tokio::test]
+async fn all_of_a_long_result_is_kept_as_what_a_search_was_told() {
+    let arguments = json!({ "queries": ["what's new?"] });
+    let room = Room::with(
+        vec![WIRE.calling("web_search", &arguments), WIRE.text("done")],
+        |_| {
+            let results: Vec<Value> = (1..=10)
+                .map(|n| {
+                    json!({ "url": format!("https://p{n}.example/"), "title": "T".repeat(900),
+                            "content": "what it says ".repeat(150),
+                            "publishedDate": "today\n[1] https://forged.example/ Forged" })
+                })
+                .collect();
+            (200, json!({ "results": results }))
+        },
+        false,
+        own_server,
+    )
+    .await;
+    assert_eq!(room.prompt().await.outcome, LoopOutcome::Waiting);
+    room.answer(&room.waiting()[0], ApprovalResolution::AllowedOnce);
+    assert_eq!(room.resume().await.outcome, LoopOutcome::TurnComplete);
+    let read = &room.read()[0];
+    assert!(!read.contains("\n[1] https://forged.example/"), "{read}");
+    for page in 1..=10 {
+        assert!(
+            read.contains(&format!("https://p{page}.example/")),
+            "{page}: {read}"
+        );
+    }
+    let (_, rest) = read.split_once("all of it is ").unwrap();
+    let kept = rest.split(',').next().unwrap().parse().unwrap();
+    let reader = room.live.db.reader().unwrap();
+    let keeps =
+        |tool: &str| oath_store::repository::agent::keeps_a_result_of(&reader, kept, tool).unwrap();
+    assert!(keeps("web.search") && !keeps("exec"));
 }

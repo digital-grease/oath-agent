@@ -2503,8 +2503,8 @@ pub(crate) fn reads_an_artifact(tool: &str) -> bool {
 }
 
 /// Whether an `artifact.read` whose call's `arguments` are these read an
-/// artifact a child's or a remote task's result names, and so may show
-/// another agent's words: what the memory pipeline asks of a cited read and an
+/// artifact a child's or a remote task's result names, or what a search of the
+/// web or a browser came to, and so may show another agent's words or a model's account: what the memory pipeline asks of a cited read and an
 /// execution of a read from code. Arguments that name no artifact name none the
 /// host can check, and are not; a store that cannot be read fails closed, as
 /// relayed.
@@ -2516,7 +2516,11 @@ pub(crate) fn reads_a_relayed_artifact(db: &Database, arguments: &str) -> bool {
         return false;
     };
     db.reader()
-        .and_then(|reader| agent_repo::result_names_artifact(&reader, artifact))
+        .and_then(|reader| {
+            Ok(agent_repo::result_names_artifact(&reader, artifact)?
+                || agent_repo::keeps_a_result_of(&reader, artifact, crate::searching::TOOL)?
+                || agent_repo::keeps_a_result_of(&reader, artifact, crate::browsers::TOOL)?)
+        })
         .unwrap_or(true)
 }
 

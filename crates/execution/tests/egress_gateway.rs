@@ -59,12 +59,16 @@ const PUBLIC: &str = "93.184.215.14";
 /// The same, in IPv6.
 const PUBLIC6: &str = "2606:2800:21f:cb07:6820:80da:af6b:8b2c";
 
+/// A machine of the person's own network, which the test's connector maps to the
+/// server too.
+const NAS: &str = "192.168.1.13";
+
 /// A distinctive payload, which no record may carry.
 const PAYLOAD: &str = "body-that-no-record-holds-4hQ9";
 
 /// What the test server answers a plain HTTP request with: no record may
 /// carry it either.
-const SERVED: &str = "served-body-no-record-holds-Zx81";
+pub(crate) const SERVED: &str = "served-body-no-record-holds-Zx81";
 
 // ── The forwarder ──────────────────────────────────────────────────────────
 
@@ -181,7 +185,7 @@ fn serve(mut stream: std::net::TcpStream, heads: &Mutex<Vec<String>>) {
 
 // ── The lab ────────────────────────────────────────────────────────────────
 
-struct Lab {
+pub(crate) struct Lab {
     world: World,
     workspace: PathBuf,
     egress_root: PathBuf,
@@ -207,6 +211,10 @@ fn names(public: IpAddr) -> Vec<(&'static str, Vec<Vec<IpAddr>>)> {
         ("metadata6.example.com", vec![vec![ip("fd00:ec2::254")]]),
         ("linklocal6.example.com", vec![vec![ip("fe80::1")]]),
         ("private.example.com", vec![vec![ip("192.168.1.23")]]),
+        ("nas.local", vec![vec![ip("fe80::13"), ip(NAS)]]),
+        ("nas", vec![vec![ip(NAS)]]),
+        ("moved.local", vec![vec![ip(NAS)], vec![ip("192.168.1.99")]]),
+        ("taken.example.com", vec![vec![ip(NAS)], vec![public]]),
         ("shared.example.com", vec![vec![ip("100.64.0.1")]]),
         ("unique-local.example.com", vec![vec![ip("fc00::1")]]),
         ("multicast.example.com", vec![vec![ip("224.0.0.1")]]),
@@ -226,7 +234,15 @@ fn names(public: IpAddr) -> Vec<(&'static str, Vec<Vec<IpAddr>>)> {
 }
 
 impl Lab {
-    fn new() -> Self {
+    pub(crate) fn workspace(&self) -> &Path {
+        &self.workspace
+    }
+
+    pub(crate) fn database(&self) -> &Arc<oath_store::Database> {
+        &self.world.db
+    }
+
+    pub(crate) fn new() -> Self {
         Self::with_limits(LIMITS)
     }
 
@@ -248,7 +264,9 @@ impl Lab {
                 .standing(
                     SocketAddr::new(PUBLIC6.parse().unwrap(), server.port),
                     local,
-                ),
+                )
+                .standing(SocketAddr::new(NAS.parse().unwrap(), server.port), local)
+                .standing(SocketAddr::from(([192, 168, 1, 99], server.port)), local),
         );
         let host = Arc::new(EgressHost::with_seam(
             &egress_root,
@@ -269,7 +287,7 @@ impl Lab {
         }
     }
 
-    fn port(&self) -> u16 {
+    pub(crate) fn port(&self) -> u16 {
         self.server.port
     }
 
@@ -307,7 +325,7 @@ impl Lab {
         ))
     }
 
-    fn supervisor(&self, egress: bool) -> Arc<ProcessSupervisor> {
+    pub(crate) fn supervisor(&self, egress: bool) -> Arc<ProcessSupervisor> {
         let supervisor = ProcessSupervisor::new(
             Arc::new(bubblewrap()) as Arc<dyn SandboxBackend>,
             self.world.writer.clone(),
@@ -332,7 +350,7 @@ impl Lab {
         })
     }
 
-    fn process(&self, egress: bool) -> LocalProcess {
+    pub(crate) fn process(&self, egress: bool) -> LocalProcess {
         LocalProcess::new(
             WorkspaceRoot::open(&self.workspace).unwrap(),
             self.broker(),
@@ -340,7 +358,7 @@ impl Lab {
         )
     }
 
-    fn operation(&self, kind: &str) -> OperationBinding {
+    pub(crate) fn operation(&self, kind: &str) -> OperationBinding {
         let operation_id: OperationId = self.world.ids.next_id();
         let w = &self.world;
         let requested = w
@@ -388,7 +406,7 @@ impl Lab {
         }
     }
 
-    fn context(&self, operation: OperationBinding) -> CapabilityContext {
+    pub(crate) fn context(&self, operation: OperationBinding) -> CapabilityContext {
         CapabilityContext {
             principal_id: self.world.principal_id,
             agent_id: self.world.agent_id,
@@ -402,9 +420,17 @@ impl Lab {
     /// The person's standing answer for the session over `destinations`,
     /// which waives the built-in rule's question.
     fn allow_network(&self, destinations: &[String]) {
-        let mut request = self.world.request("network.connect");
+        self.allow("network.connect", destinations);
+    }
+
+    /// The same, for `capability`.
+    fn allow(&self, capability: &str, destinations: &[String]) {
+        let mut request = self.world.request(capability);
         request.resource_scope = ResourceScope::Network {
-            destinations: destinations.iter().map(|d| d.parse().unwrap()).collect(),
+            destinations: destinations
+                .iter()
+                .map(|d| oath_core::egress::NetworkDestination::on_own_network(d).unwrap())
+                .collect(),
         };
         let desk = ApprovalDesk::new(
             self.world.db.clone(),
@@ -1480,7 +1506,7 @@ fn a_sandbox_with_network_has_the_proxy_variables_and_the_hosts_certificate_root
         .unwrap()
         .spec;
     assert!(
-        matches!(spec.network, NetworkPolicy::Gateway { ref destinations } if destinations.len() == 7)
+        matches!(spec.network, NetworkPolicy::Gateway { ref destinations, .. } if destinations.len() == 7)
     );
     for (name, _) in oath_execution::egress::PROXY_ENVIRONMENT {
         assert!(spec.environment.iter().any(|n| n == name), "{name}");
@@ -2427,6 +2453,7 @@ fn an_extensions_launch_reaches_only_its_declared_destinations_and_no_refused_ad
         .map(|host| format!("{host}:{p}").parse().unwrap())
         .to_vec(),
         env: BTreeMap::new(),
+        local_network: Vec::new(),
     };
     let extension_id: oath_core::ids::ExtensionId = lab.world.ids.next_id();
     let supervisor = lab.supervisor(true);
@@ -2439,6 +2466,7 @@ fn an_extensions_launch_reaches_only_its_declared_destinations_and_no_refused_ad
         supervisor.next_process_id(),
         extension_id,
         &declared,
+        None,
     )
     .unwrap();
     assert!(oath_execution::capability::process::authorizes_launch(
@@ -2570,6 +2598,189 @@ fn an_extensions_launch_reaches_only_its_declared_destinations_and_no_refused_ad
     assert!(lab.sockets().is_empty(), "its gateway's socket removed");
 }
 
+// ── The person's own network ───────────────────────────────────────────────
+
+/// Ask for `named` on the person's own network, have them say yes to what they were
+/// asked, and run the probe with `actions`: what was asked, and what each found.
+fn on_their_network(
+    lab: &Lab,
+    named: &[String],
+    actions: &serde_json::Value,
+) -> (Vec<String>, Vec<serde_json::Value>) {
+    let process = lab.process(true);
+    let request = ExecRequest {
+        argv: ["/usr/bin/python3", "-c", PROBE, &actions.to_string()]
+            .map(ToOwned::to_owned)
+            .to_vec(),
+        cwd: None,
+        timeout_ms: Some(60_000),
+        reads_only: false,
+        elevation: ProcessElevation {
+            grants: vec![ProcessGrantRequest {
+                capability: "network.lan".into(),
+                destinations: named.to_vec(),
+                paths: Vec::new(),
+            }],
+            env_refs: BTreeMap::new(),
+        },
+        wait_seconds: None,
+    };
+    let context = lab.context(lab.operation("exec"));
+    let authorize = || process.authorize_exec(&context, &request.elevation);
+    // Nothing is asked before it is known where each is.
+    let Err(oath_execution::CapabilityError::NamesToFind { names }) = authorize() else {
+        panic!("a name is found before it is asked about");
+    };
+    let rt = runtime();
+    rt.block_on(process.find(&names));
+    let Err(oath_execution::CapabilityError::ApprovalRequired {
+        capability,
+        resource_scope: ResourceScope::Network { destinations },
+        ..
+    }) = authorize()
+    else {
+        panic!("the person is asked");
+    };
+    assert_eq!(capability.to_string(), "network.lan");
+    let asked: Vec<String> = destinations.iter().map(ToString::to_string).collect();
+    lab.allow("network.lan", &asked);
+    let outcome = rt
+        .block_on(async {
+            let authorization = authorize()?;
+            process
+                .exec_authorized(authorization, &request, None, &mut Unjournaled)
+                .await
+        })
+        .unwrap();
+    let out = text(&outcome.stdout);
+    let found = out
+        .lines()
+        .find_map(|line| line.split_once("probe=").map(|(_, found)| found))
+        .unwrap_or_else(|| panic!("{out}\n{}", text(&outcome.stderr)));
+    (asked, serde_json::from_str(found).unwrap())
+}
+
+// A machine of the person's own network is asked for by its name and where it is, and
+// is then reached there, and nothing else of that network is: no other port, no other
+// machine, no address by its number that was not asked for.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_machine_of_the_persons_own_network_is_reached_where_they_were_told_it_is() {
+    let lab = Lab::new();
+    let port = lab.port();
+    let connect =
+        |host: &str, port: u16| serde_json::json!({ "op": "connect", "host": host, "port": port });
+    let (asked, found) = on_their_network(
+        &lab,
+        &[format!("nas.local:{port}"), format!("nas:{port}")],
+        &serde_json::json!([
+            { "op": "get", "url": format!("http://nas.local:{port}/") },
+            connect(NAS, port),
+            connect("nas", port),
+            connect("nas.local", port.wrapping_add(1).max(1)),
+            connect("private.example.com", port),
+            connect("192.168.1.99", port),
+            connect("service.example.com", port),
+        ]),
+    );
+    assert_eq!(
+        asked,
+        [
+            format!("nas.local:{port}"),
+            format!("{NAS}:{port}"),
+            format!("nas:{port}")
+        ]
+    );
+    assert_eq!(found[0]["body"], SERVED);
+    assert_eq!(found[1]["status"], "200", "its address by its number");
+    assert_eq!(found[2]["status"], "200", "and by a name of one word");
+    for refused in &found[3..] {
+        assert_eq!(refused["status"], "403", "{found:?}");
+    }
+    // Its sandbox's record says which it was let reach.
+    let spec: String = lab
+        .world
+        .db
+        .reader()
+        .unwrap()
+        .query_row("SELECT spec FROM sandboxes", [], |row| row.get(0))
+        .unwrap();
+    assert!(spec.contains("\"local_network\":["), "{spec}");
+}
+
+// Whoever answers for a name cannot send the process on once its person said yes: a name
+// that has moved, to another machine of theirs or out onto the web, is refused.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_name_that_moves_after_the_person_said_yes_is_not_followed() {
+    let lab = Lab::new();
+    let port = lab.port();
+    let connect = |host: &str| serde_json::json!({ "op": "connect", "host": host, "port": port });
+    let (_, found) = on_their_network(
+        &lab,
+        &[
+            format!("moved.local:{port}"),
+            format!("taken.example.com:{port}"),
+        ],
+        &serde_json::json!([connect("moved.local"), connect("taken.example.com")]),
+    );
+    for refused in &found {
+        assert_eq!(refused["status"], "403", "{found:?}");
+    }
+    assert_eq!(lab.server.connections(), 0);
+    assert!(
+        lab.denied()
+            .iter()
+            .all(|denied| denied.reason == EgressDenialReason::AddressRefused)
+    );
+}
+
+// Asked for as a site on the web, a machine of the person's own network is not reached,
+// and what is on the web is not asked for as theirs.
+#[cfg(target_os = "linux")]
+#[test]
+fn neither_grant_reaches_what_the_other_is_for() {
+    let lab = Lab::new();
+    let port = lab.port();
+    let site = format!("nas.local:{port}");
+    lab.allow_network(std::slice::from_ref(&site));
+    let outcome = lab.exec(
+        &[
+            "/usr/bin/python3",
+            "-c",
+            PROBE,
+            &serde_json::json!([{ "op": "connect", "host": "nas.local", "port": port }])
+                .to_string(),
+        ],
+        &[site],
+        true,
+    );
+    assert!(
+        text(&outcome.stdout).contains("403"),
+        "{:?}",
+        outcome.stdout
+    );
+    assert_eq!(lab.server.connections(), 0);
+
+    let process = lab.process(true);
+    let elevation = ProcessElevation {
+        grants: vec![ProcessGrantRequest {
+            capability: "network.lan".into(),
+            destinations: vec![format!("{PUBLIC}:{port}")],
+            paths: Vec::new(),
+        }],
+        env_refs: BTreeMap::new(),
+    };
+    let refused = process
+        .authorize_exec(&lab.context(lab.operation("exec")), &elevation)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        refused.contains("which network.connect reaches"),
+        "{refused}"
+    );
+}
+
 // ── What a worker's commands share ─────────────────────────────────────────
 
 /// Run each script at once, each a command of its own through the process
@@ -2641,6 +2852,67 @@ fn shared(
         lab.world.dir.path().join(name),
     ))
     .unwrap()
+}
+
+// An agent's own are made when its first command runs, not before: two commands of it then meet
+// on localhost and in `/tmp`, another agent's meet neither, and the folder goes with the last
+// that holds it. One a stopped host left is removed by the next, and one in use is not.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_agents_commands_meet_in_a_loopback_and_a_folder_of_its_own() {
+    use oath_execution::sandbox::shared::{Folder, Own};
+    let lab = Lab::new();
+    bubblewrap();
+    let rt = runtime();
+    let all = lab.world.dir.path().join("agents");
+    std::fs::create_dir_all(&all).unwrap();
+    let own = |name: &str| Arc::new(Own::at("/usr/bin/bwrap", all.join(name)).unwrap());
+    let (one, other) = (own("one"), own("other"));
+    assert!(
+        !all.join("one/tmp").exists(),
+        "nothing is made until it is needed"
+    );
+    let script = |body: &str| format!("{SHARED}\n{body}");
+    let said = rt.block_on(at_once(
+        &lab,
+        vec![
+            (
+                lab.process(false).sharing_its_own(Arc::clone(&one)),
+                script(
+                    "open('/tmp/note', 'w').write('left'); serve(8124, 6); print('said=served')",
+                ),
+                Vec::new(),
+            ),
+            (
+                lab.process(false).sharing_its_own(Arc::clone(&one)),
+                script(
+                    "said = reach('http://localhost:8124/'); \
+                     print('said=' + said + ' ' + open('/tmp/note').read())",
+                ),
+                Vec::new(),
+            ),
+            (
+                lab.process(false).sharing_its_own(Arc::clone(&other)),
+                script(
+                    "print('said=' + reach('http://localhost:8124/', 15) + ' ' + \
+                     str(os.listdir('/tmp')))",
+                ),
+                Vec::new(),
+            ),
+        ],
+    ));
+    assert_eq!(said, ["served", "a page left", "no: URLError []"]);
+
+    // A host that starts beside this one leaves what is in use, and takes what is not.
+    let left = all.join("left");
+    std::fs::create_dir_all(left.join("tmp/kept")).unwrap();
+    std::fs::write(left.join("in-use"), "").unwrap();
+    std::fs::set_permissions(&left, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    Folder::sweep(&all);
+    assert!(all.join("one").exists() && all.join("other").exists());
+    assert!(!left.exists(), "its host is gone");
+    drop(one);
+    assert!(!all.join("one").exists());
 }
 
 // A delegated worker's commands reach what one another serve on localhost, each

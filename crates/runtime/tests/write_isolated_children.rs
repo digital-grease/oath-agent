@@ -34,6 +34,8 @@ pub(crate) struct Lab {
     /// Whether its hosts take restore points, as a host serving a person
     /// does.
     pub(crate) undo: std::cell::Cell<bool>,
+    /// Whether its agents have a browser, which needs an egress gateway.
+    browser: std::cell::Cell<bool>,
     /// The checks its hosts require of a pass by folder, `[verify]`'s, as
     /// a person's `config.toml` gives them: none unless a test names some.
     required: std::cell::RefCell<oath_runtime::required_checks::VerifySettings>,
@@ -72,6 +74,7 @@ impl Lab {
             artifacts,
             clock,
             undo: std::cell::Cell::new(false),
+            browser: std::cell::Cell::new(false),
             required: std::cell::RefCell::default(),
         }
     }
@@ -140,6 +143,13 @@ impl Lab {
         .with_state_dir(self.dir.path().join("state"))
         .with_policy_directories(directories)
         .with_required_checks(self.required.borrow().clone());
+        let config = if self.browser.get() {
+            config
+                .with_egress_forwarder(crate::extension_network::test_forwarder())
+                .with_egress_root(self.dir.path().join("run/egress"))
+        } else {
+            config
+        };
         let config = if self.undo.get() {
             config.with_undo(oath_runtime::restore_points::UndoSettings {
                 bounds: oath_execution::isolation::restore::ScanBounds {
@@ -403,7 +413,7 @@ async fn an_implementer_holds_its_write_authority_over_its_own_view_only() {
     let profile = agent::get_profile(&reader, child.profile_id)
         .unwrap()
         .unwrap();
-    assert_eq!(profile.qualified_name(), "implementer@4");
+    assert_eq!(profile.qualified_name(), "implementer@5");
     let contract = task::get(&reader, child.task_id).unwrap().unwrap();
     assert_eq!(contract.workspace_spec.mode, WorkspaceMode::OverlayRw);
     let view = workspace::get(&reader, child.workspace_id.unwrap())
@@ -2723,7 +2733,7 @@ async fn an_implementer_asked_before_writing_runs_in_a_read_only_view() {
 }
 
 // Sweep: a verifier's turn is routed as the `VERIFICATION` workload, by
-// `verifier@5`, which prefers a model family other than its implementer's. With
+// `verifier@6`, which prefers a model family other than its implementer's. With
 // one deployment, of the implementer's family, the verifier is still routed to
 // it: the preference is scored and never excludes, and its decision records the
 // score it kept.
@@ -3375,6 +3385,57 @@ async fn a_passed_check_naming_the_verifiers_own_clean_run_is_its_evidence() {
         &verified.evidence, evidence,
         "the event says what the record says"
     );
+}
+
+// A verifier's passed check naming a page it opened, whose every check held, is evidence as a
+// command that exited 0 is, and is deleted with its session.
+#[tokio::test(flavor = "multi_thread")]
+#[allow(clippy::print_stderr)]
+async fn a_passed_check_naming_a_page_whose_checks_held_is_its_evidence() {
+    if let Err(why) = oath_execution::browser::Browser::find(None) {
+        assert!(std::env::var_os("OATH_TEST_BROWSER").is_none(), "{why}");
+        eprintln!("passed over: {why}");
+        return;
+    }
+    let turns = |named: Named| {
+        vec![
+            delegate("implementer"),
+            join(),
+            create_notes(),
+            complete(named.implementer, 2),
+            answer("done"),
+            delegate_verifier(named.changeset),
+            join(),
+            call(
+                "browser",
+                serde_json::json!({ "steps": [
+                    { "do": "open_file", "path": "notes.txt" },
+                    { "do": "expect", "text": "written by the child", "no_errors": true }
+                ] }),
+            ),
+            verdict_over(
+                named.verifier,
+                "PASS",
+                &serde_json::json!([{
+                    "subject": "browser http://project.localhost/notes.txt",
+                    "outcome": "PASSED"
+                }]),
+            ),
+            answer("checked"),
+            answer("the change set was verified"),
+        ]
+    };
+    let (lab, session_id, named, host) = run_naming_host(|lab| lab.browser.set(true), turns).await;
+    let verdict = the_verdict(&lab, named.changeset);
+    assert!(verdict.is_evidenced(), "{:?}", verdict.evidence);
+    host.delete(
+        oath_core::principal::LOCAL_USER,
+        session_id,
+        true,
+        Cancellation::new(),
+    )
+    .await
+    .expect("the session is deleted");
 }
 
 // A pass whose check names no clean run of the verifier's own still reviews its

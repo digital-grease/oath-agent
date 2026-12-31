@@ -24,7 +24,9 @@
 //! 4. Resolves a name with the host's resolver, only now, and checks every
 //!    address ([`address`]); one refused refuses the name,
 //!    `ADDRESS_REFUSED`, and no address is `NOT_RESOLVED`. A literal is
-//!    checked the same way.
+//!    checked the same way. What the process holds `network.lan` for is
+//!    reached at the addresses its question gave and at no other
+//!    ([`own_network`]).
 //! 5. Connects to an address it checked, never resolving again, which closes
 //!    rebinding; answers `CONNECT` and tunnels, or forwards the plain HTTP
 //!    request in origin form; and relays ([`relay`]) until either end
@@ -68,6 +70,7 @@
 pub mod address;
 pub mod authority;
 pub mod forwarder;
+pub mod own_network;
 pub mod relay;
 pub mod request;
 pub mod resolve;
@@ -212,6 +215,19 @@ pub const LIMITS: EgressLimits = EgressLimits {
     lingering: 32,
 };
 
+/// The limits of a browser's gateway.
+///
+/// **Provisional**: one page may load its parts from dozens of hosts in a few
+/// seconds, several connections to each, where a command's 32 at once and 120 a
+/// minute would leave some of it missing. The bytes are a command's.
+pub const BROWSER_LIMITS: EgressLimits = EgressLimits {
+    concurrent: 512,
+    per_minute: 6_000,
+    pending: 256,
+    lingering: 256,
+    ..LIMITS
+};
+
 /// The most destinations, each with its reason, a process's refusals are
 /// recorded for one by one.
 ///
@@ -280,6 +296,95 @@ pub trait EgressSink: Send + Sync {
     fn finished(&self, summary: &EgressSummary);
 }
 
+/// Where one process may connect.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Reach {
+    /// What its `network.connect` covers, at public addresses alone.
+    pub destinations: Vec<NetworkDestination>,
+    /// What its `network.lan` covers of its person's own network: each name, and
+    /// the addresses it was asked for at.
+    pub local_network: Vec<NetworkDestination>,
+    /// What its pages may load besides, for a browser of the host's.
+    pub loads: Loads,
+}
+
+/// What the pages of a browser may load from hosts nobody was asked about.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Loads {
+    /// Nothing: what is not named is refused.
+    #[default]
+    Nothing,
+    /// From any host at a public address, as nearly every page of the web does.
+    Anything,
+    /// From those it already had, and no other: a script its agent wrote has run in
+    /// one of its pages, and could send what it likes to a host of its choosing.
+    WhatItHad,
+}
+
+impl From<Vec<NetworkDestination>> for Reach {
+    fn from(destinations: Vec<NetworkDestination>) -> Self {
+        Self {
+            destinations,
+            ..Self::default()
+        }
+    }
+}
+
+impl Reach {
+    /// Whether it covers `requested`, wherever that turns out to be.
+    fn covers(&self, requested: &NetworkDestination, had: bool) -> bool {
+        covered(&self.destinations, requested)
+            || covered(&self.local_network, requested)
+            || match self.loads {
+                Loads::Nothing => false,
+                Loads::Anything => true,
+                Loads::WhatItHad => had,
+            }
+    }
+
+    /// Those of `addresses` a connection to `requested` may be made to, or the one
+    /// that refuses it. A name on the web at any address it may not be at is
+    /// refused whole; one asked for on its person's own network is reached where it
+    /// was then.
+    fn reached(
+        &self,
+        requested: &NetworkDestination,
+        addresses: &[IpAddr],
+    ) -> Result<Vec<IpAddr>, Option<IpAddr>> {
+        let public = covered(&self.destinations, requested) || self.loads != Loads::Nothing;
+        if !covered(&self.local_network, requested) {
+            return match addresses.iter().find(|a| address::refused(**a).is_some()) {
+                Some(refused) => Err(Some(*refused)),
+                None => Ok(addresses.to_vec()),
+            };
+        }
+        let reached: Vec<IpAddr> = addresses
+            .iter()
+            .copied()
+            .filter(|address| {
+                (public && address::refused(*address).is_none())
+                    || (oath_core::address::on_own_network(*address)
+                        && own_network::one(address::canonical(*address)).is_ok_and(|range| {
+                            let port = requested.port();
+                            covered(
+                                &self.local_network,
+                                &NetworkDestination::AddressRange { range, port },
+                            )
+                        }))
+            })
+            .collect();
+        if reached.is_empty() {
+            Err(addresses.first().copied())
+        } else {
+            Ok(reached)
+        }
+    }
+}
+
+fn covered(held: &[NetworkDestination], requested: &NetworkDestination) -> bool {
+    held.iter().any(|held| held.covers(requested))
+}
+
 /// The host's side of every gateway: where their sockets are made, and how
 /// names are resolved and addresses reached.
 pub struct EgressHost {
@@ -287,6 +392,8 @@ pub struct EgressHost {
     forwarder: forwarder::Forwarder,
     directory: OnceLock<Result<PathBuf, String>>,
     resolver: Arc<dyn Resolver>,
+    /// Where names on its person's own network were found.
+    own_network: own_network::OwnNetwork,
     connector: Arc<dyn Connector>,
     limits: EgressLimits,
     /// The host's certificate authority, for a process holding a stand-in;
@@ -362,6 +469,7 @@ impl EgressHost {
             forwarder,
             directory: OnceLock::new(),
             resolver: Arc::new(SystemResolver),
+            own_network: own_network::OwnNetwork::new(Arc::new(SystemResolver)),
             connector: Arc::new(DirectConnector),
             limits: LIMITS,
             authority: None,
@@ -388,6 +496,12 @@ impl EgressHost {
     pub fn with_test_roots(self, roots: Vec<rustls::pki_types::CertificateDer<'static>>) -> Self {
         let _ = self.roots.set(Arc::new(Roots::of(roots)));
         self
+    }
+
+    /// Its person's own network, as a process asks to reach it.
+    #[must_use]
+    pub const fn own_network(&self) -> &own_network::OwnNetwork {
+        &self.own_network
     }
 
     fn roots(&self) -> Arc<Roots> {
@@ -433,6 +547,7 @@ impl EgressHost {
             root: root.into(),
             forwarder,
             directory: OnceLock::new(),
+            own_network: own_network::OwnNetwork::new(Arc::clone(&resolver)),
             resolver,
             connector,
             limits,
@@ -465,7 +580,7 @@ impl EgressHost {
             .map_err(Clone::clone)
     }
 
-    /// Start `process`'s gateway, reaching `destinations` alone, recording
+    /// Start `process`'s gateway, reaching `reach` alone, recording
     /// through `sink`. Must be called within a Tokio runtime, whose tasks
     /// serve it until it is finished or dropped.
     ///
@@ -475,17 +590,11 @@ impl EgressHost {
     pub fn open(
         &self,
         process: ProcessId,
-        destinations: Vec<NetworkDestination>,
+        reach: impl Into<Reach>,
         clock: Arc<dyn Clock>,
         sink: Arc<dyn EgressSink>,
     ) -> io::Result<EgressGateway> {
-        self.open_holding(
-            process,
-            destinations,
-            clock,
-            sink,
-            stand_in::StandIns::none(),
-        )
+        self.open_holding(process, reach, clock, sink, stand_in::StandIns::none())
     }
 
     /// Start `process`'s gateway as [`EgressHost::open`] does, the process
@@ -501,10 +610,39 @@ impl EgressHost {
     pub fn open_holding(
         &self,
         process: ProcessId,
-        destinations: Vec<NetworkDestination>,
+        reach: impl Into<Reach>,
         clock: Arc<dyn Clock>,
         sink: Arc<dyn EgressSink>,
         stand_ins: stand_in::StandIns,
+    ) -> io::Result<EgressGateway> {
+        self.start(process, reach.into(), clock, sink, stand_ins, self.limits)
+    }
+
+    /// Start the gateway of a browser, which is held to a browser's limits and may be
+    /// told more as it runs ([`EgressGateway::told`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns why its socket could not be made.
+    pub fn open_for_a_browser(
+        &self,
+        process: ProcessId,
+        reach: Reach,
+        clock: Arc<dyn Clock>,
+        sink: Arc<dyn EgressSink>,
+    ) -> io::Result<EgressGateway> {
+        let none = stand_in::StandIns::none();
+        self.start(process, reach, clock, sink, none, BROWSER_LIMITS)
+    }
+
+    fn start(
+        &self,
+        process: ProcessId,
+        reach: Reach,
+        clock: Arc<dyn Clock>,
+        sink: Arc<dyn EgressSink>,
+        stand_ins: stand_in::StandIns,
+        limits: EgressLimits,
     ) -> io::Result<EgressGateway> {
         let directory = self.directory().map_err(io::Error::other)?;
         let (termination, authority_bundle) = if stand_ins.is_empty() {
@@ -538,13 +676,13 @@ impl EgressHost {
         std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))?;
         let shared = Arc::new(Shared {
             termination,
-            destinations,
+            reach: Mutex::new(reach),
             resolver: Arc::clone(&self.resolver),
             connector: Arc::clone(&self.connector),
-            limits: self.limits,
+            limits,
             clock,
             sink,
-            budget: Budget::new(self.limits.bytes_each_way),
+            budget: Budget::new(limits.bytes_each_way),
             established: AtomicUsize::new(0),
             pending: AtomicUsize::new(0),
             lingering: AtomicUsize::new(0),
@@ -714,12 +852,74 @@ impl std::fmt::Debug for EgressGateway {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("EgressGateway")
             .field("socket", &self.socket)
-            .field("destinations", &self.shared.destinations)
+            .field("reach", &*self.shared.reach())
             .finish_non_exhaustive()
     }
 }
 
+/// What the host tells a browser's gateway while it runs. Cloned, it is the same.
+#[derive(Clone)]
+pub struct Told(Arc<Shared>);
+
+impl std::fmt::Debug for Told {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Told").field(&*self.0.reach()).finish()
+    }
+}
+
+impl Told {
+    /// Let its browser reach these too, `local_network` with the addresses each was
+    /// asked for at.
+    pub fn allow(
+        &self,
+        destinations: impl IntoIterator<Item = NetworkDestination>,
+        local_network: impl IntoIterator<Item = NetworkDestination>,
+    ) {
+        let mut reach = self.0.reach();
+        for destination in destinations {
+            if !reach.destinations.contains(&destination) {
+                reach.destinations.push(destination);
+            }
+        }
+        for destination in local_network {
+            if !reach.local_network.contains(&destination) {
+                reach.local_network.push(destination);
+            }
+        }
+    }
+
+    /// Let its browser reach these and nothing else it was told of before, but what its pages
+    /// may load.
+    pub fn reach(
+        &self,
+        destinations: Vec<NetworkDestination>,
+        local_network: Vec<NetworkDestination>,
+    ) {
+        let mut reach = self.0.reach();
+        reach.destinations = destinations;
+        reach.local_network = local_network;
+    }
+
+    /// Say what its pages may load from here on. What is open stays open.
+    pub fn loads(&self, loads: Loads) {
+        self.0.reach().loads = loads;
+    }
+
+    /// Whether it was told of `requested`, by name or by address.
+    #[must_use]
+    pub fn named(&self, requested: &NetworkDestination) -> bool {
+        let reach = self.0.reach();
+        covered(&reach.destinations, requested) || covered(&reach.local_network, requested)
+    }
+}
+
 impl EgressGateway {
+    /// What the host tells it while it runs: a browser's alone.
+    #[must_use]
+    pub fn told(&self) -> Told {
+        Told(Arc::clone(&self.shared))
+    }
+
     /// Its socket on the host, which the sandbox binds at [`SOCKET_TARGET`].
     #[must_use]
     pub fn socket(&self) -> &Path {
@@ -775,7 +975,8 @@ impl Drop for EgressGateway {
 struct Shared {
     /// What its process's stand-ins need, when it holds any.
     termination: Option<terminate::Termination>,
-    destinations: Vec<NetworkDestination>,
+    /// Told more as it runs, for a browser; fixed for every other process.
+    reach: Mutex<Reach>,
     resolver: Arc<dyn Resolver>,
     connector: Arc<dyn Connector>,
     limits: EgressLimits,
@@ -828,12 +1029,13 @@ impl Reason {
     /// What the process is told, and with which status.
     const fn status(self) -> (u16, &'static str, &'static str) {
         match self {
-            Self::NotGranted => (
+            Self::NotGranted => (403, "Forbidden", "nothing this process was granted covers"),
+            Self::AddressRefused => (
                 403,
                 "Forbidden",
-                "no network.connect this process holds covers",
+                "an address no grant of this process reaches, one of the person's own network that \
+                 network.lan was not asked for or this computer's own, is",
             ),
-            Self::AddressRefused => (403, "Forbidden", "an address of a refused class is"),
             Self::NotResolved => (502, "Bad Gateway", "no address was found for"),
             Self::ProtocolRefused => (400, "Bad Request", "the request was not one served, for"),
             Self::LimitReached => (429, "Too Many Requests", "an egress limit was reached, for"),
@@ -888,6 +1090,18 @@ fn slot(counter: &AtomicUsize, limit: usize) -> Option<Slot<'_>> {
 }
 
 impl Shared {
+    fn reach(&self) -> std::sync::MutexGuard<'_, Reach> {
+        self.reach
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Whether `requested` may be asked for, wherever it turns out to be.
+    fn covers(&self, requested: &NetworkDestination, host: &str, port: u16) -> bool {
+        let had = self.lock().used.contains_key(&(host.to_owned(), port));
+        self.reach().covers(requested, had)
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
         self.state
             .lock()
@@ -1054,11 +1268,6 @@ impl Shared {
         }
     }
 
-    /// Whether a destination a process holds covers `requested`.
-    fn granted(&self, requested: Option<&NetworkDestination>) -> bool {
-        requested.is_some_and(|requested| self.destinations.iter().any(|d| d.covers(requested)))
-    }
-
     /// Answer a refusal for `reason`, naming `what`, and close lingering.
     async fn answer(&self, stream: &mut UnixStream, reason: Reason, what: &str) {
         let (status, phrase, text) = reason.status();
@@ -1137,12 +1346,12 @@ impl Shared {
             .await;
             return;
         }
-        if !self.granted(requested.as_ref()) {
+        let Some(requested) = requested.filter(|asked| self.covers(asked, &host, port)) else {
             self.refuse(&host, port, Reason::NotGranted, None);
             self.answer(&mut stream, Reason::NotGranted, &format!("{host}:{port}"))
                 .await;
             return;
-        }
+        };
         let Some(established) = (!self.budget.exhausted())
             .then(|| slot(&self.established, self.limits.concurrent))
             .flatten()
@@ -1178,23 +1387,22 @@ impl Shared {
                 }
             }
         };
-        // Every address checked before any is used; one refused refuses
-        // the name.
-        if let Some(bad) = addresses
-            .iter()
-            .copied()
-            .find(|a| address::refused(*a).is_some())
-        {
-            self.refuse(&host, port, Reason::AddressRefused, Some(bad));
-            drop(established);
-            self.answer(
-                &mut stream,
-                Reason::AddressRefused,
-                &format!("{host}:{port}"),
-            )
-            .await;
-            return;
-        }
+        // Every address checked before any is used.
+        let reached = self.reach().reached(&requested, &addresses);
+        let addresses = match reached {
+            Ok(addresses) => addresses,
+            Err(refused) => {
+                self.refuse(&host, port, Reason::AddressRefused, refused);
+                drop(established);
+                self.answer(
+                    &mut stream,
+                    Reason::AddressRefused,
+                    &format!("{host}:{port}"),
+                )
+                .await;
+                return;
+            }
+        };
         let mut server = None;
         for checked in addresses {
             let to = SocketAddr::new(address::canonical(checked), port);
@@ -1222,11 +1430,8 @@ impl Shared {
             && self
                 .termination
                 .as_ref()
-                .zip(requested.as_ref())
-                .is_some_and(|(termination, requested)| {
-                    termination.stand_ins.terminates(requested)
-                });
-        if let (true, Some(requested)) = (terminated, requested) {
+                .is_some_and(|termination| termination.stand_ins.terminates(&requested));
+        if terminated {
             let ended = terminate::run(
                 Arc::clone(&self),
                 stream,
@@ -1364,7 +1569,9 @@ fn requested(target: &Target, port: u16) -> Option<NetworkDestination> {
     let port = Port::new(port).ok()?;
     Some(match target {
         Target::Name(name) => NetworkDestination::Host {
-            host: HostName::new(name).ok()?,
+            // Of one label too, which only a grant of a person's own network
+            // covers.
+            host: HostName::on_own_network(name).ok()?,
             port,
         },
         Target::Address(address) => {

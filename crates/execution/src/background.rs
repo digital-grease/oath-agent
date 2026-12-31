@@ -692,6 +692,8 @@ pub struct Channelled {
     /// ([`crate::scrub::lines`]); nothing for a kernel's, which holds none. Its
     /// standard error is scrubbed by the same before it is kept.
     pub scrubber: crate::scrub::Scrubber,
+    /// What the host tells its egress gateway while it runs, for a browser.
+    pub gateway: Option<crate::egress::Told>,
 }
 
 /// Stopping a channelled process, and learning how it ended.
@@ -835,6 +837,7 @@ pub(crate) fn supervise_channel(adoption: Adoption) -> Channelled {
         stdout,
         control,
         scrubber: channel_scrubber,
+        gateway: None,
     }
 }
 

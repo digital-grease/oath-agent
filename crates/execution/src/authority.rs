@@ -159,6 +159,10 @@ impl SupportedCapabilities {
             "integration.program.search",
             // An agent's own search of the web, asked about first.
             "web.search",
+            // Opening and reading pages in a browser of its own, and working
+            // them; a site of the web is the browser's `network.connect`.
+            "browser.read",
+            "browser.act",
             // A process's own `secrets.reveal`, the value of a binding declared
             // for revealing put in its environment, asked of the person for
             // each process.
@@ -166,6 +170,9 @@ impl SupportedCapabilities {
             // A process's own `network.connect`, enforced by its egress
             // gateway, which reaches its granted destinations alone.
             "network.connect",
+            // And its own `network.lan`, by the same gateway: what it names of
+            // its person's own network, at the addresses its question gave.
+            "network.lan",
             // A process's own `secrets.use`, the stand-in its gateway swaps for
             // a binding's credential at the binding's destinations alone, asked
             // at each request whether it is still in force. Held by a process
@@ -405,6 +412,7 @@ impl PolicyBroker {
             .filter(|c| {
                 (eligible(c.grant, &evaluation.verdict) || self.answered_above(c.grant, request))
                     && answers_reveal(c, request)
+                    && answers_a_search(c, request)
                     && self.answers_constraint(c, request, constraint.as_ref())
                     // The rule's question is open only while nobody answered
                     // it for this publish ([`crate::publication::unevidenced`]),
@@ -955,15 +963,12 @@ impl PolicyBroker {
             .reader()
             .ok()
             .and_then(|reader| approval::get(&reader, approval_id).ok().flatten())
-            .is_some_and(|asked| asked.taint.is_some() && asked.task_id == request.task_id)
-            // One given before a secret was read was given to a task that held none.
-            && match constraint {
-                crate::taint::Constraint::Secret { since } => {
-                    crate::taint::asked_since(&self.events, request.task_id, approval_id, *since)
-                        .unwrap_or(false)
-                }
-                _ => true,
-            }
+            .is_some_and(|asked| {
+                asked.taint.is_some()
+                    && asked.task_id == request.task_id
+                    // One given before a secret was read was given to a task that held none.
+                    && constraint.was_so(&self.events, &asked).unwrap_or(false)
+            })
     }
 
     /// Whether `grant`, a delegated agent's of a search of the web, came down from a person's
@@ -988,6 +993,18 @@ impl PolicyBroker {
         }
         false
     }
+}
+
+/// Whether `candidate` may answer `request` as far as a search of the web goes: an
+/// answer given once was given to the words it was asked with, and answers the call
+/// that asked them alone. One released since, its call never sent, is asked again,
+/// since a search's scope names who answers and none of its words.
+fn answers_a_search(candidate: &Candidate<'_>, request: &CapabilityRequest) -> bool {
+    request.capability.to_string() != "web.search"
+        || candidate.grant.lifetime != GrantLifetime::OneUse
+        || (candidate.grant.held_for_operation_id.is_some()
+            && candidate.grant.held_for_operation_id
+                == request.operation.map(|binding| binding.operation_id))
 }
 
 /// Whether `candidate` may answer `request` as far as `secrets.reveal` goes:
@@ -1332,6 +1349,7 @@ impl PolicyBroker {
             };
             if !(eligible(grant, &evaluation.verdict) || self.answered_above(grant, request))
                 || !answers_reveal(&candidate, request)
+                || !answers_a_search(&candidate, request)
                 || !self.answers_constraint(&candidate, request, constraint.as_ref())
                 || unevidenced
                 || mismatch(

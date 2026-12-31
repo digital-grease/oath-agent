@@ -1967,6 +1967,9 @@ pub struct ExtensionDeclaredEntry {
     /// The destinations it names itself, in their text form.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub network: Vec<String>,
+    /// Those it names of its person's own network, by `local_network`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub local_network: Vec<String>,
     /// Each variable it names, with the binding put in it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub env: Vec<DeclaredSecretEntry>,
@@ -4331,7 +4334,7 @@ mod tests {
                 parent_agent_id: Some(oath_core::ids::AgentId::generate()),
                 depth: 1,
             },
-            profile: "explorer@3".into(),
+            profile: "explorer@4".into(),
             task: TaskSummary {
                 task_id: task,
                 parent_task_id: None,

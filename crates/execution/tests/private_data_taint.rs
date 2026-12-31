@@ -179,7 +179,7 @@ fn remote_agent(w: &World, name: &str, data: Option<DataClass>) -> ExtensionId {
 }
 
 /// `task` read private data from `source`, as the runtime records it.
-fn taint(w: &World, task: TaskId, source: ExtensionId) {
+pub(crate) fn taint(w: &World, task: TaskId, source: ExtensionId) {
     let taint = TaskTaint {
         task_id: task,
         kind: TaintKind::PrivateData,

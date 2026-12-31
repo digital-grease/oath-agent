@@ -700,6 +700,18 @@ pub enum StateMutation {
         /// Which turn.
         turn_id: oath_core::ids::TurnId,
     },
+    /// Record a browser that was started. Commits with `browser.started`.
+    InsertBrowserRun(Box<oath_core::browser::BrowserRun>),
+    /// End one. Commits with `browser.ended`.
+    EndBrowserRun {
+        /// Which.
+        browser_id: oath_core::ids::BrowserId,
+        /// Why.
+        reason: oath_core::browser::BrowserEndReason,
+    },
+    /// Record what was found of a page's checks. Commits with the outcome of the list of steps
+    /// that made them.
+    InsertPageChecks(Box<oath_core::browser::PageChecks>),
     /// Record a kernel that announced itself. Commits with `kernel.started`.
     InsertKernel(Box<oath_core::kernel::PythonKernel>),
     /// End a running kernel. Commits with `kernel.ended`.
@@ -1992,6 +2004,11 @@ fn apply_mutation(
         StateMutation::RecordMemoryAccess { memory_ids } => {
             memory::record_access(tx, memory_ids, now)?
         }
+        StateMutation::InsertBrowserRun(run) => repository::browser::insert(tx, run)?,
+        StateMutation::EndBrowserRun { browser_id, reason } => {
+            repository::browser::end(tx, *browser_id, *reason, now)?
+        }
+        StateMutation::InsertPageChecks(checks) => repository::browser::insert_checks(tx, checks)?,
         StateMutation::InsertKernel(k) => kernel::insert(tx, k)?,
         StateMutation::EndKernel { kernel_id, reason } => {
             kernel::end(tx, *kernel_id, *reason, now)?

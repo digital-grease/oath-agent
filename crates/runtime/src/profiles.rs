@@ -1,7 +1,7 @@
 //! Agent profiles a host loads from configuration.
 //!
 //! ```text
-//! compiled in                          BUILTIN    root@1, explorer@3, implementer@4, verifier@5
+//! compiled in                          BUILTIN    root@1, explorer@4, implementer@5, verifier@6
 //! /etc/oath/profiles/<name>.toml       SYSTEM
 //! $XDG_CONFIG_HOME/oath/profiles/      USER       where `oath profile adopt` writes
 //! <root>/.oath/profiles/               PROJECT    only for a trusted root, only a variant

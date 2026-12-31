@@ -56,8 +56,8 @@ pub struct Manifest {
     /// names the skill's environment: two skills share one only when both
     /// are identical.
     pub environment_digest: ContentDigest,
-    /// What its runner's launch declares it may reach and hold: `network`
-    /// and `[env]` ([`crate::declaration`]), shown when a person installs it,
+    /// What its runner's launch declares it may reach and hold: `network`,
+    /// `local_network` and `[env]` ([`crate::declaration`]), shown when a person installs it,
     /// covered by its digest, and asked for at each invocation.
     pub declared: oath_core::extension::LaunchDeclaration,
 }
@@ -253,6 +253,9 @@ struct RawManifest {
     /// Its runner's network, read by [`crate::declaration::read`].
     #[serde(default)]
     network: Option<toml::Value>,
+    /// Where on its person's own network it may reach, likewise.
+    #[serde(default)]
+    local_network: Option<toml::Value>,
     /// Its runner's secret references, likewise.
     #[serde(default)]
     env: Option<toml::Value>,
@@ -310,8 +313,12 @@ fn read_manifest(
     if raw.exports.is_empty() {
         return Err(Refusal::Manifest("an executable skill has an export"));
     }
-    let declared = crate::declaration::read(raw.network.as_ref(), raw.env.as_ref())
-        .map_err(|why| why.into_refusal(Refusal::Manifest))?;
+    let declared = crate::declaration::read(
+        raw.network.as_ref(),
+        raw.local_network.as_ref(),
+        raw.env.as_ref(),
+    )
+    .map_err(|why| why.into_refusal(Refusal::Manifest))?;
     let requirements = package.get("requirements.txt").ok_or(Refusal::Manifest(
         "an executable skill has a requirements.txt",
     ))?;

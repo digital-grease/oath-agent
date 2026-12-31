@@ -240,6 +240,41 @@ pub(crate) fn describe(tool: &str, arguments: Option<&Value>, cwd: &Path) -> Des
             };
             (title, ToolKind::Search, Vec::new())
         }
+        "browser" => {
+            let steps: Vec<String> = arguments
+                .and_then(|a| a.get("steps"))
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .map(oath_core::browser::in_words)
+                .collect();
+            let title = if steps.is_empty() {
+                "Work the browser".to_owned()
+            } else {
+                format!("In the browser: {}", quote(&steps.join(", ")))
+            };
+            (title, ToolKind::Fetch, Vec::new())
+        }
+        "browser.go" => (
+            format!(
+                "The browser goes on to {}",
+                quote(&text("url").unwrap_or_default())
+            ),
+            ToolKind::Fetch,
+            Vec::new(),
+        ),
+        "browser.do" => {
+            let step = arguments
+                .and_then(|a| a.get("step"))
+                .map(oath_core::browser::in_words)
+                .unwrap_or_default();
+            let at = quote(&text("at").unwrap_or_default());
+            (
+                format!("In the browser: {} at {at}", quote(&step)),
+                ToolKind::Execute,
+                Vec::new(),
+            )
+        }
         "artifact.search" | "history.search" | "memory.search" | "integrations.search_tools" => {
             match text("query") {
                 Some(query) => (
@@ -787,6 +822,15 @@ mod tests {
         let searched = describe("web.search", Some(&arguments), Path::new("/p"));
         assert_eq!(searched.title, "Search the web for `rust 2.0` and `tokio`");
         assert_eq!(searched.kind, ToolKind::Search);
+        let arguments = serde_json::json!({ "steps": [
+            { "do": "navigate", "url": "localhost:3000" }, { "do": "type", "text": "hi" }
+        ] });
+        let browsed = describe("browser", Some(&arguments), Path::new("/p"));
+        assert_eq!(
+            browsed.title,
+            "In the browser: navigate localhost:3000, type \"hi\""
+        );
+        assert_eq!(browsed.kind, ToolKind::Fetch);
         assert_eq!(
             describe("mcp.issues.create", None, Path::new("/p")).kind,
             ToolKind::Other

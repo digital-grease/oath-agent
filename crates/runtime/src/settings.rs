@@ -201,6 +201,18 @@ pub const MAX_KERNELS_BOUND: u32 = 64;
 /// The keys `[notify]` reads.
 pub const NOTIFY_KEYS: &[&str] = &["bell", "command"];
 
+/// The keys `[browser]` reads.
+pub const BROWSER_KEYS: &[&str] = &["executable", "max", "idle_minutes", "loads"];
+
+/// The most browsers `[browser] max` may let a host run at once.
+///
+/// **Provisional**: more than any machine a person works at would hold, each a browser with its
+/// pages, so it refuses only a mistyped number.
+pub const MAX_BROWSERS: u32 = 64;
+
+/// The most minutes `[browser] idle_minutes` may keep one nobody uses: a week, as a kernel's.
+pub const MAX_BROWSER_IDLE_MINUTES: u64 = 10_080;
+
 /// The keys `[search]` reads.
 pub const SEARCH_KEYS: &[&str] = &[
     "by",
@@ -590,6 +602,19 @@ impl SearchBy {
     }
 }
 
+/// `[browser]`'s keys, each absent where a file gives none.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BrowserKeys {
+    /// `executable`.
+    pub executable: Option<std::path::PathBuf>,
+    /// `max`.
+    pub max: Option<u32>,
+    /// `idle_minutes`.
+    pub idle_minutes: Option<u64>,
+    /// `loads`.
+    pub loads: Option<bool>,
+}
+
 /// `[search]`'s keys, each absent where a file gives none.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SearchKeys {
@@ -864,6 +889,8 @@ pub struct DailySettings {
     pub notify: NotifySettings,
     /// Who searches the web, and how.
     pub search: SearchSettings,
+    /// `[browser]`: the browsers agents have.
+    pub browser: crate::browsers::BrowserSettings,
     /// The bounds a turn of the person's runs within.
     pub turn: TurnSettings,
     /// The checks a pass must have run, by folder, before a standing answer
@@ -885,6 +912,7 @@ impl Default for DailySettings {
             python: PythonSettings::default(),
             notify: NotifySettings::default(),
             search: SearchSettings::default(),
+            browser: crate::browsers::BrowserSettings::default(),
             turn: TurnSettings::default(),
             verify: crate::required_checks::VerifySettings::none(),
         }
@@ -1088,6 +1116,25 @@ impl DailySettings {
             if over.is_some() {
                 own.clone_from(over);
             }
+        }
+        self
+    }
+
+    /// These settings with `browser`'s keys over them, key by key.
+    #[must_use]
+    pub fn with_browser(mut self, browser: &BrowserKeys) -> Self {
+        let own = &mut self.browser;
+        if browser.executable.is_some() {
+            own.executable.clone_from(&browser.executable);
+        }
+        if let Some(max) = browser.max {
+            own.max = max as usize;
+        }
+        if let Some(minutes) = browser.idle_minutes {
+            own.idle = std::time::Duration::from_secs(minutes * 60);
+        }
+        if let Some(loads) = browser.loads {
+            own.loads = loads;
         }
         self
     }
@@ -1827,6 +1874,73 @@ pub fn notify_entries(notify: &NotifyKeys) -> Vec<(&'static str, serde_json::Val
         out.push(("notify.command", command.clone().into()));
     }
     out
+}
+
+/// `[browser]`, its unknown keys added to `notices`.
+///
+/// # Errors
+///
+/// The fault that sets the file aside: an `executable` that is no absolute path, `max` past
+/// [`MAX_BROWSERS`], `idle_minutes` outside 1 to [`MAX_BROWSER_IDLE_MINUTES`], or a `loads` that
+/// is neither `true` nor `false`.
+pub fn parse_browser(
+    value: &toml::Value,
+    notices: &mut Vec<ConfigFault>,
+) -> Result<BrowserKeys, ConfigFault> {
+    let at = KeyPath::of(&["browser"]);
+    let section = table(value, &at)?;
+    notices.extend(unknown_keys(section, &at, BROWSER_KEYS));
+    let mut keys = BrowserKeys::default();
+    if let Some(executable) = section.get("executable") {
+        let here = at.clone().key("executable");
+        let path = std::path::PathBuf::from(text(executable, here.clone(), 4_096)?);
+        if !path.is_absolute() {
+            return Err(ConfigFault::invalid(
+                here,
+                "is where a browser is, from `/`, such as /usr/bin/chromium",
+            ));
+        }
+        keys.executable = Some(path);
+    }
+    if let Some(max) = section.get("max") {
+        let max = whole(max, at.clone().key("max"), u64::from(MAX_BROWSERS))?;
+        keys.max = u32::try_from(max).ok();
+    }
+    if let Some(minutes) = section.get("idle_minutes") {
+        let here = at.clone().key("idle_minutes");
+        let minutes = whole(minutes, here.clone(), MAX_BROWSER_IDLE_MINUTES)?;
+        if minutes == 0 {
+            return Err(ConfigFault::invalid(
+                here,
+                format!("is a whole number from 1 to {MAX_BROWSER_IDLE_MINUTES}"),
+            ));
+        }
+        keys.idle_minutes = Some(minutes);
+    }
+    if let Some(loads) = section.get("loads") {
+        keys.loads = Some(flag(loads, at.key("loads"))?);
+    }
+    Ok(keys)
+}
+
+/// Each key `browser` gives, by its dotted path, as the inspection shows it.
+#[must_use]
+pub fn browser_entries(browser: &BrowserKeys) -> Vec<(&'static str, serde_json::Value)> {
+    [
+        (
+            "browser.executable",
+            browser
+                .executable
+                .as_ref()
+                .map(|path| path.display().to_string().into()),
+        ),
+        ("browser.max", browser.max.map(Into::into)),
+        ("browser.idle_minutes", browser.idle_minutes.map(Into::into)),
+        ("browser.loads", browser.loads.map(Into::into)),
+    ]
+    .into_iter()
+    .filter_map(|(key, value): (_, Option<serde_json::Value>)| Some((key, value?)))
+    .collect()
 }
 
 /// `[search]`, its unknown keys added to `notices`.

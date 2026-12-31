@@ -23,6 +23,7 @@
 
 pub mod agents;
 pub mod artifact;
+pub mod browser;
 pub mod diff;
 pub mod dispatch;
 pub mod filesystem;

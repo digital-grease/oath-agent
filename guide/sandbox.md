@@ -17,9 +17,19 @@ runs a command unconfined.
 - **Secret paths masked**: `.env` files, private keys and other credential
   files in the folder are there but empty, whatever the grants. A policy
   file's `secret_paths` adds to the list.
+- **Its own `localhost` and `/tmp`**, shared by one agent's commands, the
+  servers it keeps running and its Python, so a test reaches the server
+  started before it. Nothing of another agent's, a worker's or this
+  machine's is on either.
 - **No network** unless a grant allows a destination; then only that
   destination, through an egress proxy that checks each connection, and a
   credential the agent never sees, swapped in at the proxy.
+- **Your own network apart.** A site on the web never leads to a machine at
+  home, whatever its name resolves to. For one of those, a NAS or a router,
+  the agent asks for it by name (`network.lan`, `nas.local:5000`), and the
+  question gives the address it is at. The command then reaches that address
+  and no other: a name that has moved is asked about again. This machine's own
+  `localhost` and a cloud's metadata addresses are never reached.
 - **Its own limits**: memory, processes and CPU, in a cgroup of the host's.
 
 ## Your toolchain

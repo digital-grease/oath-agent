@@ -733,6 +733,7 @@ fn record_a_kernel_save(lab: &Lab, session_id: SessionId) -> oath_core::ids::Art
             },
             environment: Vec::new(),
             syscall_filter: None,
+            browser: None,
         },
         status: SandboxStatus::Active,
         created_at: lab.clock.now(),

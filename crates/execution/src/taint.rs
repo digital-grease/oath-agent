@@ -29,19 +29,45 @@ use oath_store::{Database, EventQuery, EventStore as _, SqliteEventStore, StoreR
 use crate::broker::CapabilityRequest;
 
 /// Why an open-world send is asked about whatever was answered before, so that
-/// only an answer to that very question answers it, once or for its task.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Constraint {
+/// only an answer to that very question answers it, once or for its task. At least
+/// one of them holds.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Constraint {
     /// It could carry private data its task, or its session, read.
-    Private(TaskTaint),
-    /// Its task, or one it is part of, was let read what may hold a secret, last
-    /// at `since` in the ledger: an answer given before then was given to a task that held none.
-    Secret {
-        /// Where that is.
-        since: GlobalSeq,
-    },
+    pub private: Option<TaskTaint>,
+    /// Its task, or one it goes on from or is part of, was let read what may hold a
+    /// secret.
+    pub secret: bool,
     /// Its session is kept to this computer, and what is sent leaves it.
-    KeptHere,
+    pub kept_here: bool,
+    /// Where in the ledger the last of that came about, for a send an answer covers
+    /// only with what was so when it was asked for: a search's, whose words its model
+    /// writes from all it has read.
+    pub since: Option<GlobalSeq>,
+}
+
+impl Constraint {
+    fn private(taint: TaskTaint) -> Self {
+        Self {
+            private: Some(taint),
+            ..Self::default()
+        }
+    }
+
+    /// Whether the question `asked` in `task_id` was asked with all of this so.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store's error.
+    pub(crate) fn was_so(
+        &self,
+        events: &SqliteEventStore,
+        asked: &oath_core::capability::ApprovalRequest,
+    ) -> StoreResult<bool> {
+        self.since.map_or(Ok(true), |since| {
+            asked_since(events, asked.task_id, asked.id, since)
+        })
+    }
 }
 
 /// The capabilities by which a task comes to hold what may be a secret.
@@ -80,10 +106,10 @@ pub enum OpenWorldSend {
     },
     /// `web.search`: its words go to whoever answers it.
     WebSearch,
-    /// A process's own `network.connect`: a destination its egress gateway
-    /// would let it reach.
+    /// A process's own `network.connect` or `network.lan`: a destination its
+    /// egress gateway would let it reach.
     ProcessNetwork,
-    /// The `network.connect` a local MCP server's or an executable skill's
+    /// The network a local MCP server's or an executable skill's
     /// runner's launch asks for from its declaration: the destinations its
     /// configuration or manifest names, and those of the stand-ins its `env`
     /// names.
@@ -111,6 +137,13 @@ fn is(capability: &Capability, name: &str) -> bool {
     capability.to_string() == name
 }
 
+/// Whether `capability` is one a process reaches a network by. What it sends to
+/// another machine of its person's has left this one as much as what it sends
+/// further.
+fn is_network(capability: &Capability) -> bool {
+    is(capability, "network.connect") || is(capability, "network.lan")
+}
+
 /// Whether `request` is an open-world send, and which.
 ///
 /// A write to an integration, or a task given to a remote agent or an agent
@@ -122,7 +155,7 @@ fn is(capability: &Capability, name: &str) -> bool {
 /// Returns the store's error.
 pub fn send_of(db: &Database, request: &CapabilityRequest) -> StoreResult<Option<OpenWorldSend>> {
     let capability = &request.capability;
-    if is(capability, "network.connect") {
+    if is_network(capability) {
         return Ok(Some(match request.launching {
             Some(integration_id) => OpenWorldSend::ExtensionNetwork { integration_id },
             None => OpenWorldSend::ProcessNetwork,
@@ -206,32 +239,19 @@ pub fn constraining_for(
     operation_id: Option<OperationId>,
 ) -> StoreResult<Option<Constraint>> {
     if let Some(told) = told_to_a_program(db, request)? {
-        return Ok(Some(Constraint::Private(told)));
+        return Ok(Some(Constraint::private(told)));
     }
     let Some(send) = send_of(db, request)? else {
         return Ok(None);
     };
     if let Some(held) = more_of_the_session(db, request, operation_id)? {
-        return Ok(Some(Constraint::Private(held)));
+        return Ok(Some(Constraint::private(held)));
     }
     let own = taint_repo::get(&db.reader()?, request.task_id, TaintKind::PrivateData)?;
-    if let Some(taint) = own {
-        return Ok(Some(Constraint::Private(taint)));
-    }
     if send != OpenWorldSend::WebSearch {
-        return Ok(None);
+        return Ok(own.map(Constraint::private));
     }
-    // Its own, and those of the tasks it is part of: what an agent is given to do is
-    // written by one that may have read more.
-    let mut read = None;
-    let mut task = Some(request.task_id);
-    while let Some(id) = task {
-        read = read.max(let_read_a_secret(events, id)?);
-        task = task_repo::get(&db.reader()?, id)?.and_then(|task| task.parent_task_id);
-    }
-    if let Some(since) = read {
-        return Ok(Some(Constraint::Secret { since }));
-    }
+    let read = secret_read(db, events, request.task_id)?;
     let kept_here = !crate::setting::permits(
         db,
         PolicySetting::RoutingCloud,
@@ -242,7 +262,64 @@ pub fn constraining_for(
             workspace_id: request.workspace_id,
         },
     )?;
-    Ok(kept_here.then_some(Constraint::KeptHere))
+    let constraint = Constraint {
+        private: own,
+        since: read.max(tainted_since(events, request.task_id)?),
+        secret: read.is_some(),
+        kept_here,
+    };
+    let holds = constraint.private.is_some() || constraint.secret || kept_here;
+    Ok(holds.then_some(constraint))
+}
+
+/// Where in the ledger `task_id` came last to hold what may be a secret.
+fn secret_read(
+    db: &Database,
+    events: &SqliteEventStore,
+    task_id: TaskId,
+) -> StoreResult<Option<GlobalSeq>> {
+    // Its own, those of the tasks it is part of, since what an agent is given to do is
+    // written by one that may have read more, and those of the tasks it goes on from,
+    // whose history it holds.
+    let mut read = None;
+    let mut seen = Vec::new();
+    let mut left = vec![task_id];
+    while let Some(id) = left.pop() {
+        if seen.contains(&id) {
+            continue;
+        }
+        seen.push(id);
+        read = read.max(let_read_a_secret(events, id)?);
+        if let Some(task) = task_repo::get(&db.reader()?, id)? {
+            left.extend(
+                [
+                    task.parent_task_id,
+                    task.continues_task_id,
+                    task.forked_from_task_id,
+                ]
+                .into_iter()
+                .flatten(),
+            );
+        }
+    }
+    Ok(read)
+}
+
+/// Whether what was so of its task when the search `asked` about was asked for is all
+/// that is so now, so that an answer to it is one to another asked beside it.
+///
+/// # Errors
+///
+/// Returns the store's error.
+pub(crate) fn is_as_asked(
+    db: &Database,
+    events: &SqliteEventStore,
+    asked: &oath_core::capability::ApprovalRequest,
+) -> StoreResult<bool> {
+    let since = secret_read(db, events, asked.task_id)?.max(tainted_since(events, asked.task_id)?);
+    since.map_or(Ok(true), |since| {
+        asked_since(events, asked.task_id, asked.id, since)
+    })
 }
 
 /// Where in the ledger `task_id` was last let read what may hold a secret.
@@ -262,6 +339,16 @@ fn let_read_a_secret(events: &SqliteEventStore, task_id: TaskId) -> StoreResult<
             .any(|one| HOLDS_A_SECRET.iter().any(|name| is(one, name)))
             .then_some(event.global_seq)
     }))
+}
+
+/// Where in the ledger `task_id` last came to hold private data.
+fn tainted_since(events: &SqliteEventStore, task_id: TaskId) -> StoreResult<Option<GlobalSeq>> {
+    let tainted = events.read(&EventQuery {
+        stream: Some(oath_core::event::StreamRef::task(task_id)),
+        event_type: EventType::new("task.tainted").ok(),
+        ..EventQuery::default()
+    })?;
+    Ok(tainted.last().map(|event| event.global_seq))
 }
 
 /// Whether the question `approval_id` was asked in `task_id` after `since`.
@@ -358,8 +445,8 @@ fn more_of_the_session(
 }
 
 /// Whether `process_id` holds network its task's private-data taint did
-/// not answer, were `task_id` tainted: an active `network.connect` of its
-/// own that no answer to `task_id`'s own taint question minted, so one granted
+/// not answer, were `task_id` tainted: an active `network.connect` or
+/// `network.lan` of its own that no answer to `task_id`'s own taint question minted, so one granted
 /// before the taint, or under a standing answer, a policy file's `ALLOW` or
 /// another task's answer (a grant from before the taint answers nothing).
 ///
@@ -380,7 +467,7 @@ pub fn network_before_taint(
 ) -> StoreResult<bool> {
     let reader = db.reader()?;
     for grant in grant_repo::list_active_for_subject(&reader, GrantSubject::Process(process_id))? {
-        if !is(&grant.capability, "network.connect") {
+        if !is_network(&grant.capability) {
             continue;
         }
         let answered_under_taint = match grant.issued_by {
@@ -432,24 +519,23 @@ pub fn describe_for(
     request: &CapabilityRequest,
     constraint: &Constraint,
 ) -> StoreResult<String> {
-    let taint = match constraint {
-        Constraint::Private(taint) => taint,
-        Constraint::Secret { .. } => {
-            return Ok(
-                "this task has read a file or a value that may be a secret, so this is asked \
-                 about whatever was allowed before, and may be allowed once or for this task alone"
-                    .to_owned(),
-            );
-        }
-        Constraint::KeptHere => {
-            return Ok(
-                "this session is kept to this computer, and these words leave it, so this is \
-                 asked about whatever a standing answer or a policy file allows, and may be \
+    let secret = "this task has read a file or a value that may be a secret";
+    let Some(taint) = &constraint.private else {
+        return Ok(if constraint.secret {
+            format!(
+                "{secret}, so this is asked about whatever was allowed before, and may be \
                  allowed once or for this task alone"
-                    .to_owned(),
-            );
-        }
+            )
+        } else {
+            "this session is kept to this computer, and these words leave it, so this is asked \
+             about whatever a standing answer or a policy file allows, and may be allowed once \
+             or for this task alone"
+                .to_owned()
+        });
     };
+    if constraint.secret {
+        return Ok(format!("{secret}, and {}", describe(db, taint)?));
+    }
     let told = told_to_a_program(db, request)?.is_some();
     if !told && taint.task_id == request.task_id {
         return describe(db, taint);

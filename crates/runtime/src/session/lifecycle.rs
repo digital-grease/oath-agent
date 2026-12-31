@@ -400,7 +400,14 @@ impl InProcessSessionRuntime {
         if let Some(python) = &self.python {
             python.close(session_id).await;
         }
+        self.browsers
+            .end_all(
+                Some(session_id),
+                oath_core::browser::BrowserEndReason::Finished,
+            )
+            .await;
         self.supervisor.shutdown_session(session_id).await;
+        self.loopbacks.end_session(session_id);
         let consolidation = if consolidate {
             self.memory
                 .extract_with_model(session_id, cancellation)

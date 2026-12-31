@@ -136,6 +136,11 @@ pub struct ToolOutcome {
         oath_core::ids::WorkspaceId,
         oath_core::capability::ResourceScope,
     )>,
+    /// The names of machines on its person's own network it was asked to reach,
+    /// whose addresses have to be found before the question can give them. Nothing
+    /// was decided: a caller finds them ([`ToolCatalog::find`]) and prepares the
+    /// call again.
+    pub to_find: Vec<oath_core::egress::NetworkDestination>,
     /// The result as a structured value, for a Python host call: what the SDK
     /// returns to the code that called it. Never sent to the model.
     pub value: Option<serde_json::Value>,
@@ -273,6 +278,11 @@ pub struct ToolCatalog {
         Arc<dyn oath_execution::capability::web::WebCapability>,
         crate::searching::Searcher,
     )>,
+    /// The authority of working a browser, and this agent's.
+    browser: Option<(
+        Arc<dyn oath_execution::capability::browser::BrowserCapability>,
+        crate::browsers::AgentsBrowser,
+    )>,
     /// The authority of giving a task to an agent program, and the host that
     /// runs them, when this agent may.
     programs: Option<(
@@ -325,6 +335,7 @@ impl ToolOutcome {
             spent: Vec::new(),
             taints: Vec::new(),
             needs_sign_in: false,
+            to_find: Vec::new(),
         }
     }
 }
@@ -354,6 +365,7 @@ impl ToolCatalog {
             overlay: None,
             program: None,
             web: None,
+            browser: None,
             programs: None,
         }
     }
@@ -1108,10 +1120,77 @@ impl ToolCatalog {
         self
     }
 
+    /// The same catalogue, with `browser`, authorized by `capability` and worked by `browser`.
+    pub(crate) fn with_browser(
+        mut self,
+        capability: Arc<dyn oath_execution::capability::browser::BrowserCapability>,
+        browsers: crate::browsers::Browsers,
+        loopback: crate::browsers::Loopback,
+        root: std::path::PathBuf,
+        runs_commands: bool,
+    ) -> Self {
+        let filesystem = Arc::clone(&self.filesystem);
+        self.browser = Some((
+            capability,
+            crate::browsers::AgentsBrowser {
+                browsers,
+                root,
+                loopback,
+                filesystem,
+                runs_commands,
+            },
+        ));
+        self
+    }
+
+    /// `browser` as a model is told of it, where there is one to run: to open pages and read
+    /// them alone, for one that changes nothing.
+    pub(crate) fn browser_descriptor(&self) -> Option<ToolDescriptor> {
+        use oath_core::workspace::WorkspaceMode as Mode;
+        self.browser_descriptor_for(self.child != Some(Mode::SnapshotRo))
+    }
+
+    /// As [`Self::browser_descriptor`], for one that works pages where it `acts`.
+    pub(crate) fn browser_descriptor_for(&self, acts: bool) -> Option<ToolDescriptor> {
+        self.browser
+            .as_ref()
+            .filter(|(_, browser)| browser.is_there())
+            .map(|_| crate::browsers::descriptor(acts))
+    }
+
+    /// End this agent's browser, its work over.
+    pub(crate) async fn end_browser(&self, context: &CapabilityContext) {
+        if let Some((_, browser)) = &self.browser {
+            browser.end(context).await;
+        }
+    }
+
+    fn browser(
+        &self,
+    ) -> Result<
+        &(
+            Arc<dyn oath_execution::capability::browser::BrowserCapability>,
+            crate::browsers::AgentsBrowser,
+        ),
+        CapabilityError,
+    > {
+        self.browser
+            .as_ref()
+            .ok_or_else(|| CapabilityError::UnsupportedOperation {
+                detail: "this host runs no browser".to_owned(),
+            })
+    }
+
     /// `web.search`, as it is offered where anybody here could answer one.
     #[must_use]
     pub fn search_descriptor() -> ToolDescriptor {
         crate::searching::descriptor()
+    }
+
+    /// `browser`, every step of it, as it is offered where there is one to run.
+    #[must_use]
+    pub fn whole_browser_descriptor() -> ToolDescriptor {
+        crate::browsers::descriptor(true)
     }
 
     /// `web.search` as a model is told of it, where anybody could answer one.
@@ -1391,7 +1470,13 @@ impl ToolCatalog {
             ToolDescriptor {
                 name: "exec".into(),
                 description: "Run one command to completion in the workspace. Argument vector \
-                              form; there is no shell. A command that needs a credential names \
+                              form; there is no shell. Your commands, what process.start keeps \
+                              running and your Python share localhost and /tmp with one another \
+                              and with nobody else, so a command reaches a server you started \
+                              before it. A command has no network but what it asks for: \
+                              network.connect for a site, as crates.io:443, and network.lan for a \
+                              machine of the person's own network, by its name or address, as \
+                              nas.local:5000. A command that needs a credential names \
                               it in env_refs, an environment variable and the credential \
                               binding a person declared for processes. A binding declared for \
                               revealing puts its value there, asked of the person for this \
@@ -1723,6 +1808,12 @@ impl ToolCatalog {
         Self::descriptors().iter().any(|tool| tool.name == name)
     }
 
+    /// Find `names` on the person's own network, as a call prepared before said
+    /// it needs ([`ToolOutcome::to_find`]).
+    pub async fn find(&self, names: &[oath_core::egress::NetworkDestination]) {
+        self.process.find(names).await;
+    }
+
     /// Parse a call and decide its authority, without exercising it.
     ///
     /// Authorization comes before the operation starts, so the runtime can
@@ -1979,6 +2070,53 @@ impl ToolCatalog {
                     detail: "this host searches no web".to_owned(),
                 }),
             },
+            crate::browsers::TOOL => crate::browsers::steps(&call.arguments).and_then(|steps| {
+                let (capability, browser) = self.browser()?;
+                let needs = browser.needs(context, &steps)?;
+                let authorization =
+                    capability.authorize(context, needs.process, &needs.sites, needs.acts)?;
+                // The files of the project it opens or gives a page, each read as any is: a
+                // worker's of its own view, which its browser is not asked over.
+                let mut files: Option<Authorization> = None;
+                let mut reads = Vec::new();
+                for path in &needs.files {
+                    reads.push(self.filesystem.authorize_read_file(context, path)?);
+                }
+                if needs.folders && reads.is_empty() {
+                    reads.push(self.filesystem.authorize_read(context)?);
+                }
+                for read in reads {
+                    files = Some(match files {
+                        Some(files) => files.joined(read)?,
+                        None => read,
+                    });
+                }
+                Ok((
+                    authorization,
+                    PreparedRequest::Browser(Box::new(crate::browsers::Ready {
+                        steps,
+                        sites: needs.sites.into_iter().map(|(site, _)| site).collect(),
+                        files,
+                        takes_images: false,
+                    })),
+                ))
+            }),
+            crate::browsers::GO => crate::browsers::going(&call.arguments).and_then(|site| {
+                let (capability, browser) = self.browser()?;
+                let needs = browser.needs_to_go(context, &site);
+                Ok((
+                    capability.authorize(context, needs.process, &needs.sites, needs.acts)?,
+                    PreparedRequest::BrowserGo(Box::new(site)),
+                ))
+            }),
+            crate::browsers::DO => crate::browsers::doing(&call.arguments).and_then(|step| {
+                let (capability, browser) = self.browser()?;
+                let needs = browser.needs_to_do(context)?;
+                Ok((
+                    capability.authorize(context, needs.process, &needs.sites, needs.acts)?,
+                    PreparedRequest::BrowserDo(Box::new(step)),
+                ))
+            }),
             PROGRAM_SEARCH => match &self.program {
                 Some((capability, program)) => capability
                     .authorize_program_search(context, *program)
@@ -2350,6 +2488,36 @@ impl ToolCatalog {
             })
     }
 
+    fn succeeded(
+        &self,
+        operation_id: OperationId,
+        call: &ToolCall,
+        success: Success,
+    ) -> ToolOutcome {
+        ToolOutcome {
+            operation_id,
+            kind: call.name.clone(),
+            recovery_strategy: self.recovery_of(&call.name, &call.arguments),
+            status: OperationStatus::Completed,
+            observation: truncate_to(&success.observation, success.bound),
+            error: None,
+            artifacts: success.artifacts,
+            denied: false,
+            approval_required: None,
+            value: success.value,
+            error_kind: None,
+            sources: success.sources,
+            read_messages: success.read_messages,
+            state: success.state,
+            evidence_authority: success.worth,
+            viewed: success.viewed,
+            spent: success.spent,
+            needs_sign_in: false,
+            taints: success.taints,
+            to_find: Vec::new(),
+        }
+    }
+
     /// Exercise a call whose authority [`Self::prepare`] decided, ending a
     /// running process early if `cancel` becomes `true`, and marking it
     /// dispatched through `mark` immediately before its effect leaves the host.
@@ -2375,27 +2543,7 @@ impl ToolCatalog {
             .run(authorization, request, cancel, mark, &mut carried)
             .await
         {
-            Ok(success) => ToolOutcome {
-                operation_id,
-                kind: call.name.clone(),
-                recovery_strategy: self.recovery_of(&call.name, &call.arguments),
-                status: OperationStatus::Completed,
-                observation: truncate_to(&success.observation, success.bound),
-                error: None,
-                artifacts: success.artifacts,
-                denied: false,
-                approval_required: None,
-                value: success.value,
-                error_kind: None,
-                sources: success.sources,
-                read_messages: success.read_messages,
-                state: success.state,
-                evidence_authority: success.worth,
-                viewed: success.viewed,
-                spent: success.spent,
-                needs_sign_in: false,
-                taints: success.taints,
-            },
+            Ok(success) => self.succeeded(operation_id, &call, success),
             Err(error) => {
                 // What a failure's answer still carried in, a private MCP
                 // server's error result, stays with its outcome.
@@ -2409,6 +2557,53 @@ impl ToolCatalog {
                 if let Some((rendered, summary)) = carried.stopped {
                     outcome.observation = truncate(&format!("{}\n{rendered}", outcome.observation));
                     outcome.error = Some(truncate(&format!("{error}\n{summary}")));
+                }
+                outcome
+            }
+        }
+    }
+
+    /// Do a prepared list of steps in this agent's browser, what it asks as it goes and what it
+    /// does on pages of the web carried out by `calls`, ending it early if `cancel` becomes
+    /// `true`.
+    pub(crate) async fn execute_browser(
+        &self,
+        prepared: PreparedCall,
+        calls: &mut dyn crate::skills::SkillCalls,
+        cancel: tokio::sync::watch::Receiver<bool>,
+    ) -> ToolOutcome {
+        let PreparedCall {
+            operation_id,
+            call,
+            authorization,
+            request,
+        } = prepared;
+        let came = async {
+            let PreparedRequest::Browser(asked) = request else {
+                return Err((
+                    CapabilityError::UnsupportedOperation {
+                        detail: format!("`{}` is no list of a browser's steps", call.name),
+                    },
+                    String::new(),
+                ));
+            };
+            let whole = |error| (error, String::new());
+            oath_execution::capability::browser::require(&authorization, false).map_err(whole)?;
+            let (_, browser) = self.browser().map_err(whole)?;
+            browser
+                .run(authorization.context(), *asked, calls, cancel)
+                .await
+        }
+        .await;
+        match came {
+            Ok(success) => self.succeeded(operation_id, &call, success),
+            Err((error, told)) => {
+                let mut outcome = self.failed_call(operation_id, &call, &error);
+                if !told.is_empty() {
+                    outcome.observation = truncate_to(
+                        &format!("{}\n{told}", outcome.observation),
+                        MAX_FILE_OBSERVATION_BYTES,
+                    );
                 }
                 outcome
             }
@@ -2467,6 +2662,7 @@ impl ToolCatalog {
                     spent: Vec::new(),
                     needs_sign_in: false,
                     taints: success.taints,
+                    to_find: Vec::new(),
                 }
             }
             Err(error) => {
@@ -3035,6 +3231,23 @@ impl ToolCatalog {
             PreparedRequest::ArtifactView { request, route } => {
                 self.look(&authorization, &request, *route).await
             }
+            PreparedRequest::Browser(_) => Err(CapabilityError::UnsupportedOperation {
+                detail: "a list of steps is done where what it asks can be".to_owned(),
+            }),
+            PreparedRequest::BrowserGo(site) => {
+                oath_execution::capability::browser::require(&authorization, false)?;
+                self.browser()?
+                    .1
+                    .let_go_to(authorization.context(), *site)
+                    .await
+            }
+            PreparedRequest::BrowserDo(step) => {
+                oath_execution::capability::browser::require(&authorization, true)?;
+                self.browser()?
+                    .1
+                    .do_one(authorization.context(), &step, mark, cancel)
+                    .await
+            }
             PreparedRequest::WebSearch(settled) => {
                 oath_execution::capability::web::require_search(&authorization)?;
                 let Some((_, searcher)) = &self.web else {
@@ -3326,10 +3539,25 @@ pub struct PreparedCall {
 }
 
 impl PreparedCall {
-    /// The authority decided for the call.
+    /// The capabilities decided for the call and the grants that allowed them, in the same order:
+    /// what its record names.
     #[must_use]
-    pub const fn authorization(&self) -> &Authorization {
-        &self.authorization
+    pub fn granted(
+        &self,
+    ) -> (
+        Vec<oath_core::capability::Capability>,
+        Vec<oath_core::ids::GrantId>,
+    ) {
+        let mut capabilities = self.authorization.capabilities();
+        let mut grants = self.authorization.grant_ids();
+        // Those of the files a browser is given, asked over what its agent's own tools read.
+        if let PreparedRequest::Browser(asked) = &self.request
+            && let Some(files) = &asked.files
+        {
+            capabilities.extend(files.capabilities());
+            grants.extend(files.grant_ids());
+        }
+        (capabilities, grants)
     }
 
     /// The children a join waits for, when the call is `agents.join`.
@@ -3404,6 +3632,7 @@ impl PreparedCall {
                 settled.may_spend_micros = view_route.may_spend_micros;
                 settled.may_write = view_route.may_write;
             }
+            PreparedRequest::Browser(steps) => steps.takes_images = view_route.takes_images,
             _ => {}
         }
     }
@@ -3444,6 +3673,12 @@ impl PreparedCall {
             PreparedRequest::Exec(request) => Some(request),
             _ => None,
         }
+    }
+
+    /// Whether it is a list of steps for a browser, which may ask as it is done.
+    #[must_use]
+    pub const fn works_a_browser(&self) -> bool {
+        matches!(self.request, PreparedRequest::Browser(_))
     }
 
     /// The invocation, when this is a call of an executable skill's export.
@@ -3498,7 +3733,8 @@ impl PythonRequest {
 }
 
 /// The schema of `exec`'s and `process.start`'s `grants`: capability
-/// requests for that process alone, `network.connect` over destinations
+/// requests for that process alone, `network.connect` over destinations,
+/// `network.lan` over those of the person's own network and
 /// `workspace.secret_path_read` over the secret paths its sandbox then leaves
 /// unmasked. One shape for both, which capability takes which list the host's
 /// to check, with the bounds: eight destinations and eight paths a process, all
@@ -3513,7 +3749,7 @@ fn process_grants_schema() -> serde_json::Value {
             "properties": {
                 "capability": {
                     "type": "string",
-                    "enum": ["network.connect", "workspace.secret_path_read"]
+                    "enum": ["network.connect", "network.lan", "workspace.secret_path_read"]
                 },
                 "destinations": {
                     "type": "array",
@@ -3611,6 +3847,12 @@ enum PreparedRequest {
     ProgramSearch,
     /// `web.search`, checked, and who answers it.
     WebSearch(Box<crate::searching::Settled>),
+    /// `browser`: its steps, each checked, and the sites it was authorized to go to.
+    Browser(Box<crate::browsers::Ready>),
+    /// [`crate::browsers::GO`]: the site.
+    BrowserGo(Box<oath_execution::capability::browser::Site>),
+    /// [`crate::browsers::DO`]: the step.
+    BrowserDo(Box<oath_browser::step::Step>),
 }
 
 /// Whether a child working in a view of `mode` is offered the direct tool
@@ -3781,6 +4023,10 @@ fn failure(operation_id: OperationId, call: &ToolCall, error: &CapabilityError) 
             } => Some((capability.clone(), *workspace_id, resource_scope.clone())),
             _ => None,
         },
+        to_find: match error {
+            CapabilityError::NamesToFind { names } => names.clone(),
+            _ => Vec::new(),
+        },
         value: None,
         error_kind: Some(error.sdk_kind()),
         sources: Vec::new(),
@@ -3810,12 +4056,12 @@ struct Carried {
 }
 
 pub(crate) struct Success {
-    observation: String,
+    pub(crate) observation: String,
     pub(crate) artifacts: Vec<ArtifactId>,
     value: Option<serde_json::Value>,
     sources: Vec<oath_core::context::SourceFile>,
     read_messages: Vec<oath_core::ids::AgentMessageId>,
-    state: Vec<oath_store::StateMutation>,
+    pub(crate) state: Vec<oath_store::StateMutation>,
     pub(crate) viewed: Vec<Arc<Viewed>>,
     /// What other models asked for it were paid.
     pub(crate) spent: Vec<oath_core::inference::Usage>,
@@ -3948,6 +4194,10 @@ pub(crate) fn recovery_for_call(tool: &str, arguments: &str) -> RecoveryStrategy
     {
         return RecoveryStrategy::SafeRetry;
     }
+    // Its pages are gone with its host, and a list that does nothing on one is done again.
+    if tool == crate::browsers::TOOL && crate::browsers::only_reads(arguments) {
+        return RecoveryStrategy::Recompute;
+    }
     recovery_for(tool)
 }
 
@@ -3955,7 +4205,7 @@ pub(crate) fn recovery_for_call(tool: &str, arguments: &str) -> RecoveryStrategy
 pub(crate) fn recovery_for(tool: &str) -> RecoveryStrategy {
     match tool {
         // A search changes nothing: asked again, it is another, paid for again.
-        crate::searching::TOOL => RecoveryStrategy::Recompute,
+        crate::searching::TOOL | crate::browsers::GO => RecoveryStrategy::Recompute,
         // A read has no side effect at all.
         "inspect.file"
         | "inspect.search"

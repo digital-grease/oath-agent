@@ -7,3 +7,5 @@ schema_version = 1
 transport = "stdio"
 command = ["/usr/local/bin/tracker-mcp", "--read-only"]
 network = ["tracker.example.com:443"]
+# For one on your own network, by its name or its address:
+# local_network = ["nas.local:5000"]

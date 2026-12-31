@@ -315,14 +315,14 @@ pub struct ProgramFile {
 
 /// What a local MCP server's configuration or an executable skill's
 /// manifest declares its launched process may reach and hold: `network`,
-/// destinations in [`crate::egress::NetworkDestination`]'s form, and `env`,
-/// each variable mapped to the name of a `process:<name>` credential binding,
+/// destinations in [`crate::egress::NetworkDestination`]'s form,
+/// `local_network`, those of its person's own network, and `env`, each variable mapped to the name of a `process:<name>` credential binding,
 /// which only the system's or the person's `credentials.toml` declares.
 ///
 /// A declaration grants nothing: it is shown to a person when they enable or
 /// install the extension, covered by its digest, and each launch asks for what
-/// it declares through per-process grants, `network.connect` and `secrets.use`
-/// asked unless a person's standing answer waives them, and `secrets.reveal`
+/// it declares through per-process grants, `network.connect`, `network.lan` and
+/// `secrets.use` asked unless a person's standing answer waives them, and `secrets.reveal`
 /// never waived. A binding that declares destinations gives the process a
 /// stand-in, whose destinations join its network as an `exec`'s do.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -331,6 +331,9 @@ pub struct LaunchDeclaration {
     /// Where its process may connect, through its egress gateway.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub network: Vec<crate::egress::NetworkDestination>,
+    /// Where on its person's own network it may, through the same gateway.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub local_network: Vec<crate::egress::NetworkDestination>,
     /// Its environment variables, each naming the `process:<name>` binding
     /// put in it, by the binding's name.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
@@ -342,7 +345,7 @@ impl LaunchDeclaration {
     /// own.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.network.is_empty() && self.env.is_empty()
+        self.network.is_empty() && self.local_network.is_empty() && self.env.is_empty()
     }
 }
 

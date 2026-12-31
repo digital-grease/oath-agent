@@ -402,6 +402,7 @@ impl TurnRunner<'_> {
                     spent: Vec::new(),
                     needs_sign_in: false,
                     taints: Vec::new(),
+                    to_find: Vec::new(),
                 };
                 if let Err(reason) = self
                     .record_tool_outcome(handle, turn_id, progress, &call.call, &refused, true)

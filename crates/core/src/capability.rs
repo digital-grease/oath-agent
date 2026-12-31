@@ -56,6 +56,8 @@ pub enum CapabilityNamespace {
     Resource,
     /// The web, as a host asks others about it: searching it.
     Web,
+    /// Pages in a browser: reading them and working them.
+    Browser,
 }
 
 impl CapabilityNamespace {
@@ -77,6 +79,7 @@ impl CapabilityNamespace {
             Self::Device => "device",
             Self::Resource => "resource",
             Self::Web => "web",
+            Self::Browser => "browser",
         }
     }
 
@@ -98,6 +101,7 @@ impl CapabilityNamespace {
             Self::Device,
             Self::Resource,
             Self::Web,
+            Self::Browser,
         ]
     }
 }
@@ -709,8 +713,8 @@ pub const BUILT_IN_SECRET_PATH_RULE: PolicyRuleId = PolicyRuleId::from_uuid(uuid
     0x6f61_7468_0000_4000_8000_7370_6174_0001,
 ));
 
-/// The host's built-in rule that a process's own `network.connect` and
-/// `secrets.use` are asked about: `REQUIRE_APPROVAL` at the profile layer, as
+/// The host's built-in rule that a process's own `network.connect`,
+/// `network.lan` and `secrets.use` are asked about: `REQUIRE_APPROVAL` at the profile layer, as
 /// [`BUILT_IN_PUBLISH_RULE`] is for publishing, so a person's standing answer
 /// for a destination or a binding waives it and a policy file's `DENY` still
 /// denies.
@@ -737,7 +741,7 @@ pub const BUILT_IN_REVEAL_RULE: PolicyRuleId = PolicyRuleId::from_uuid(uuid::Uui
 /// `integration.program.delegate` to an agent program not marked private,
 /// which sends what it reads to its vendor, an `integration.program.search` by
 /// one, whose words go further still, a `web.search`, whose words go to whoever
-/// answers it, and a process's own `network.connect`.
+/// answers it, and a process's own `network.connect` and `network.lan`.
 ///
 /// Held at the profile layer, as [`BUILT_IN_INTEGRATION_RULE`] is, and not
 /// a stored rule: the broker evaluates it where the request's task is
@@ -772,8 +776,12 @@ pub const BUILT_IN_EVIDENCE_RULE: PolicyRuleId = PolicyRuleId::from_uuid(uuid::U
 /// The capabilities a process holds of its own and no agent does: what an
 /// `exec`'s or a `process.start`'s `grants` and `env_refs` ask for, held by
 /// the [`GrantSubject::Process`] subject for one operation.
-pub const PROCESS_ONLY_CAPABILITIES: &[&str] =
-    &["network.connect", "secrets.use", "secrets.reveal"];
+pub const PROCESS_ONLY_CAPABILITIES: &[&str] = &[
+    "network.connect",
+    "network.lan",
+    "secrets.use",
+    "secrets.reveal",
+];
 
 /// Whether `capability` is one only a process holds
 /// ([`PROCESS_ONLY_CAPABILITIES`]).
@@ -836,8 +844,8 @@ pub fn answer_offered_for(
 /// [`BUILT_IN_WEB_SEARCH_RULE`] for `web.search`,
 /// [`BUILT_IN_PROTECTED_PATH_RULE`] for `workspace.protected_path_write`,
 /// [`BUILT_IN_SECRET_PATH_RULE`] for `workspace.secret_path_read`,
-/// [`BUILT_IN_PROCESS_ELEVATION_RULE`] for `network.connect` and
-/// `secrets.use`, [`BUILT_IN_REVEAL_RULE`] for `secrets.reveal`, and nothing
+/// [`BUILT_IN_PROCESS_ELEVATION_RULE`] for `network.connect`, `network.lan`
+/// and `secrets.use`, [`BUILT_IN_REVEAL_RULE`] for `secrets.reveal`, and nothing
 /// else.
 #[must_use]
 pub fn built_in_rules(capability: &Capability) -> Vec<PolicyRule> {
@@ -852,7 +860,7 @@ pub fn built_in_rules(capability: &Capability) -> Vec<PolicyRule> {
         "integration.program.delegate" => (BUILT_IN_PROGRAM_DELEGATION_RULE, PolicyLayer::Profile),
         "integration.program.search" => (BUILT_IN_PROGRAM_SEARCH_RULE, PolicyLayer::Profile),
         "web.search" => (BUILT_IN_WEB_SEARCH_RULE, PolicyLayer::Profile),
-        "network.connect" | "secrets.use" => {
+        "network.connect" | "network.lan" | "secrets.use" => {
             (BUILT_IN_PROCESS_ELEVATION_RULE, PolicyLayer::Profile)
         }
         "secrets.reveal" => (BUILT_IN_REVEAL_RULE, PolicyLayer::CompiledSafety),

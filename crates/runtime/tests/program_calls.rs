@@ -221,6 +221,7 @@ impl Lab {
             project_files: Vec::new(),
             description: None,
             data: None,
+            local_network: Vec::new(),
         };
         configure(&mut config);
         let could_search = config.program == ProgramKind::Antigravity;
@@ -487,7 +488,7 @@ async fn use_tool(client: &Client, tool: &str, arguments: Value) -> (String, boo
 }
 
 /// The records a delegation makes, as far as these tests need them.
-mod records {
+pub(crate) mod records {
     use oath_core::agent::AgentInstance;
     use oath_core::artifact::{ContentDigest, DigestAlgorithm};
     use oath_core::extension::{
@@ -507,7 +508,7 @@ mod records {
         ContentDigest::new(DigestAlgorithm::Blake3, vec![7; 32]).unwrap()
     }
 
-    pub(super) fn extension(id: ExtensionId, now: Timestamp) -> Extension {
+    pub(crate) fn extension(id: ExtensionId, now: Timestamp) -> Extension {
         Extension {
             id,
             identity: ExtensionIdentity {
@@ -610,6 +611,7 @@ mod records {
                 environment: Vec::new(),
                 syscall_filter: None,
                 path: Vec::new(),
+                browser: None,
             },
             status: SandboxStatus::Active,
             created_at: now,
@@ -838,6 +840,62 @@ async fn a_programs_command_that_needs_a_site_asks_its_person() {
     assert_eq!(
         lab.calls_of(&at_work.task, "exec"),
         [OperationStatus::Failed, OperationStatus::Cancelled]
+    );
+}
+
+// It has a browser as any agent does, over what its own commands serve: nobody is asked, a picture
+// comes back as one, and what is pressed there is this host's call. It goes when its work does.
+#[tokio::test(flavor = "multi_thread")]
+#[allow(clippy::print_stderr)]
+async fn a_program_works_the_page_its_commands_serve() {
+    if let Err(why) = oath_execution::browser::Browser::find(None) {
+        assert!(std::env::var_os("OATH_TEST_BROWSER").is_none(), "{why}");
+        eprintln!("passed over: {why}");
+        return;
+    }
+    let sockets = crate::scratch::tempdir().unwrap();
+    let lab = Lab::shaped(|config| {
+        config
+            .with_egress_forwarder(crate::extension_network::test_forwarder())
+            .with_egress_root(sockets.path().join("egress"))
+    })
+    .await;
+    let at_work = lab.given(EpistemicRole::Implementer, |_| {}).await;
+    let program = at_work.open().await;
+    let page =
+        "<button onclick=\"document.title = `pressed`; this.textContent = `Done`\">Go</button>";
+    let (served, failed) = use_tool(
+        &program,
+        "start",
+        json!({ "command": format!("echo '{page}' > page.html && exec python3 -m http.server 8123") }),
+    )
+    .await;
+    assert!(!failed, "{served}");
+    let (said, failed) = use_tool(
+        &program,
+        "browser",
+        json!({ "steps": [
+            { "do": "navigate", "url": "localhost:8123/page.html" },
+            { "do": "find", "query": "Go" },
+            { "do": "left_click", "ref": "ref_1" },
+            { "do": "expect", "element": "button \"Done\"" },
+            { "do": "screenshot" },
+        ] }),
+    )
+    .await;
+    assert!(!failed, "{said}");
+    assert!(
+        said.contains("4 expect: ") && said.contains("5 screenshot: picture 1"),
+        "{said}"
+    );
+    assert_eq!(
+        lab.calls_of(&at_work.task, "browser"),
+        [OperationStatus::Completed]
+    );
+    assert!(
+        approval::list_pending(&lab.db.reader().unwrap())
+            .unwrap()
+            .is_empty()
     );
 }
 

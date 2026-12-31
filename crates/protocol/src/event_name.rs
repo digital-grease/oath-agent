@@ -588,6 +588,16 @@ pub const WITHHELD: &[&str] = &[
     "process.started",
     "process.ended",
     "sandbox.denied",
+    // ── Browsers ────────────────────────────────────────────────────────────
+    // A browser's run for an agent, where its pages went and whom they asked.
+    // Withheld because a client shows what an agent does in one by the calls it
+    // makes, and shows the browser itself by asking for it, and since the hosts
+    // a page loads from are its business and not the conversation's.
+    "browser.started",
+    "browser.navigated",
+    "browser.loaded",
+    "browser.taken_over",
+    "browser.ended",
     // ── Structured output ───────────────────────────────────────────────────
     // A deliverable's provenance and an output-contract failure. Withheld
     // because each names artifacts, and a rejection carries a validator's

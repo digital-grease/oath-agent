@@ -27,6 +27,8 @@
 //!   what its entry does not say it does ([`undeclared`]);
 //! - `search_unanswered`, information: nobody can search the web for the person's
 //!   agents, or whoever they named cannot be asked ([`searching`]);
+//! - `browser_unready`, information: the person's agents have no browser
+//!   ([`browser`]);
 //! - `socket_path_too_long`, a defect;
 //! - `deployment_unreachable`, information, with `--deployments`
 //!   ([`deployments`]): each declared deployment's provider asked for its
@@ -418,6 +420,29 @@ pub fn undeclared(directories: &oath_extensions::ExtensionDirectories) -> Vec<En
         ));
     }
     found
+}
+
+/// Why the person's agents have no browser by `settings`, `[browser]`'s, `browser_unready`,
+/// information: nothing where one is there, or where the person has none run.
+#[must_use]
+pub fn browser(settings: &crate::browsers::BrowserSettings) -> Option<EnvironmentFinding> {
+    if settings.max == 0 {
+        return None;
+    }
+    let why = oath_execution::browser::Browser::find(settings.executable.as_deref()).err()?;
+    Some(EnvironmentFinding::new(
+        FindingKind::BrowserUnready,
+        "browser",
+        format!("{why}, so your agents open no page and see none they build"),
+        Some(match &settings.executable {
+            Some(_) => "name one that is there as `[browser] executable`, or leave it out for the \
+                        first found"
+                .to_owned(),
+            None => "install Chromium with your system's packages, or set `[browser] max = 0` if \
+                     you want none"
+                .to_owned(),
+        }),
+    ))
 }
 
 /// Why nobody would answer a search of the web by `settings`, `[search]`'s, and what
@@ -1205,6 +1230,18 @@ mod tests {
         );
         assert!(write("\"TEXT\", \"IMAGE\", \"DOCUMENT\"", "claude-opus-5-5").is_empty());
         assert!(write("\"TEXT\"", "a-model-of-theirs").is_empty());
+    }
+
+    // A browser named that is not there is said, and nothing where the person wants none.
+    #[test]
+    fn a_browser_that_is_not_there_is_said() {
+        let named = crate::browsers::BrowserSettings {
+            executable: Some("/nowhere/chromium".into()),
+            ..crate::browsers::BrowserSettings::default()
+        };
+        let said = browser(&named).unwrap();
+        assert!(said.detail.contains("/nowhere/chromium"), "{}", said.detail);
+        assert!(browser(&crate::browsers::BrowserSettings { max: 0, ..named }).is_none());
     }
 
     // Whoever is named to search and cannot be asked is said, and what puts it right; and so is

@@ -2468,6 +2468,8 @@ pub struct Listed {
 pub struct DeclaredReach {
     /// The destinations it names itself.
     pub network: Vec<oath_core::egress::NetworkDestination>,
+    /// Those of its person's own network.
+    pub local_network: Vec<oath_core::egress::NetworkDestination>,
     /// Each variable it names, with its binding and how it would arrive.
     pub env: Vec<DeclaredReference>,
     /// Every destination its process would reach: its own and each
@@ -2510,6 +2512,7 @@ pub fn resolve_declared(
 ) -> RuntimeResult<DeclaredReach> {
     let reader = db.reader()?;
     let mut destinations = declared.network.clone();
+    destinations.extend(declared.local_network.iter().cloned());
     let mut env = Vec::with_capacity(declared.env.len());
     for (variable, binding) in &declared.env {
         let found = oath_store::repository::credential::find(&reader, binding)?.filter(|b| {
@@ -2544,6 +2547,7 @@ pub fn resolve_declared(
     }
     Ok(DeclaredReach {
         network: declared.network.clone(),
+        local_network: declared.local_network.clone(),
         env,
         destinations,
     })

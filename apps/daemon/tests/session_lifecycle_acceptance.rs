@@ -178,6 +178,7 @@ fn left_running(harness: &Harness, session_id: SessionId) -> ProcessId {
             },
             environment: vec!["PATH".into()],
             syscall_filter: None,
+            browser: None,
         },
         status: oath_core::sandbox::SandboxStatus::Active,
         created_at: now,

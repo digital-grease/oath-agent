@@ -9611,6 +9611,13 @@
             "type": "string"
           }
         },
+        "local_network": {
+          "description": "Those it names of its person's own network, by `local_network`.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
         "env": {
           "description": "Each variable it names, with the binding put in it.",
           "type": "array",

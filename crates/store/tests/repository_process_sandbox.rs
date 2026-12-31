@@ -52,6 +52,7 @@ fn spec() -> SandboxSpec {
             version: 1,
         }),
         path: Vec::new(),
+        browser: None,
     }
 }
 
@@ -563,6 +564,7 @@ fn a_spec_naming_limits_secrets_and_a_gateway_round_trips_and_its_digest_covers_
     sandbox.spec.limits.cpu_weight = Some(50);
     sandbox.spec.network = NetworkPolicy::Gateway {
         destinations: vec!["crates.io:443".parse().unwrap()],
+        local_network: Vec::new(),
     };
     sandbox.spec.secrets = vec![SecretReference {
         variable: "CARGO_REGISTRY_TOKEN".into(),

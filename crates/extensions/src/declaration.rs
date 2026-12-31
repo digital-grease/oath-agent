@@ -3,13 +3,14 @@
 //!
 //! ```toml
 //! network = ["api.github.com:443", "*.github.com:443"]
+//! local_network = ["nas.local:5000"]     # on the person's own network
 //!
 //! [env]
 //! GITHUB_TOKEN = "gh-token"     # a `process:` binding, by its name
 //! ```
 //!
 //! `network` is destinations, written as a process's `network.connect` names
-//! them; `env` maps each variable to the name of a binding for processes. A binding is declared by the system's or the person's
+//! them, and `local_network` those its `network.lan` does; `env` maps each variable to the name of a binding for processes. A binding is declared by the system's or the person's
 //! `credentials.toml` alone: a value here is a name and nothing else, so a
 //! configuration or a manifest, a project's above all, never defines one, and a
 //! table, a keyring entry or a value where a name goes is refused. The bounds
@@ -60,8 +61,8 @@ impl From<&'static str> for Refused {
     }
 }
 
-/// Read a declaration from its two keys, `network` and `env`, either
-/// absent.
+/// Read a declaration from its three keys, `network`, `local_network` and
+/// `env`, any absent.
 ///
 /// # Errors
 ///
@@ -69,35 +70,37 @@ impl From<&'static str> for Refused {
 /// destination is a wildcard on.
 pub fn read(
     network: Option<&toml::Value>,
+    local_network: Option<&toml::Value>,
     env: Option<&toml::Value>,
 ) -> Result<LaunchDeclaration, Refused> {
-    let mut declared = LaunchDeclaration::default();
-    match network {
-        None => {}
-        Some(toml::Value::Array(items)) => {
-            for item in items {
-                let destination: NetworkDestination = item
-                    .as_str()
-                    .ok_or("`network` is a list of destinations, each a string")?
-                    .parse()
-                    .map_err(|error| match error {
-                        DomainError::WildcardOnPublicSuffix { suffix } => {
-                            Refused::PublicSuffix(suffix)
-                        }
-                        _ => Refused::Phrase(
-                            "`network` names destinations as host:port, *.domain:port, \
-                             address:port or address/prefix:port",
-                        ),
-                    })?;
-                if !declared.network.contains(&destination) {
-                    declared.network.push(destination);
-                }
-            }
+    let mut declared = LaunchDeclaration {
+        network: destinations(
+            network,
+            "`network` is a list of destinations, each a string",
+            "`network` names destinations as host:port, *.domain:port, address:port or \
+             address/prefix:port",
+            str::parse,
+        )?,
+        local_network: destinations(
+            local_network,
+            "`local_network` is a list of destinations, each a string",
+            LOCAL_NETWORK_FORM,
+            NetworkDestination::on_own_network,
+        )?,
+        ..LaunchDeclaration::default()
+    };
+    if declared.local_network.iter().any(|destination| {
+        match destination {
+            NetworkDestination::Host { .. } => false,
+            // One machine is named, or addresses that are on such a network.
+            NetworkDestination::HostSuffix { .. } => true,
+            NetworkDestination::AddressRange { range, .. } => !range.on_own_network(),
         }
-        Some(_) => return Err("`network` is a list of destinations, each a string".into()),
+    }) {
+        return Err(LOCAL_NETWORK_FORM.into());
     }
-    if declared.network.len() > MAX_PROCESS_DESTINATIONS {
-        return Err("`network` names at most 8 destinations".into());
+    if declared.network.len() + declared.local_network.len() > MAX_PROCESS_DESTINATIONS {
+        return Err("`network` and `local_network` name at most 8 destinations".into());
     }
     match env {
         None => {}
@@ -140,14 +143,48 @@ pub fn read(
     Ok(declared)
 }
 
+/// How a destination of one's own network is written.
+const LOCAL_NETWORK_FORM: &str = "`local_network` names machines of your own network as name:port, or by private addresses \
+     as address:port or address/prefix:port";
+
+/// The destinations `value` lists, each once: `list` is said of what is no list
+/// of strings, and `form` of one that is no destination as `read` reads one.
+fn destinations(
+    value: Option<&toml::Value>,
+    list: &'static str,
+    form: &'static str,
+    read: fn(&str) -> Result<NetworkDestination, DomainError>,
+) -> Result<Vec<NetworkDestination>, Refused> {
+    let items = match value {
+        None => return Ok(Vec::new()),
+        Some(toml::Value::Array(items)) => items,
+        Some(_) => return Err(list.into()),
+    };
+    let mut destinations = Vec::new();
+    for item in items {
+        let destination = read(item.as_str().ok_or(list)?).map_err(|error| match error {
+            DomainError::WildcardOnPublicSuffix { suffix } => Refused::PublicSuffix(suffix),
+            _ => Refused::Phrase(form),
+        })?;
+        if !destinations.contains(&destination) {
+            destinations.push(destination);
+        }
+    }
+    Ok(destinations)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn parse(text: &str) -> Result<LaunchDeclaration, String> {
         let table: toml::Table = toml::from_str(text).unwrap();
-        read(table.get("network"), table.get("env"))
-            .map_err(|why| why.into_refusal(Refusal::Manifest).to_string())
+        read(
+            table.get("network"),
+            table.get("local_network"),
+            table.get("env"),
+        )
+        .map_err(|why| why.into_refusal(Refusal::Manifest).to_string())
     }
 
     // A declaration is destinations, as a process's `network.connect` names
@@ -164,6 +201,25 @@ mod tests {
         assert_eq!(declared.network.len(), 2, "a destination is taken once");
         assert_eq!(declared.network[0].to_string(), "api.github.com:443");
         assert_eq!(declared.env["GITHUB_TOKEN"], "gh-token");
+    }
+
+    // What is on the person's own network is declared apart, each machine by its
+    // name or its private address, and nothing else is taken for one.
+    #[test]
+    fn a_declaration_names_machines_of_the_persons_own_network_apart() {
+        let declared = parse(
+            "network = [\"api.github.com:443\"]\n\
+             local_network = [\"nas:5000\", \"192.168.1.13:443\", \"10.0.0.0/24:22\"]\n",
+        )
+        .unwrap();
+        assert_eq!(declared.network.len(), 1);
+        assert_eq!(declared.local_network.len(), 3);
+        for wrong in ["*.local:443", "93.184.215.14:443", "127.0.0.1:80", "nas"] {
+            let refused = parse(&format!("local_network = [\"{wrong}\"]\n")).unwrap_err();
+            assert!(refused.contains("your own network"), "{wrong}: {refused}");
+        }
+        let nine: Vec<String> = (0..9).map(|i| format!("\"h{i}.local:443\"")).collect();
+        assert!(parse(&format!("local_network = [{}]\n", nine.join(", "))).is_err());
     }
 
     // "bindings stay the system's and the person's alone". A table, a keyring
@@ -201,7 +257,7 @@ mod tests {
             let table: toml::Table =
                 toml::from_str(&format!("network = [\"crates.io:443\", \"{wildcard}\"]\n"))
                     .unwrap();
-            let refused = read(table.get("network"), None).unwrap_err();
+            let refused = read(table.get("network"), None, None).unwrap_err();
             assert_eq!(refused, Refused::PublicSuffix(suffix.to_owned()));
             for said in [
                 refused.clone().into_refusal(Refusal::Manifest).to_string(),

@@ -17,14 +17,15 @@
 //! prompts = true                      # false hides its prompts
 //! data = "private"                    # what it returns taints the task
 //! network = ["api.github.com:443"]    # stdio: where its process may connect
+//! local_network = ["nas.local:5000"]  # stdio: where on your own network
 //! pin = ["src/**/*.py"]               # stdio: a project's server's own files
 //!
 //! [env]                               # stdio: variables, each naming a
 //! GITHUB_TOKEN = "gh-token"           # binding for processes
 //! ```
 //!
-//! A local server's `network` and `env` are its launch's declaration
-//! ([`crate::declaration`]): shown when a person enables it, covered by its
+//! A local server's `network`, `local_network` and `env` are its launch's
+//! declaration ([`crate::declaration`]): shown when a person enables it, covered by its
 //! digest, and asked for at each launch. A remote server declares neither, its
 //! network being its own.
 //!
@@ -128,6 +129,7 @@ pub const KNOWN: &[&str] = &[
     "prompts",
     "data",
     "network",
+    "local_network",
     "env",
     "pin",
     "program",
@@ -157,6 +159,7 @@ pub const PROGRAM_KEYS: &[&str] = &[
     "description",
     "data",
     "network",
+    "local_network",
     "command",
     "directory",
     "program",
@@ -230,6 +233,7 @@ const MCP_ONLY: &[&str] = &[
     "resources",
     "prompts",
     "network",
+    "local_network",
     "env",
     "pin",
 ];
@@ -386,8 +390,12 @@ pub fn read(text: &str) -> Result<Read, Refusal> {
         resources: shown("resources")?,
         prompts: shown("prompts")?,
         data: data(string("data")?.as_deref())?,
-        declared: crate::declaration::read(table.get("network"), table.get("env"))
-            .map_err(|why| why.into_refusal(refuse))?,
+        declared: crate::declaration::read(
+            table.get("network"),
+            table.get("local_network"),
+            table.get("env"),
+        )
+        .map_err(|why| why.into_refusal(refuse))?,
         pin: strings("pin")?.unwrap_or_default(),
     };
     check(&config)?;
@@ -459,6 +467,7 @@ fn program(table: &toml::Table) -> Result<ProgramAgentConfig, Refusal> {
         },
         model: string("model")?,
         network: strings("network")?,
+        local_network: strings("local_network")?,
         commands: boolean("commands")?.ok_or_else(|| {
             refuse("an agent program's file says whether it may run `commands`, true or false")
         })?,
@@ -496,7 +505,7 @@ fn program(table: &toml::Table) -> Result<ProgramAgentConfig, Refusal> {
         },
         // By the rules a server's own variables are read: each names a binding,
         // never a value.
-        env: crate::declaration::read(None, table.get("env"))
+        env: crate::declaration::read(None, None, table.get("env"))
             .map_err(|why| why.into_refusal(refuse))?
             .env,
         conversations: string("conversations")?,
@@ -512,6 +521,7 @@ fn program(table: &toml::Table) -> Result<ProgramAgentConfig, Refusal> {
         other => refuse(other.to_string()),
     })?;
     oath_execution::program_agent::known::destinations(&config, false)
+        .and_then(|_| oath_execution::program_agent::known::local_network(&config))
         .map_err(|e| refuse(e.to_string()))?;
     Ok(config)
 }
@@ -594,8 +604,8 @@ pub(crate) fn check(config: &IntegrationConfig) -> Result<(), Refusal> {
             // host's holds its secrets.
             if !config.declared.is_empty() {
                 return Err(refuse(
-                    "`network` and `env` are a local integration's: a remote server's network \
-                     is its own",
+                    "`network`, `local_network` and `env` are a local integration's: a remote \
+                     server's network is its own",
                 ));
             }
             if config.header.is_some() && config.credential.is_none() {
@@ -1013,6 +1023,7 @@ mod tests {
             "network = [\"*.example.com:443\"]",
             "network = [\"example.com\"]",
             "network = [\"example.com:443\"]",
+            "local_network = [\"nas.local:443\"]",
             "pay_past_plan = true",
             "past_plan_tokens = 100",
             "plan_share = 0",

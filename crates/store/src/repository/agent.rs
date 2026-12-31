@@ -573,6 +573,27 @@ pub fn result_names_artifact(
     )?)
 }
 
+/// Whether `artifact_id` keeps what a call of `tool` came to: one made as the call's
+/// own result was too long to be told whole.
+///
+/// # Errors
+///
+/// Returns the store's error.
+pub fn keeps_a_result_of(
+    connection: &Connection,
+    artifact_id: oath_core::ids::ArtifactId,
+    tool: &str,
+) -> StoreResult<bool> {
+    Ok(connection.query_row(
+        "SELECT EXISTS (SELECT 1 FROM artifacts a
+                        JOIN events e ON e.id = a.created_by_event_id
+                        JOIN operations o ON o.id = e.stream_id
+                        WHERE a.id = ?1 AND o.kind = ?2)",
+        [artifact_id.to_string().as_str(), tool],
+        |row| row.get::<_, bool>(0),
+    )?)
+}
+
 /// What an artifact offered to a child is, for a child shown less than its
 /// siblings' whole reasoning: see [`offered_artifact`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

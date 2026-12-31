@@ -60,6 +60,9 @@ pub const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
 /// **Provisional**: what the largest request a provider takes may hold.
 pub const MAX_LOOKED_AT_BYTES: u64 = oath_core::look::MAX_FILE_BYTES;
 
+/// The most files a folder read whole may hold. **Provisional**.
+pub const MAX_FOLDER_FILES: usize = 2_000;
+
 /// The most lines one `inspect.file` returns when no range is asked for.
 ///
 /// **Provisional**, for the same reason: enough to read a whole ordinary source
@@ -378,6 +381,26 @@ pub trait FilesystemCapability: Send + Sync + std::fmt::Debug {
         let _ = authorization;
         Err(CapabilityError::UnsupportedOperation {
             detail: format!("this host shows no file: {path}"),
+        })
+    }
+
+    /// Every plain file below the folder at `path`, each by its path there, under an authorization
+    /// to read: what a program that takes a folder whole is given. A secret path, and what is no
+    /// plain file, is left out. The default has none.
+    ///
+    /// # Errors
+    ///
+    /// As [`FilesystemCapability::read_authorized`], and
+    /// [`CapabilityError::UnsupportedOperation`] for a folder that holds more than
+    /// [`MAX_FOLDER_FILES`] or [`MAX_LOOKED_AT_BYTES`].
+    async fn read_folder_authorized(
+        &self,
+        authorization: &Authorization,
+        path: &str,
+    ) -> CapabilityResult<Vec<FileBytes>> {
+        let _ = authorization;
+        Err(CapabilityError::UnsupportedOperation {
+            detail: format!("this host gives no folder: {path}"),
         })
     }
 
@@ -1306,6 +1329,75 @@ impl FilesystemCapability for LocalFilesystem {
         })
     }
 
+    async fn read_folder_authorized(
+        &self,
+        authorization: &Authorization,
+        path: &str,
+    ) -> CapabilityResult<Vec<FileBytes>> {
+        authorization.require(&[read_capability()])?;
+        let too_much = || CapabilityError::UnsupportedOperation {
+            detail: format!(
+                "{path} holds more than {MAX_FOLDER_FILES} files or \
+                 {MAX_LOOKED_AT_BYTES} bytes"
+            ),
+        };
+        let mut found = Vec::new();
+        {
+            let tree = self.tree()?;
+            let resolved = self.resolve(&tree, path)?;
+            let Some(dir) = resolved.directory() else {
+                return Err(CapabilityError::InvalidArguments {
+                    detail: format!("{path} is no folder"),
+                });
+            };
+            let start = rustix::fs::openat(dir, c".", DIRECTORY, rustix::fs::Mode::empty())
+                .map_err(|errno| CapabilityError::Io {
+                    path: path.to_owned(),
+                    source: errno.into(),
+                })?;
+            let real = PathBuf::from(resolved.relative());
+            let mut budget = Budget::new(self.bounds);
+            walk::walk(
+                "read",
+                &tree,
+                start,
+                PathBuf::new(),
+                real,
+                true,
+                &mut budget,
+                &mut Plain(&mut found),
+            )
+            .map_err(|source| CapabilityError::Io {
+                path: path.to_owned(),
+                source,
+            })?;
+            if budget.stopped().is_some() {
+                return Err(too_much());
+            }
+        }
+        if found.len() > MAX_FOLDER_FILES {
+            return Err(too_much());
+        }
+        let (mut files, mut bytes) = (Vec::new(), 0u64);
+        for (shown, real) in found {
+            match self.read_bytes_authorized(authorization, &real).await {
+                Ok(file) => {
+                    bytes += file.bytes.len() as u64;
+                    if bytes > MAX_LOOKED_AT_BYTES {
+                        return Err(too_much());
+                    }
+                    files.push(FileBytes {
+                        path: shown,
+                        ..file
+                    });
+                }
+                Err(CapabilityError::NotAuthorized { .. }) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(files)
+    }
+
     async fn search_authorized(
         &self,
         authorization: Authorization,
@@ -1701,6 +1793,53 @@ impl Searching<'_> {
                 content_hash: content_hash(text.as_bytes()),
             });
         }
+    }
+}
+
+/// The plain files a walk meets, each as it is shown there and by where it is.
+struct Plain<'a>(&'a mut Vec<(String, String)>);
+
+impl walk::Visitor for Plain<'_> {
+    fn file(
+        &mut self,
+        _dir: &OwnedFd,
+        _name: &OsStr,
+        _shown: &Path,
+        _budget: &mut Budget,
+    ) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    fn file_at(
+        &mut self,
+        _dir: &OwnedFd,
+        _name: &OsStr,
+        shown: &Path,
+        real: &Path,
+        _budget: &mut Budget,
+    ) -> std::io::Result<()> {
+        let written = crate::isolation::manifest::written;
+        self.0.push((written(shown), written(real)));
+        Ok(())
+    }
+
+    fn link(
+        &mut self,
+        _dir: &OwnedFd,
+        _name: &OsStr,
+        _shown: &Path,
+        _real: &Path,
+        _budget: &mut Budget,
+    ) -> std::io::Result<Option<PathBuf>> {
+        Ok(None)
+    }
+
+    fn other(&mut self, _shown: &Path) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    fn done(&self) -> bool {
+        self.0.len() > MAX_FOLDER_FILES
     }
 }
 

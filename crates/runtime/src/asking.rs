@@ -80,6 +80,9 @@ pub(crate) struct To {
     pub(crate) reasoning: oath_core::inference::ReasoningIntensity,
     /// What it may search with.
     pub(crate) searching: oath_inference::search::Searching,
+    /// The most it was said to cost, in micro-units: an answer its provider paused goes on only
+    /// within that.
+    pub(crate) most_cost_micros: Option<u64>,
     /// The most tokens it may write, and those its searches may put before its model, which
     /// nobody can count beforehand.
     pub(crate) most_output_tokens: u64,
@@ -129,19 +132,25 @@ pub(crate) fn charged_for(
 ) -> Vec<Usage> {
     let mut theirs = std::collections::HashSet::new();
     let mut admitted = std::collections::HashMap::new();
+    let mut started = std::collections::HashSet::new();
     let mut charged = Vec::new();
     for event in all.iter().filter(|event| event.turn_id.is_none()) {
         let follows = event
             .causation_id
-            .is_some_and(|cause| requested.contains(&cause) || theirs.contains(&cause));
+            .is_some_and(|cause| requested.contains(&cause) || theirs.contains(&cause))
+            // One its host stopped in is ended by the host that started next, which its end
+            // says it was caused by.
+            || matches!(&event.payload, DomainEvent::InferenceInvocationCompleted(done)
+                if started.contains(&done.invocation_id));
         if !follows {
             continue;
         }
         theirs.insert(event.id);
         match &event.payload {
-            DomainEvent::InferenceInvocationStarted(started) => {
-                if let Some(bound) = started.admitted {
-                    admitted.insert(started.invocation_id, bound);
+            DomainEvent::InferenceInvocationStarted(one) => {
+                started.insert(one.invocation_id);
+                if let Some(bound) = one.admitted {
+                    admitted.insert(one.invocation_id, bound);
                 }
             }
             DomainEvent::InferenceInvocationCompleted(done) => {
@@ -155,6 +164,17 @@ pub(crate) fn charged_for(
         }
     }
     charged
+}
+
+/// Wait until `stop` is raised; for ever where there is none to raise.
+async fn told_to_stop(stop: &mut Option<tokio::sync::watch::Receiver<bool>>) {
+    let raised = match stop {
+        Some(stop) => stop.wait_for(|stop| *stop).await.is_ok(),
+        None => false,
+    };
+    if !raised {
+        std::future::pending::<()>().await;
+    }
 }
 
 /// How long the sound `request` carries lasts, in thousandths of a second.
@@ -325,6 +345,8 @@ impl HostModel {
                     lease: lease.as_ref(),
                     already_tried: &given_up,
                     only_deployment: to.as_ref().map(|to| to.deployment_id),
+                    // What nobody can say the cost of is not asked where cost is bounded.
+                    cost_ceiling: most_cost_micros.is_some(),
                     fallback: step.and_then(|step| {
                         attempting
                             .as_ref()
@@ -475,6 +497,8 @@ impl HostModel {
             let retry = retrying.take();
             let mut paused: Option<(InvocationId, oath_inference::contract::Unfinished)> = None;
             let mut pauses = 0;
+            // How many searches the answer may still make: those a paused one made are made.
+            let mut searches_left = to.as_ref().map_or(0, |to| to.searching.most);
             let (invocation_id, attempt_index, deployment_id, estimated_input, admitted, error) = loop {
                 let invocation_id: InvocationId = self.writer.ids().next();
                 let attempt_index =
@@ -497,7 +521,12 @@ impl HostModel {
                 .marked(ElementMark::of(session_id))
                 .within_this_network(!permissions.cloud)
                 .reasoning_by_default(adapter.constraints().reasons())
-                .searching(to.as_ref().map(|to| to.searching.clone()));
+                .searching(to.as_ref().map(|to| {
+                    oath_inference::search::Searching {
+                        most: searches_left,
+                        ..to.searching.clone()
+                    }
+                }));
                 let mut request = contents
                     .iter()
                     .cloned()
@@ -513,7 +542,10 @@ impl HostModel {
                 // agent's call's is.
                 let health = self.router.health();
                 let scale = health.estimate_scale(route.selected_deployment_id);
-                let results = to.as_ref().map_or(0, |to| to.results_tokens);
+                let results = to.as_ref().map_or(0, |to| {
+                    to.results_tokens / u64::from(to.searching.most.max(1))
+                        * u64::from(searches_left)
+                });
                 let expected_input =
                     oath_inference::health::scaled(estimated_input, scale).saturating_add(results);
                 let pricing_now = entry.deployment.pricing.as_ref().map(|pricing| {
@@ -532,7 +564,7 @@ impl HostModel {
                 )
                 .with_sound(sound_millis(&request), pricing_now.as_ref());
                 let admitted = match &to {
-                    Some(to) => admitted.with_searches(to.searching.most, pricing_now.as_ref()),
+                    Some(_) => admitted.with_searches(searches_left, pricing_now.as_ref()),
                     None => admitted,
                 };
                 // Beside what it has cost so far, before anything is sent.
@@ -610,28 +642,22 @@ impl HostModel {
                     self.clock.now(),
                 );
                 let answered = tokio::time::timeout(within, async {
-                    if self.retry_timing.patience != Some(std::time::Duration::ZERO) {
-                        tokio::time::sleep(place.wait).await;
-                    }
-                    // A host workload's call takes one of the host's model slots,
-                    // and one of its deployment's where it has any, as an agent's
-                    // does; the waits count against the timeout.
-                    let _deployment_slot = entry.slot().await;
-                    let _slot = self.slots.acquire().await.ok();
-                    began = Some(self.clock.now());
-                    let stopped = async {
-                        match &mut stop {
-                            Some(stop) => {
-                                if stop.wait_for(|stop| *stop).await.is_err() {
-                                    std::future::pending::<()>().await;
-                                }
-                            }
-                            None => std::future::pending().await,
+                    let calling = async {
+                        if self.retry_timing.patience != Some(std::time::Duration::ZERO) {
+                            tokio::time::sleep(place.wait).await;
                         }
+                        // A host workload's call takes one of the host's model slots,
+                        // and one of its deployment's where it has any, as an agent's
+                        // does; the waits count against the timeout.
+                        let _deployment_slot = entry.slot().await;
+                        let _slot = self.slots.acquire().await.ok();
+                        began = Some(self.clock.now());
+                        adapter.invoke(request).await
                     };
+                    // Heard while it waits its turn too.
                     tokio::select! {
-                        answered = adapter.invoke(request) => answered,
-                        () = stopped => Err(ProviderError::new(
+                        answered = calling => answered,
+                        () = told_to_stop(&mut stop) => Err(ProviderError::new(
                             ErrorClass::Cancelled,
                             format!("{who} was stopped"),
                         )),
@@ -707,9 +733,26 @@ impl HostModel {
                 }
                 match answered {
                     Ok(mut result) => {
+                        searches_left =
+                            searches_left.saturating_sub(result.usage.searches.unwrap_or_default());
+                        // It goes on only within what it may cost, all of it: what it found by
+                        // then is an answer too.
+                        let costs = priced(result.usage, pricing.as_ref()).cost_micros;
+                        let most = most_cost_micros
+                            .into_iter()
+                            .chain(to.as_ref().and_then(|to| to.most_cost_micros))
+                            .min();
+                        let affords = most.is_none_or(|most| {
+                            let more = admitted.cost_micros.unwrap_or(0);
+                            so_far
+                                .saturating_add(costs.unwrap_or(0))
+                                .saturating_add(more)
+                                <= most
+                        });
                         let goes_on = result.unfinished.take().filter(|_| {
                             to.is_some()
                                 && pauses_left
+                                && affords
                                 && result.finish_reason == FinishReason::Length
                         });
                         let text: String = result
@@ -847,6 +890,8 @@ impl HostModel {
             if to.is_some()
                 && (stopped
                     || billing != Billing::NotSent
+                    // One that goes on with a paused answer goes on with what was billed.
+                    || pauses > 0
                     || attempt_index > oath_core::inference::first_attempt())
             {
                 return Err(Failed {
@@ -872,7 +917,12 @@ impl HostModel {
                     // Dropping the call, as a cancelled pass does, ends the
                     // wait with it.
                     if !wait.is_zero() {
-                        tokio::time::sleep(wait).await;
+                        tokio::select! {
+                            () = tokio::time::sleep(wait) => {}
+                            () = told_to_stop(&mut stop) => {
+                                return Err(format!("{who} was stopped").into());
+                            }
+                        }
                     }
                 }
                 Next::Fallback => {}

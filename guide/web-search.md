@@ -62,8 +62,10 @@ You are asked again, whatever you allowed before, once a task has read a file
 or a value that may be a secret, or data you marked private; and in a session
 you keep to this computer, where only a SearXNG of yours is asked at all.
 
-Only the words of the search are sent: a line of at most 400 characters, none
-that looks like it holds a key. Nothing else of your session goes with them.
+Only the words of the search are sent, and the sites it is kept to or out of:
+a line of at most 400 characters and a few names, all of it shown to you when
+you are asked, and none of it anything that looks like it holds a key. Nothing
+else of your session goes with them.
 
 ## What your agent reads
 

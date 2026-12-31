@@ -223,6 +223,7 @@ pub(super) fn python_outcome(
         spent: Vec::new(),
         needs_sign_in: false,
         taints: Vec::new(),
+        to_find: Vec::new(),
     })
 }
 

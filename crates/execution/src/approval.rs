@@ -532,10 +532,11 @@ impl ApprovalDesk {
         })
     }
 
-    /// Every other question waiting in the task of `answered` that its answer
-    /// covers: of the same capability, over nothing it does not, asked for the
-    /// same holder, and constrained by nothing the answered one was not. Calls
-    /// asked about side by side are then one question.
+    /// Every other search waiting in the task of `answered`, a search, that its
+    /// answer covers: by nobody it does not, asked for the same holder, and with
+    /// nothing so that was not when the answered one was asked. Searches asked about
+    /// side by side are then one question. None of any other capability: what each
+    /// of those does is its own to answer for, a change published above all.
     ///
     /// # Errors
     ///
@@ -545,14 +546,21 @@ impl ApprovalDesk {
         answered: &ApprovalRequest,
         resolution: ApprovalResolution,
     ) -> Result<Vec<ApprovalRequestId>, ApprovalError> {
-        if matches!(
-            resolution,
-            ApprovalResolution::AllowedOnce | ApprovalResolution::Denied
-        ) {
+        if answered.capability.to_string() != "web.search"
+            || matches!(
+                resolution,
+                ApprovalResolution::AllowedOnce | ApprovalResolution::Denied
+            )
+        {
             return Ok(Vec::new());
         }
         let reader = self.db.reader().map_err(ApprovalError::Store)?;
         let waiting = approval::list_for_task(&reader, answered.task_id)?;
+        if !crate::taint::is_as_asked(&self.db, &self.events, answered)
+            .map_err(ApprovalError::Store)?
+        {
+            return Ok(Vec::new());
+        }
         Ok(waiting
             .into_iter()
             .filter(|other| {

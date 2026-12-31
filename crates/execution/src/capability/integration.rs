@@ -465,6 +465,7 @@ impl IntegrationCapability for BrokeredIntegration {
             supervisor.next_process_id(),
             extension_id,
             declared,
+            supervisor.own_network(),
         )
     }
 }

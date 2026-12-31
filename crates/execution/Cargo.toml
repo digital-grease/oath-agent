@@ -79,6 +79,8 @@ landlock = { workspace = true }
 zbus = { workspace = true }
 
 [dev-dependencies]
+# Speaks to the browser the tests start in a sandbox.
+oath-browser = { workspace = true }
 futures-util = { workspace = true }
 # This crate's own tests, with the egress gateway's test seam.
 oath-execution = { path = ".", features = ["egress-test-seam"] }

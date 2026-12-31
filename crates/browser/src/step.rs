@@ -1,0 +1,1112 @@
+//! What an agent may have done in a browser, one step after another.
+//!
+//! A step is named as the browser tools models are trained on name it, where they have
+//! one, so that a model asks for it in the words it knows. Each is read whole before the
+//! first is done: a list with one that cannot be is refused, and nothing of it is done.
+//!
+//! Each is written flat, one object with `do` and what that takes, so that one short
+//! schema says them all; a word given to a step that has no use for it is refused rather
+//! than passed over, since whoever wrote it expected something of it.
+
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+
+/// The most steps one list may have. **Provisional**: a form of a dozen fields with a
+/// reading before and after.
+pub const MOST_STEPS: usize = 50;
+
+/// The longest one step may wait or hold a key, in seconds.
+pub const MOST_SECONDS: f64 = 30.0;
+
+/// The most files a page is given at once. **Provisional**.
+pub const MOST_FILES: usize = 20;
+
+/// The longest text a step may type. **Provisional**: a long comment; what is longer is
+/// uploaded as a file.
+pub const MOST_TEXT: usize = 100_000;
+
+/// Where a step acts: an element, by the reference a reading gave it, or a place in the
+/// view.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Target {
+    /// An element, as `ref_12`.
+    Element {
+        /// Its reference.
+        reference: String,
+    },
+    /// A place, in the pixels of a screenshot from its top left.
+    Place {
+        /// Across.
+        x: f64,
+        /// Down.
+        y: f64,
+    },
+}
+
+/// Which way a page is scrolled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Way {
+    /// Towards its top.
+    Up,
+    /// Towards its end.
+    Down,
+    /// Towards its left.
+    Left,
+    /// Towards its right.
+    Right,
+}
+
+/// How much of a page a reading gives.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Filter {
+    /// What is in view.
+    #[default]
+    Visible,
+    /// Of that, only what can be acted on.
+    Interactive,
+    /// The whole page, what is out of view too.
+    All,
+}
+
+/// What a form's element is given.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Given {
+    /// Whether a box is ticked.
+    Ticked(bool),
+    /// A number.
+    Number(serde_json::Number),
+    /// Words, or an option's.
+    Words(String),
+}
+
+/// What a page is checked for. Every one named must hold.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Expected {
+    /// Words a person can read there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// Words nobody can.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_text: Option<String>,
+    /// An element described as for `find`, by its role, its name or both: `button
+    /// "Save"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub element: Option<String>,
+    /// One that is not there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_element: Option<String>,
+    /// What the page's address holds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
+    /// That the page has logged no error since it was opened.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_errors: bool,
+    /// That none of its requests has failed since.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_failed_requests: bool,
+    /// How long it may take to come true, in seconds; five where nothing is said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub within: Option<f64>,
+}
+
+/// What a page is shown on, and how it is reached. What is not said is as it was at first: a
+/// view of 1280 by 800, lit, in no hurry and with a connection.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Device {
+    /// How wide the view is, in the page's own pixels.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    /// And how tall.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+    /// How many of a screen's pixels one of the page's is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scale: Option<f64>,
+    /// Whether it is laid out as on a telephone.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub mobile: bool,
+    /// Whether it is touched and not pointed at.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub touch: bool,
+    /// Whether its person prefers dark.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub dark: bool,
+    /// Whether they prefer that little moves.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub reduced_motion: bool,
+    /// Whether it is laid out as for paper.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub print: bool,
+    /// Their language and place, as `de-DE`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub locale: Option<String>,
+    /// Their time zone, as `Europe/Berlin`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub time_zone: Option<String>,
+    /// Where they are: how far north, and how far east.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub position: Option<[f64; 2]>,
+    /// Whether nothing is reached.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub offline: bool,
+    /// How long anything takes to begin to come, in milliseconds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<u32>,
+    /// How much comes in a second, in kilobits.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub down_kbps: Option<u32>,
+    /// And how much goes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub up_kbps: Option<u32>,
+    /// How many times slower its processor is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub slowdown: Option<f64>,
+    /// What its camera sees, a file of the project's, `.y4m`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub camera: Option<String>,
+    /// What its microphone hears, one that is `.wav`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub microphone: Option<String>,
+}
+
+/// What is recorded until it is saved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Recorded {
+    /// What the tab shows, as a film.
+    Video,
+    /// What the browser does for it, and how long each thing takes.
+    Trace,
+}
+
+/// What is kept as a file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Kept {
+    /// What was recorded, which ends with this.
+    Recorded(Recorded),
+    /// The page as it would be printed.
+    Pdf,
+    /// The page and all it is made of, in one file.
+    Page,
+    /// A picture of the whole page.
+    Picture,
+    /// Everything its scripts hold in memory.
+    Heap,
+    /// A file the page gave, by its number.
+    Download(usize),
+    /// What a request was answered with, by its number.
+    Response(u64),
+}
+
+impl std::str::FromStr for Kept {
+    type Err = String;
+
+    fn from_str(what: &str) -> Result<Self, String> {
+        let numbered = |word: &str| what.strip_prefix(word)?.parse().ok();
+        Ok(match what {
+            "video" => Self::Recorded(Recorded::Video),
+            "trace" => Self::Recorded(Recorded::Trace),
+            "pdf" => Self::Pdf,
+            "page" => Self::Page,
+            "picture" => Self::Picture,
+            "heap" => Self::Heap,
+            _ => numbered("download-")
+                .and_then(|number| usize::try_from(number).ok())
+                .map(Self::Download)
+                .or_else(|| numbered("request-").map(Self::Response))
+                .ok_or_else(|| {
+                    format!(
+                        "{what:?} is nothing to save: pdf, page, picture, heap, video or trace \
+                         once recorded, download-1 or request-12"
+                    )
+                })?,
+        })
+    }
+}
+
+/// One step.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Step {
+    /// Open a file of the agent's project.
+    OpenFile {
+        /// Where in the project.
+        path: String,
+    },
+    /// Run a script in the page, as the page's own would run.
+    JavascriptExec {
+        /// It. What its last expression comes to is told.
+        code: String,
+    },
+    /// Give a page files, as a person who chose them or dropped them there would.
+    FileUpload {
+        /// The element that takes them; the one that asked, where nothing is said.
+        reference: Option<String>,
+        /// Which: of the project as it is asked for, and then of the browser's own folder.
+        paths: Vec<String>,
+    },
+    /// Have the tab be on another kind of device.
+    Emulate {
+        /// Which.
+        device: Device,
+    },
+    /// Load an extension of the project's.
+    LoadExtension {
+        /// Its folder: of the project as it is asked for, and then the browser's own.
+        path: String,
+    },
+    /// Begin to record.
+    Record {
+        /// What.
+        what: Recorded,
+    },
+    /// Keep something as a file.
+    Save {
+        /// What.
+        what: Kept,
+        /// What to call it.
+        name: Option<String>,
+    },
+    /// Go to an address, or `back`, `forward` or `reload`.
+    Navigate {
+        /// Which.
+        url: String,
+    },
+    /// Open a tab and go on in it.
+    NewTab {
+        /// Where it goes, if anywhere yet.
+        url: Option<String>,
+    },
+    /// Go on in another tab.
+    SwitchTab {
+        /// Its name, as `tab-2`.
+        tab: String,
+    },
+    /// Close one, this one where none is named.
+    CloseTab {
+        /// Its name.
+        tab: Option<String>,
+    },
+    /// Say which are open.
+    ListTabs {},
+    /// Read the page as its elements, each with a reference to act on it by.
+    ReadPage {
+        /// How much of it.
+        filter: Filter,
+        /// Only what is inside this element.
+        reference: Option<String>,
+        /// How far down among the elements.
+        depth: Option<u32>,
+    },
+    /// Find elements by a description of them.
+    Find {
+        /// What is looked for.
+        query: String,
+    },
+    /// Read the words a person sees there, without the elements.
+    GetPageText {},
+    /// A picture of the view.
+    Screenshot {
+        /// Of the whole page, however long.
+        whole: bool,
+    },
+    /// A picture of part of it, made larger.
+    Zoom {
+        /// Its left, top, right and bottom, in the pixels of a screenshot.
+        region: [f64; 4],
+    },
+    /// What the page logged since it was last read.
+    ReadConsole {},
+    /// What it asked for since that was last read, and what became of each.
+    ReadNetwork {
+        /// Also what this one was answered with, by its number.
+        body: Option<u64>,
+    },
+    /// Press the left button.
+    LeftClick {
+        /// Where.
+        at: Target,
+        /// The keys held meanwhile, as `ctrl+shift`.
+        modifiers: Option<String>,
+    },
+    /// Press the right one.
+    RightClick {
+        /// Where.
+        at: Target,
+    },
+    /// Press the middle one.
+    MiddleClick {
+        /// Where.
+        at: Target,
+    },
+    /// Press the left one twice.
+    DoubleClick {
+        /// Where.
+        at: Target,
+    },
+    /// Three times, which picks out a line.
+    TripleClick {
+        /// Where.
+        at: Target,
+    },
+    /// Hold the pointer there.
+    Hover {
+        /// Where.
+        at: Target,
+    },
+    /// Press at one place, move to another and let go.
+    LeftClickDrag {
+        /// From where.
+        from: Target,
+        /// To where.
+        to: Target,
+    },
+    /// Press the left button and hold it.
+    LeftMouseDown {
+        /// Where.
+        at: Target,
+    },
+    /// Let it go.
+    LeftMouseUp {
+        /// Where.
+        at: Target,
+    },
+    /// Move the pointer.
+    MouseMove {
+        /// To where.
+        at: Target,
+    },
+    /// Turn the wheel.
+    Scroll {
+        /// Which way.
+        way: Way,
+        /// By how many notches, one to a hundred; three where nothing is said.
+        amount: Option<u32>,
+        /// Where the pointer is, the middle of the view where nothing is said.
+        at: Option<Target>,
+    },
+    /// Bring an element into view.
+    ScrollTo {
+        /// Its reference.
+        reference: String,
+    },
+    /// Type words where the page's cursor is.
+    Type {
+        /// The words.
+        text: String,
+    },
+    /// Press a key, a chord as `ctrl+a`, or several with a space between.
+    Key {
+        /// Which.
+        keys: String,
+        /// How often, one to a hundred.
+        repeat: Option<u32>,
+    },
+    /// Hold one.
+    HoldKey {
+        /// Which.
+        keys: String,
+        /// For how long.
+        seconds: f64,
+    },
+    /// Give a form's element what it is to hold.
+    FormInput {
+        /// Its reference.
+        reference: String,
+        /// What: words, a number, or whether it is ticked.
+        value: Given,
+    },
+    /// Wait: so long, or until words or an element are there, or gone.
+    Wait {
+        /// For how long, or for how long at most.
+        seconds: Option<f64>,
+        /// What for.
+        until: Option<Expected>,
+    },
+    /// Answer what the page asks in a box of the browser's own.
+    AnswerDialog {
+        /// Yes or no.
+        accept: bool,
+        /// The words it asks for.
+        text: Option<String>,
+    },
+    /// Check the page.
+    Expect(Expected),
+}
+
+/// A step as it is written: `do`, and what that takes.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+struct Written {
+    #[serde(rename = "do")]
+    step: Option<String>,
+    url: Option<String>,
+    tab: Option<String>,
+    filter: Option<Filter>,
+    #[serde(rename = "ref")]
+    reference: Option<String>,
+    x: Option<f64>,
+    y: Option<f64>,
+    to_ref: Option<String>,
+    to_x: Option<f64>,
+    to_y: Option<f64>,
+    depth: Option<u32>,
+    query: Option<String>,
+    whole: Option<bool>,
+    region: Option<[f64; 4]>,
+    body: Option<u64>,
+    modifiers: Option<String>,
+    way: Option<Way>,
+    amount: Option<u32>,
+    text: Option<String>,
+    keys: Option<String>,
+    repeat: Option<u32>,
+    seconds: Option<f64>,
+    value: Option<Given>,
+    until: Option<Expected>,
+    accept: Option<bool>,
+    no_text: Option<String>,
+    element: Option<String>,
+    no_element: Option<String>,
+    address: Option<String>,
+    no_errors: Option<bool>,
+    no_failed_requests: Option<bool>,
+    within: Option<f64>,
+    path: Option<String>,
+    paths: Option<Vec<String>>,
+    code: Option<String>,
+    device: Option<Device>,
+    what: Option<String>,
+    name: Option<String>,
+}
+
+fn needed<T>(given: Option<T>, name: &str) -> Result<T, String> {
+    given.ok_or_else(|| format!("it needs `{name}`"))
+}
+
+fn target(
+    reference: Option<String>,
+    x: Option<f64>,
+    y: Option<f64>,
+) -> Result<Option<Target>, String> {
+    match (reference, x, y) {
+        (Some(reference), None, None) => Ok(Some(Target::Element { reference })),
+        (None, Some(x), Some(y)) => Ok(Some(Target::Place { x, y })),
+        (None, None, None) => Ok(None),
+        _ => Err("where it acts is a `ref`, or an `x` and a `y`".to_owned()),
+    }
+}
+
+impl Written {
+    fn at(&mut self) -> Result<Option<Target>, String> {
+        target(self.reference.take(), self.x.take(), self.y.take())
+    }
+
+    fn at_one(&mut self) -> Result<Target, String> {
+        self.at()?
+            .ok_or_else(|| "it needs a `ref`, or an `x` and a `y`".to_owned())
+    }
+
+    fn expected(&mut self) -> Expected {
+        Expected {
+            text: self.text.take(),
+            no_text: self.no_text.take(),
+            element: self.element.take(),
+            no_element: self.no_element.take(),
+            address: self.address.take(),
+            no_errors: self.no_errors.take().unwrap_or(false),
+            no_failed_requests: self.no_failed_requests.take().unwrap_or(false),
+            within: self.within.take(),
+        }
+    }
+
+    /// The step it is, each word of it used.
+    fn step(mut self) -> Result<Step, String> {
+        let named = needed(self.step.take(), "do")?;
+        let step = match named.as_str() {
+            "open_file" => Step::OpenFile {
+                path: needed(self.path.take(), "path")?,
+            },
+            "javascript_exec" => Step::JavascriptExec {
+                code: needed(self.code.take(), "code")?,
+            },
+            "file_upload" => Step::FileUpload {
+                reference: self.reference.take(),
+                paths: needed(self.paths.take(), "paths")?,
+            },
+            "emulate" => Step::Emulate {
+                device: needed(self.device.take(), "device")?,
+            },
+            "load_extension" => Step::LoadExtension {
+                path: needed(self.path.take(), "path")?,
+            },
+            "record" => Step::Record {
+                what: match needed(self.what.take(), "what")?.as_str() {
+                    "video" => Recorded::Video,
+                    "trace" => Recorded::Trace,
+                    _ => return Err("what is recorded is video or trace".to_owned()),
+                },
+            },
+            "save" => Step::Save {
+                what: needed(self.what.take(), "what")?.parse()?,
+                name: self.name.take(),
+            },
+            "navigate" => Step::Navigate {
+                url: needed(self.url.take(), "url")?,
+            },
+            "new_tab" => Step::NewTab {
+                url: self.url.take(),
+            },
+            "switch_tab" => Step::SwitchTab {
+                tab: needed(self.tab.take(), "tab")?,
+            },
+            "close_tab" => Step::CloseTab {
+                tab: self.tab.take(),
+            },
+            "list_tabs" => Step::ListTabs {},
+            "read_page" => Step::ReadPage {
+                filter: self.filter.take().unwrap_or_default(),
+                reference: self.reference.take(),
+                depth: self.depth.take(),
+            },
+            "find" => Step::Find {
+                query: needed(self.query.take(), "query")?,
+            },
+            "get_page_text" => Step::GetPageText {},
+            "screenshot" => Step::Screenshot {
+                whole: self.whole.take().unwrap_or(false),
+            },
+            "zoom" => Step::Zoom {
+                region: needed(self.region.take(), "region")?,
+            },
+            "read_console" => Step::ReadConsole {},
+            "read_network" => Step::ReadNetwork {
+                body: self.body.take(),
+            },
+            "left_click" => Step::LeftClick {
+                at: self.at_one()?,
+                modifiers: self.modifiers.take(),
+            },
+            "right_click" => Step::RightClick { at: self.at_one()? },
+            "middle_click" => Step::MiddleClick { at: self.at_one()? },
+            "double_click" => Step::DoubleClick { at: self.at_one()? },
+            "triple_click" => Step::TripleClick { at: self.at_one()? },
+            "hover" => Step::Hover { at: self.at_one()? },
+            "left_click_drag" => Step::LeftClickDrag {
+                from: self.at_one()?,
+                to: target(self.to_ref.take(), self.to_x.take(), self.to_y.take())?
+                    .ok_or("it needs a `to_ref`, or a `to_x` and a `to_y`")?,
+            },
+            "left_mouse_down" => Step::LeftMouseDown { at: self.at_one()? },
+            "left_mouse_up" => Step::LeftMouseUp { at: self.at_one()? },
+            "mouse_move" => Step::MouseMove { at: self.at_one()? },
+            "scroll" => Step::Scroll {
+                way: needed(self.way.take(), "way")?,
+                amount: self.amount.take(),
+                at: self.at()?,
+            },
+            "scroll_to" => Step::ScrollTo {
+                reference: needed(self.reference.take(), "ref")?,
+            },
+            "type" => Step::Type {
+                text: needed(self.text.take(), "text")?,
+            },
+            "key" => Step::Key {
+                keys: needed(self.keys.take(), "keys")?,
+                repeat: self.repeat.take(),
+            },
+            "hold_key" => Step::HoldKey {
+                keys: needed(self.keys.take(), "keys")?,
+                seconds: needed(self.seconds.take(), "seconds")?,
+            },
+            "form_input" => Step::FormInput {
+                reference: needed(self.reference.take(), "ref")?,
+                value: needed(self.value.take(), "value")?,
+            },
+            "wait" => Step::Wait {
+                seconds: self.seconds.take(),
+                until: self.until.take(),
+            },
+            "answer_dialog" => Step::AnswerDialog {
+                accept: needed(self.accept.take(), "accept")?,
+                text: self.text.take(),
+            },
+            "expect" => Step::Expect(self.expected()),
+            _ => {
+                return Err(format!(
+                    "{named:?} is no step; the steps are {}",
+                    NAMES.join(", ")
+                ));
+            }
+        };
+        match self.left() {
+            Some(word) => Err(format!("`{named}` takes no `{word}`")),
+            None => Ok(step),
+        }
+    }
+
+    /// The first word nothing was made of.
+    fn left(&self) -> Option<&'static str> {
+        [
+            (self.url.is_some(), "url"),
+            (self.tab.is_some(), "tab"),
+            (self.filter.is_some(), "filter"),
+            (self.reference.is_some(), "ref"),
+            (self.x.is_some(), "x"),
+            (self.y.is_some(), "y"),
+            (self.to_ref.is_some(), "to_ref"),
+            (self.to_x.is_some(), "to_x"),
+            (self.to_y.is_some(), "to_y"),
+            (self.depth.is_some(), "depth"),
+            (self.query.is_some(), "query"),
+            (self.whole.is_some(), "whole"),
+            (self.region.is_some(), "region"),
+            (self.body.is_some(), "body"),
+            (self.modifiers.is_some(), "modifiers"),
+            (self.way.is_some(), "way"),
+            (self.amount.is_some(), "amount"),
+            (self.text.is_some(), "text"),
+            (self.keys.is_some(), "keys"),
+            (self.repeat.is_some(), "repeat"),
+            (self.seconds.is_some(), "seconds"),
+            (self.value.is_some(), "value"),
+            (self.until.is_some(), "until"),
+            (self.accept.is_some(), "accept"),
+            (self.no_text.is_some(), "no_text"),
+            (self.element.is_some(), "element"),
+            (self.no_element.is_some(), "no_element"),
+            (self.address.is_some(), "address"),
+            (self.no_errors.is_some(), "no_errors"),
+            (self.no_failed_requests.is_some(), "no_failed_requests"),
+            (self.within.is_some(), "within"),
+            (self.path.is_some(), "path"),
+            (self.paths.is_some(), "paths"),
+            (self.code.is_some(), "code"),
+            (self.device.is_some(), "device"),
+            (self.what.is_some(), "what"),
+            (self.name.is_some(), "name"),
+        ]
+        .into_iter()
+        .find_map(|(left, name)| left.then_some(name))
+    }
+}
+
+/// Every step's name.
+pub const NAMES: [&str; 38] = [
+    "navigate",
+    "open_file",
+    "new_tab",
+    "switch_tab",
+    "close_tab",
+    "list_tabs",
+    "read_page",
+    "find",
+    "get_page_text",
+    "screenshot",
+    "zoom",
+    "read_console",
+    "read_network",
+    "left_click",
+    "right_click",
+    "middle_click",
+    "double_click",
+    "triple_click",
+    "hover",
+    "left_click_drag",
+    "left_mouse_down",
+    "left_mouse_up",
+    "mouse_move",
+    "scroll",
+    "scroll_to",
+    "type",
+    "key",
+    "hold_key",
+    "form_input",
+    "wait",
+    "answer_dialog",
+    "expect",
+    "javascript_exec",
+    "file_upload",
+    "save",
+    "record",
+    "emulate",
+    "load_extension",
+];
+
+/// Whether the step called `name` acts on a page ([`Step::acts`]).
+#[must_use]
+pub fn acts(name: &str) -> bool {
+    matches!(
+        name,
+        "left_click"
+            | "right_click"
+            | "middle_click"
+            | "double_click"
+            | "triple_click"
+            | "left_click_drag"
+            | "left_mouse_down"
+            | "left_mouse_up"
+            | "type"
+            | "key"
+            | "hold_key"
+            | "form_input"
+            | "answer_dialog"
+            | "javascript_exec"
+            | "file_upload"
+            | "load_extension"
+    )
+}
+
+/// Why a list of steps is refused.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("step {at}: {why}")]
+pub struct Refused {
+    /// Which, the first being 1; the list itself where it is 0.
+    pub at: usize,
+    /// Why.
+    pub why: String,
+}
+
+impl Step {
+    /// Its name, as it is asked for by.
+    #[must_use]
+    pub const fn name(&self) -> &'static str {
+        match self {
+            Self::Navigate { .. } => "navigate",
+            Self::OpenFile { .. } => "open_file",
+            Self::JavascriptExec { .. } => "javascript_exec",
+            Self::FileUpload { .. } => "file_upload",
+            Self::Emulate { .. } => "emulate",
+            Self::LoadExtension { .. } => "load_extension",
+            Self::Record { .. } => "record",
+            Self::Save { .. } => "save",
+            Self::NewTab { .. } => "new_tab",
+            Self::SwitchTab { .. } => "switch_tab",
+            Self::CloseTab { .. } => "close_tab",
+            Self::ListTabs {} => "list_tabs",
+            Self::ReadPage { .. } => "read_page",
+            Self::Find { .. } => "find",
+            Self::GetPageText {} => "get_page_text",
+            Self::Screenshot { .. } => "screenshot",
+            Self::Zoom { .. } => "zoom",
+            Self::ReadConsole {} => "read_console",
+            Self::ReadNetwork { .. } => "read_network",
+            Self::LeftClick { .. } => "left_click",
+            Self::RightClick { .. } => "right_click",
+            Self::MiddleClick { .. } => "middle_click",
+            Self::DoubleClick { .. } => "double_click",
+            Self::TripleClick { .. } => "triple_click",
+            Self::Hover { .. } => "hover",
+            Self::LeftClickDrag { .. } => "left_click_drag",
+            Self::LeftMouseDown { .. } => "left_mouse_down",
+            Self::LeftMouseUp { .. } => "left_mouse_up",
+            Self::MouseMove { .. } => "mouse_move",
+            Self::Scroll { .. } => "scroll",
+            Self::ScrollTo { .. } => "scroll_to",
+            Self::Type { .. } => "type",
+            Self::Key { .. } => "key",
+            Self::HoldKey { .. } => "hold_key",
+            Self::FormInput { .. } => "form_input",
+            Self::Wait { .. } => "wait",
+            Self::AnswerDialog { .. } => "answer_dialog",
+            Self::Expect(_) => "expect",
+        }
+    }
+
+    /// Whether it acts on a page, so that what a site does of it cannot be undone or
+    /// done again unseen. Going to a page and reading it does not.
+    #[must_use]
+    pub fn acts(&self) -> bool {
+        acts(self.name())
+    }
+
+    fn check(&self) -> Result<(), String> {
+        let seconds = |seconds: f64| {
+            if (0.0..=MOST_SECONDS).contains(&seconds) {
+                Ok(())
+            } else {
+                Err(format!("0 to {MOST_SECONDS} seconds"))
+            }
+        };
+        let expected = |expected: &Expected| {
+            if *expected
+                == (Expected {
+                    within: expected.within,
+                    ..Expected::default()
+                })
+            {
+                return Err("name what is to hold: text, element, no_errors or another".into());
+            }
+            expected.within.map_or(Ok(()), seconds)
+        };
+        let times = |times: Option<u32>| match times {
+            Some(0 | 101..) => Err("1 to 100 times".to_owned()),
+            _ => Ok(()),
+        };
+        match self {
+            Self::JavascriptExec { code } if code.trim().is_empty() || code.len() > MOST_TEXT => {
+                Err(format!("a script is 1 to {MOST_TEXT} bytes"))
+            }
+            Self::FileUpload { paths, .. } if paths.is_empty() || paths.len() > MOST_FILES => {
+                Err(format!("1 to {MOST_FILES} files are given at once"))
+            }
+            Self::Emulate { device } => device.check(),
+            Self::Save {
+                name: Some(name), ..
+            } if name.is_empty()
+                || name.len() > 200
+                || name.starts_with('.')
+                || name.contains(['/', '\\'])
+                || name.chars().any(char::is_control) =>
+            {
+                Err("a file's name is one name, and no path".to_owned())
+            }
+            Self::Type { text } if text.len() > MOST_TEXT => {
+                Err(format!("at most {MOST_TEXT} bytes are typed at once"))
+            }
+            Self::Key { keys, repeat } => {
+                crate::keys::read(keys)?;
+                times(*repeat)
+            }
+            Self::HoldKey {
+                keys,
+                seconds: long,
+            } => {
+                crate::keys::read(keys)?;
+                seconds(*long)
+            }
+            Self::LeftClick {
+                modifiers: Some(held),
+                ..
+            } => crate::keys::modifiers(held).map(|_| ()),
+            Self::Scroll { amount, .. } => times(*amount),
+            Self::Wait {
+                seconds: None,
+                until: None,
+            } => Err("give `seconds`, `until` or both".to_owned()),
+            Self::Wait {
+                seconds: long,
+                until,
+            } => {
+                long.map_or(Ok(()), seconds)?;
+                until.as_ref().map_or(Ok(()), expected)
+            }
+            Self::Expect(what) => expected(what),
+            Self::Zoom {
+                region: [left, top, right, bottom],
+            } if !(right > left && bottom > top) => {
+                Err("a region is its left, top, right and bottom".to_owned())
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+impl Device {
+    fn check(&self) -> Result<(), String> {
+        let within = |name: &str, given: Option<f64>, least: f64, most: f64| match given {
+            Some(given) if !(least..=most).contains(&given) => {
+                Err(format!("`{name}` is from {least} to {most}"))
+            }
+            _ => Ok(()),
+        };
+        within("width", self.width.map(f64::from), 100.0, 4_000.0)?;
+        within("height", self.height.map(f64::from), 100.0, 4_000.0)?;
+        within("scale", self.scale, 0.5, 4.0)?;
+        within("latency_ms", self.latency_ms.map(f64::from), 0.0, 60_000.0)?;
+        within(
+            "down_kbps",
+            self.down_kbps.map(f64::from),
+            1.0,
+            10_000_000.0,
+        )?;
+        within("up_kbps", self.up_kbps.map(f64::from), 1.0, 10_000_000.0)?;
+        within("slowdown", self.slowdown, 1.0, 100.0)?;
+        if let Some([north, east]) = self.position {
+            within("position", Some(north), -90.0, 90.0)?;
+            within("position", Some(east), -180.0, 180.0)?;
+        }
+        for (name, file, ending) in [
+            ("camera", &self.camera, ".y4m"),
+            ("microphone", &self.microphone, ".wav"),
+        ] {
+            if file.as_deref().is_some_and(|file| !file.ends_with(ending)) {
+                return Err(format!(
+                    "`{name}` is a file whose name ends in {ending}; ffmpeg makes one of another"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Expected {
+    /// How long it may take to come true.
+    #[must_use]
+    pub fn patience(&self) -> Duration {
+        Duration::from_secs_f64(self.within.unwrap_or(5.0).clamp(0.0, MOST_SECONDS))
+    }
+}
+
+/// Read `steps`, each checked.
+///
+/// # Errors
+///
+/// The first that cannot be done as it is written, and why.
+pub fn read(steps: &[serde_json::Value]) -> Result<Vec<Step>, Refused> {
+    let refused = |at: usize, why: String| Refused { at, why };
+    if steps.is_empty() || steps.len() > MOST_STEPS {
+        return Err(refused(0, format!("a list has 1 to {MOST_STEPS} steps")));
+    }
+    steps
+        .iter()
+        .enumerate()
+        .map(|(before, step)| {
+            let at = before + 1;
+            let written: Written =
+                serde_json::from_value(step.clone()).map_err(|e| refused(at, e.to_string()))?;
+            let step = written.step().map_err(|why| refused(at, why))?;
+            step.check().map_err(|why| refused(at, why))?;
+            Ok(step)
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    // A list is read whole before anything of it is done, and what is wrong with one is
+    // said of that one.
+    #[test]
+    fn a_list_with_a_step_that_cannot_be_is_refused_whole_naming_it() {
+        let good = [
+            json!({ "do": "navigate", "url": "localhost:3000" }),
+            json!({ "do": "read_page", "filter": "interactive" }),
+            json!({ "do": "left_click", "ref": "ref_3" }),
+            json!({ "do": "left_click", "x": 10, "y": 20.5, "modifiers": "ctrl+shift" }),
+            json!({ "do": "form_input", "ref": "ref_4", "value": true }),
+            json!({ "do": "key", "keys": "ctrl+a Delete" }),
+            json!({ "do": "wait", "until": { "text": "Saved" }, "seconds": 10 }),
+            json!({ "do": "expect", "no_errors": true, "element": "button \"Save\"" }),
+        ];
+        let read_all = read(&good).unwrap();
+        assert_eq!(read_all.len(), good.len());
+        assert_eq!(
+            read_all.iter().map(Step::name).collect::<Vec<_>>()[..3],
+            ["navigate", "read_page", "left_click"]
+        );
+        for (wrong, why) in [
+            (json!({ "do": "fly" }), "is no step; the steps are navigate"),
+            (json!({ "url": "localhost" }), "needs `do`"),
+            (json!({ "do": "navigate" }), "needs `url`"),
+            (json!({ "do": "left_click" }), "needs a `ref`, or"),
+            (
+                json!({ "do": "left_click", "ref": "ref_1", "x": 3 }),
+                "a `ref`, or an",
+            ),
+            (
+                json!({ "do": "left_click", "ref": "ref_1", "text": "a" }),
+                "takes no `text`",
+            ),
+            (json!({ "do": "expect" }), "name what is to hold"),
+            (json!({ "do": "expect", "txt": "a" }), "unknown field"),
+            (json!({ "do": "wait" }), "give `seconds`"),
+            (json!({ "do": "wait", "seconds": 31 }), "0 to 30 seconds"),
+            (
+                json!({ "do": "key", "keys": "Enter", "repeat": 0 }),
+                "1 to 100",
+            ),
+            (json!({ "do": "key", "keys": "Retrun" }), "Retrun"),
+            (
+                json!({ "do": "zoom", "region": [5, 5, 5, 9] }),
+                "a region is",
+            ),
+            (json!({ "do": "save", "what": "all" }), "nothing to save"),
+            (
+                json!({ "do": "save", "what": "pdf", "name": "../a.pdf" }),
+                "no path",
+            ),
+            (
+                json!({ "do": "emulate", "device": { "camera": "a.mp4" } }),
+                "ends in .y4m",
+            ),
+            (
+                json!({ "do": "emulate", "device": { "width": 9 } }),
+                "from 100",
+            ),
+            (json!({ "do": "file_upload", "paths": [] }), "1 to 20 files"),
+        ] {
+            let refused = read(&[good[0].clone(), wrong.clone()]).unwrap_err();
+            assert_eq!(refused.at, 2, "{wrong}");
+            assert!(refused.why.contains(why), "{wrong}: {refused}");
+        }
+        assert_eq!(read(&[]).unwrap_err().at, 0);
+    }
+
+    // Every step there is can be asked for, by the name it says of itself.
+    #[test]
+    fn every_name_is_a_steps() {
+        for name in NAMES {
+            let mut whole = json!({ "do": name });
+            let step = loop {
+                match read(&[whole.clone()]) {
+                    Ok(steps) => break steps[0].clone(),
+                    // Given what it says it needs, one word at a time.
+                    Err(refused) => {
+                        let (word, value) = [
+                            ("a `ref`, or", ("ref", json!("ref_1"))),
+                            ("`url`", ("url", json!("a.example"))),
+                            ("`tab`", ("tab", json!("tab-1"))),
+                            ("`query`", ("query", json!("a"))),
+                            ("`region`", ("region", json!([0, 0, 1, 1]))),
+                            ("a `to_ref`", ("to_ref", json!("ref_2"))),
+                            ("`way`", ("way", json!("up"))),
+                            ("`ref`", ("ref", json!("ref_1"))),
+                            ("`text`", ("text", json!("a"))),
+                            ("`keys`", ("keys", json!("a"))),
+                            ("`value`", ("value", json!("a"))),
+                            ("`accept`", ("accept", json!(true))),
+                            ("`seconds`", ("seconds", json!(1))),
+                            ("name what", ("no_errors", json!(true))),
+                            ("`path`", ("path", json!("a.html"))),
+                            ("`paths`", ("paths", json!(["a.html"]))),
+                            ("`code`", ("code", json!("1"))),
+                            ("`device`", ("device", json!({}))),
+                            ("`what`", ("what", json!("video"))),
+                        ]
+                        .into_iter()
+                        .find(|(says, _)| refused.why.contains(says))
+                        .unwrap_or_else(|| panic!("{name}: {refused}"))
+                        .1;
+                        assert!(whole.get(word).is_none(), "{name}: {refused}");
+                        whole[word] = value;
+                    }
+                }
+            };
+            assert_eq!(step.name(), name);
+        }
+    }
+
+    // What a site may do something of is told from what only looks.
+    #[test]
+    fn going_and_reading_act_on_nothing() {
+        let acts = |step: serde_json::Value| read(&[step]).unwrap()[0].acts();
+        assert!(acts(json!({ "do": "left_click", "ref": "ref_1" })));
+        assert!(acts(json!({ "do": "type", "text": "a" })));
+        for step in [
+            json!({ "do": "navigate", "url": "https://example.com" }),
+            json!({ "do": "read_page" }),
+            json!({ "do": "scroll", "way": "down" }),
+            json!({ "do": "hover", "x": 1, "y": 1 }),
+        ] {
+            assert!(!acts(step));
+        }
+    }
+}

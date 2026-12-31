@@ -297,6 +297,7 @@ pub async fn version_under(
         masks: masks.clone(),
         landlock: None,
         toolchain: placed.as_ref().map(super::toolchain::Placed::binding),
+        files: None,
     };
     let prepared = match backend.prepare(&spec, &bindings).await {
         Ok(prepared) => prepared,

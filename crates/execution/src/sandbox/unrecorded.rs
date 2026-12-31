@@ -191,6 +191,7 @@ pub async fn run(
         masks: masks.clone(),
         landlock: request.landlock.step().cloned(),
         toolchain: placed.as_ref().map(toolchain::Placed::binding),
+        files: None,
     };
     let prepared = backend
         .prepare(&spec, &bindings)

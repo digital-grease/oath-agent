@@ -87,6 +87,7 @@ fn each_methods_parameters_are_its_tools_argument_names() {
     ));
     tools.extend(ToolCatalog::descriptors());
     tools.push(ToolCatalog::search_descriptor());
+    tools.push(ToolCatalog::whole_browser_descriptor());
     let properties = |tool: &str| -> Vec<String> {
         let schema = match tool {
             "agents.delegate_remote" => {
@@ -128,6 +129,7 @@ fn each_methods_parameters_are_its_tools_argument_names() {
             "workspace",
             "task",
             "web",
+            "browser",
         ]
         .contains(&row.service)
             && !process_function
@@ -178,8 +180,8 @@ fn each_methods_parameters_are_its_tools_argument_names() {
     // Adds `integrations.read_resource`.
     assert_eq!(
         expected.len(),
-        30,
-        "the seven modules' rows, and oath.proc's run and start"
+        31,
+        "the eight modules' rows, and oath.proc's run and start"
     );
     let expected = serde_json::to_string(&serde_json::to_string(&expected).unwrap()).unwrap();
     let lab = Lab::new();

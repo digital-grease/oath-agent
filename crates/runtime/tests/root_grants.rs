@@ -139,6 +139,8 @@ async fn a_sessions_root_grants_are_stored_and_only_the_read_ones_delegate() {
                 | "process.spawn_background"
                 | "process.signal"
                 | "agents.message"
+                | "browser.read"
+                | "browser.act"
         );
         assert_eq!(
             g.delegation_policy,

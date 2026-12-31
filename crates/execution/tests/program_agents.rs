@@ -637,6 +637,7 @@ impl TaskLab {
                 project_files: Vec::new(),
                 description: None,
                 data: None,
+                local_network: Vec::new(),
             },
             lab,
             world,

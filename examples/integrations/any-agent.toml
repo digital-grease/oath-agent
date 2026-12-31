@@ -12,6 +12,8 @@ command = ["/usr/bin/example-agent", "acp"]
 
 # The hosts it needs, each with its port.
 network = ["api.example.com:443"]
+# The machines of your own network it needs, such as a model you serve there:
+# local_network = ["gpu.local:11434"]
 commands = true
 
 # The folder below your home it keeps its conversations in, and nothing else: it

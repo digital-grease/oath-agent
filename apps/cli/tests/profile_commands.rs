@@ -40,7 +40,7 @@ fn a_person_adopts_a_profile_version_into_their_own_configuration() {
     let config = crate::scratch::tempdir().unwrap();
     let listed = ok(&oath(data.path(), config.path(), &["profile", "list"]));
     assert!(
-        listed.contains("explorer@3  Explorer  built in"),
+        listed.contains("explorer@4  Explorer  built in"),
         "{listed}"
     );
     assert!(listed.contains("root@1"), "{listed}");
@@ -91,7 +91,7 @@ fn a_person_adopts_a_profile_version_into_their_own_configuration() {
     );
     std::fs::write(
         &implementer,
-        "schema_version = 1\nname = \"implementer\"\nversion = 5\nrole = \"Changes files\"\n\
+        "schema_version = 1\nname = \"implementer\"\nversion = 6\nrole = \"Changes files\"\n\
          epistemic_role = \"IMPLEMENTER\"\ncapability_ceiling = [\"filesystem.read\", \
          \"process.spawn_background\"]\n",
     )

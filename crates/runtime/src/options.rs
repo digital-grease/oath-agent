@@ -1144,6 +1144,47 @@ pub const GROUPS: &[Group] = &[
         ],
     },
     Group {
+        title: "A browser for your agents: which, how many, and what its pages load",
+        settings: &[
+            Offered {
+                key: "browser.executable",
+                about: "the browser run for them, Chromium or one made from it, by where it is; \
+                        never your own window or anything you are signed in to",
+                takes: Takes::Text,
+                unset: "the first found of Chromium, Chrome, Brave, Edge and Vivaldi",
+                example: "/usr/bin/chromium",
+            },
+            Offered {
+                key: "browser.max",
+                about: "the most run at once, all your agents' together; 0 gives them none",
+                takes: Takes::Whole {
+                    from: 0,
+                    to: settings::MAX_BROWSERS as u64,
+                },
+                unset: "6",
+                example: "2",
+            },
+            Offered {
+                key: "browser.idle_minutes",
+                about: "how long one goes unused before it is ended, its pages with it",
+                takes: Takes::Whole {
+                    from: 1,
+                    to: settings::MAX_BROWSER_IDLE_MINUTES,
+                },
+                unset: "30",
+                example: "120",
+            },
+            Offered {
+                key: "browser.loads",
+                about: "whether a page of a site you said yes to loads what it needs from others, \
+                        without which most pages do not work",
+                takes: Takes::YesNo,
+                unset: "yes",
+                example: "no",
+            },
+        ],
+    },
+    Group {
         title: "Python: how many kernels run, and for how long",
         settings: &[
             Offered {
@@ -1276,6 +1317,14 @@ pub const PROGRAM: &[Offered] = &[
         takes: Takes::List,
         unset: "none, so it reaches only where a key of `env` is good",
         example: "api.example.com:443",
+    },
+    Offered {
+        key: "local_network",
+        about: "the machines of your own network it needs, by name or address, each with its \
+                port: a model you serve there, for one",
+        takes: Takes::List,
+        unset: "none",
+        example: "gpu.local:11434",
     },
     Offered {
         key: "conversations",
@@ -1578,6 +1627,7 @@ mod tests {
             ("python", settings::PYTHON_KEYS),
             ("notify", settings::NOTIFY_KEYS),
             ("search", settings::SEARCH_KEYS),
+            ("browser", settings::BROWSER_KEYS),
             ("turn", settings::TURN_KEYS),
             ("verify", crate::required_checks::VERIFY_KEYS),
         ];

@@ -114,7 +114,7 @@ impl InProcessSessionRuntime {
             .catalog_in_view(
                 WorkspaceRoot::open(&folder)?,
                 &view,
-                Some(at_work.shared),
+                super::Shares::Programs(at_work.shared),
                 extensions.as_ref(),
                 self.roots.directories().classified(identity.workspace_id),
             )
@@ -147,7 +147,7 @@ impl InProcessSessionRuntime {
             view: folder,
             details: at_work.details,
             heard: at_work.heard,
-            cost_left: self.cost_left_of(
+            left: self.left_of(
                 task.session_id,
                 task.requested_by_agent_id,
                 at_work.delegated_in,
@@ -156,13 +156,14 @@ impl InProcessSessionRuntime {
         }))
     }
 
-    /// What says how much is left of what `turn`, of `agent` in `session`, may cost.
-    fn cost_left_of(
+    /// What says how much is left of what `turn`, of `agent` in `session`, may cost and have
+    /// models write.
+    fn left_of(
         &self,
         session: oath_core::ids::SessionId,
         agent: oath_core::ids::AgentId,
         turn: TurnId,
-    ) -> crate::program_calls::CostLeft {
+    ) -> crate::program_calls::TurnLeft {
         use oath_store::EventStore as _;
         let (db, writer) = (Arc::clone(&self.db), Arc::clone(&self.writer));
         let config = self.config.clone();
@@ -174,13 +175,25 @@ impl InProcessSessionRuntime {
                 .flatten()
                 .and_then(|turn| turn.intent)
                 .unwrap_or(config.intent);
-            let most = config.limits_for(intent).resources.max_cost_micros?;
+            let most = config.limits_for(intent).resources;
+            if most.max_cost_micros.is_none() && most.max_output_tokens.is_none() {
+                return crate::program_calls::Left::default();
+            }
             // One that cannot be counted is held to nothing more.
             let spent = oath_store::SqliteEventStore::from_writer(&writer)
                 .read(&oath_store::EventQuery::for_session(session))
                 .and_then(|all| crate::agents::turn_spend(&db, &all, agent, turn))
-                .map_or(u64::MAX, |spent| spent.cost_micros);
-            Some(most.saturating_sub(spent))
+                .map_or((u64::MAX, u64::MAX), |spent| {
+                    (spent.cost_micros, spent.output_tokens)
+                });
+            crate::program_calls::Left {
+                cost_micros: most
+                    .max_cost_micros
+                    .map(|most| most.saturating_sub(spent.0)),
+                output_tokens: most
+                    .max_output_tokens
+                    .map(|most| most.saturating_sub(spent.1)),
+            }
         })
     }
 

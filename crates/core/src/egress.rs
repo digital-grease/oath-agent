@@ -49,7 +49,9 @@ pub const MAX_LABEL_BYTES: usize = 63;
 ///
 /// **Provisional**: a name has at least two labels, since a single-label name
 /// is resolved through the host's search domains, so what it names would be the
-/// host's configuration rather than the grant; and its last label is not all
+/// host's configuration rather than the grant; but for a machine of a person's
+/// own network, asked for with the address it is at
+/// ([`Self::on_own_network`]). And its last label is not all
 /// digits, so a name is never read as an address. An underscore is refused,
 /// since no host a process connects to needs one. Only the canonical form
 /// decodes, so a stored destination serializes back to the bytes it was stored
@@ -66,6 +68,26 @@ impl HostName {
     /// letter included: [`NetworkDestination::from_str`] lowercases what a
     /// person wrote before it gets here.
     pub fn new(name: &str) -> Result<Self, DomainError> {
+        let name = Self::on_own_network(name)?;
+        if name.0.contains('.') {
+            Ok(name)
+        } else {
+            Err(DomainError::Malformed {
+                field: "network_destination.host",
+                reason: "a host name has at least two labels, since a single label is resolved \
+                         through the host's search domains",
+            })
+        }
+    }
+
+    /// The same, or a name of one label, as machines at home are often called:
+    /// `nas`. Only for one whose address is asked for with it, so that it is the
+    /// address and not the host's search domains that says where it is.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::new`], but for the number of labels.
+    pub fn on_own_network(name: &str) -> Result<Self, DomainError> {
         let malformed = |reason| DomainError::Malformed {
             field: "network_destination.host",
             reason,
@@ -74,12 +96,6 @@ impl HostName {
             return Err(malformed("a host name is 1 to 253 bytes"));
         }
         let labels: Vec<&str> = name.split('.').collect();
-        if labels.len() < 2 {
-            return Err(malformed(
-                "a host name has at least two labels, since a single label is resolved \
-                 through the host's search domains",
-            ));
-        }
         for label in &labels {
             if label.is_empty()
                 || label.len() > MAX_LABEL_BYTES
@@ -141,8 +157,9 @@ impl Serialize for HostName {
 
 impl<'de> Deserialize<'de> for HostName {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        // A stored name of one label was asked for on a person's own network.
         let raw = String::deserialize(d)?;
-        Self::new(&raw).map_err(serde::de::Error::custom)
+        Self::on_own_network(&raw).map_err(serde::de::Error::custom)
     }
 }
 
@@ -154,7 +171,7 @@ impl schemars::JsonSchema for HostName {
     fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
         schemars::json_schema!({
             "type": "string",
-            "description": "A host name in canonical form: lowercase labels, at least two, no trailing dot.",
+            "description": "A host name in canonical form: lowercase labels, at least two but for a machine of a person's own network, no trailing dot.",
         })
     }
 }
@@ -234,6 +251,31 @@ impl AddressRange {
     #[must_use]
     pub fn contains_range(&self, other: &Self) -> bool {
         other.prefix >= self.prefix && self.contains_address(other.address)
+    }
+
+    /// Whether the whole range is one a person's own network is made of. Each
+    /// address of it is judged again as it is reached
+    /// ([`crate::address::on_own_network`]), so a cloud's endpoint inside one is
+    /// refused still.
+    #[must_use]
+    pub fn on_own_network(&self) -> bool {
+        const OWN: [([u8; 4], u8); 4] = [
+            ([10, 0, 0, 0], 8),
+            ([172, 16, 0, 0], 12),
+            ([192, 168, 0, 0], 16),
+            ([100, 64, 0, 0], 10),
+        ];
+        let unique_local = Self {
+            address: IpAddr::V6(std::net::Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 0)),
+            prefix: 7,
+        };
+        OWN.iter()
+            .map(|(address, prefix)| Self {
+                address: IpAddr::from(*address),
+                prefix: *prefix,
+            })
+            .chain([unique_local])
+            .any(|own| own.contains_range(self))
     }
 
     fn masked(address: IpAddr, prefix: u8) -> IpAddr {
@@ -476,6 +518,26 @@ impl FromStr for NetworkDestination {
     /// A wildcard on a public suffix is refused, naming the suffix and why,
     /// as [`DomainError::WildcardOnPublicSuffix`].
     fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::read(s, HostName::new)
+    }
+}
+
+impl NetworkDestination {
+    /// The text form of a machine of a person's own network, or of addresses on
+    /// it: as any destination's, but that its name may be of one label
+    /// ([`HostName::on_own_network`]).
+    ///
+    /// # Errors
+    ///
+    /// As any destination's.
+    pub fn on_own_network(s: &str) -> Result<Self, DomainError> {
+        Self::read(s, HostName::on_own_network)
+    }
+
+    fn read(
+        s: &str,
+        host: impl Fn(&str) -> Result<HostName, DomainError>,
+    ) -> Result<Self, DomainError> {
         let malformed = DomainError::Malformed {
             field: "network_destination",
             reason: "a destination is host:port, *.domain:port, address:port, \
@@ -530,7 +592,7 @@ impl FromStr for NetworkDestination {
             return Ok(Self::HostSuffix { suffix, port });
         }
         Ok(Self::Host {
-            host: HostName::new(&target)?,
+            host: host(&target)?,
             port,
         })
     }

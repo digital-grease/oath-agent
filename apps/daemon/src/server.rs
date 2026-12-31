@@ -4524,6 +4524,7 @@ pub fn declared_entry(
     };
     oath_protocol::command::ExtensionDeclaredEntry {
         network: text(&reach.network),
+        local_network: text(&reach.local_network),
         env: reach
             .env
             .into_iter()

@@ -58,7 +58,7 @@ use oath_core::capability::{Capability, ResourceScope};
 use oath_core::ids::SandboxId;
 use oath_core::process::{CommandLine, LimitReached, ProcessStatus};
 use oath_core::sandbox::{
-    MountAccess, MountSource, NetworkPolicy, ResourceLimits, SandboxBackendKind,
+    BrowserPages, MountAccess, MountSource, NetworkPolicy, ResourceLimits, SandboxBackendKind,
     SandboxDenialReason, SandboxMount, SandboxSpec, SyscallFilter, SyscallFilterName,
 };
 
@@ -244,6 +244,61 @@ pub const SYSCALL_FILTER: SyscallFilter = SyscallFilter {
     name: SyscallFilterName::Default,
     version: 1,
 };
+
+/// The syscall filter of a browser the host runs: `BROWSER`, at version 1
+/// ([`with_browser`]).
+pub const BROWSER_FILTER: SyscallFilter = SyscallFilter {
+    name: SyscallFilterName::Browser,
+    version: 1,
+};
+
+/// The resource limits of a browser's sandbox, but for its memory bound, which is
+/// any sandbox's.
+///
+/// **Provisional.** A browser runs a process for each site and dozens of threads in
+/// each, and holds a descriptor for every connection and file of theirs, so the
+/// limits of a command would stop it at the second page.
+const BROWSER_LIMITS: ResourceLimits = ResourceLimits {
+    max_processes: 4_096,
+    max_open_files: 16_384,
+    tasks_max: Some(4_096),
+    ..LIMITS
+};
+
+/// Where a system says which fonts it has and how letters are drawn, shown to a
+/// browser: what a person sees a page in.
+const FONTS: &str = "/etc/fonts";
+
+/// Where a browser and its host pass files, inside its sandbox.
+pub const BROWSER_FILES_TARGET: &str = "/run/oath/files";
+
+/// `spec` for a browser the host runs, for `pages`: the filter that leaves it its
+/// own confinement of each page, limits it can work in, the system's fonts, and the
+/// folder it and its host pass files by.
+#[must_use]
+pub fn with_browser(mut spec: SandboxSpec, pages: BrowserPages) -> SandboxSpec {
+    spec.mounts.push(SandboxMount {
+        target: BROWSER_FILES_TARGET.to_owned(),
+        source: MountSource::BrowserFiles,
+        host_path: None,
+        access: MountAccess::ReadWrite,
+    });
+    spec.browser = Some(pages);
+    spec.syscall_filter = Some(BROWSER_FILTER);
+    spec.limits = ResourceLimits {
+        memory_max_bytes: spec.limits.memory_max_bytes,
+        ..BROWSER_LIMITS
+    };
+    if std::path::Path::new(FONTS).is_dir() {
+        spec.mounts.push(SandboxMount {
+            target: FONTS.to_owned(),
+            source: MountSource::HostSystem,
+            host_path: Some(FONTS.to_owned()),
+            access: MountAccess::ReadOnly,
+        });
+    }
+    spec
+}
 
 /// The directory inside a sandbox that `relative` names in the workspace.
 #[must_use]
@@ -825,7 +880,8 @@ impl MaskFiles {
     }
 }
 
-/// `spec` with network through the egress gateway to `destinations`: the
+/// `spec` with network through the egress gateway to `destinations`, and to
+/// `local_network` of its person's own: the
 /// `GATEWAY` policy naming them, which the digest covers; the proxy variables'
 /// names beside the constants'; and, after everything else, the host's
 /// certificate roots, the gateway's socket and the forwarder's executable, each
@@ -840,13 +896,15 @@ impl MaskFiles {
 pub fn with_gateway(
     mut spec: SandboxSpec,
     destinations: &[oath_core::egress::NetworkDestination],
+    local_network: &[oath_core::egress::NetworkDestination],
     layout: &SystemLayout,
 ) -> SandboxSpec {
-    if destinations.is_empty() {
+    if destinations.is_empty() && local_network.is_empty() && spec.browser.is_none() {
         return spec;
     }
     spec.network = NetworkPolicy::Gateway {
         destinations: destinations.to_vec(),
+        local_network: local_network.to_vec(),
     };
     spec.environment.extend(
         crate::egress::PROXY_ENVIRONMENT
@@ -1032,6 +1090,7 @@ pub fn derive_spec(
         }
     }
     SandboxSpec {
+        browser: None,
         shared_loopback: false,
         secrets: Vec::new(),
         mounts,
@@ -1099,6 +1158,9 @@ pub struct HostBindings {
     /// [`MountSource::ToolsSocket`]: `None` for every other process, whose spec
     /// naming them is then refused.
     pub tools: Option<crate::program_agent::tools_link::ToolsBinding>,
+    /// The folder a browser and its host pass files by, for
+    /// [`MountSource::BrowserFiles`]; `None` for what is no browser.
+    pub files: Option<PathBuf>,
     /// The host's executable where the process is the one that reads a file from
     /// outside ([`reader`]), for the [`MountSource::HostBinary`] at
     /// [`reader::TARGET`]: `None` for every other, whose spec naming it is then

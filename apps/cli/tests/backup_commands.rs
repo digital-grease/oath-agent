@@ -1367,6 +1367,7 @@ fn a_process_left_in(
         environment: vec!["PATH".into()],
         syscall_filter: None,
         path: Vec::new(),
+        browser: None,
     };
     let sandbox = Sandbox {
         id: writer.ids().next(),

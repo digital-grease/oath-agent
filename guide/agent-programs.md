@@ -77,6 +77,9 @@ While the program works:
   program's own search does not pass through oath. One with no search of its
   own is given oath's, and you are shown the words it would send
   ([Searching the web](web-search.md)).
+- **oath's browser** is there for it as for any agent: what it serves opens
+  with no question, and you are asked about each site
+  ([A browser for your agents](browser.md)).
 - **A page it asks you to open** comes to you the same way, with its whole
   address. oath opens none for it.
 - **What your project would run beside it**, its hooks, servers and plugins for
@@ -158,7 +161,8 @@ enable it:
   protocol has it. One that does not ask still reaches no host but those you
   named.
 - `own_files` lists files of yours it is shown, such as its settings, `network`
-  the hosts it needs, and `project_files` what in a project tells it what to do,
+  the hosts it needs, `local_network` the machines of your own network it does,
+  such as `gpu.local:11434` for a model you serve there, and `project_files` what in a project tells it what to do,
   hidden from it in one you have not trusted.
 
 `oath agents add command` takes one that speaks nothing: it is given one task

@@ -4,7 +4,8 @@
 //! The model that answers an agent does where its provider has a search; a smaller one of the
 //! same provider's does it for less; or a service with a key of the person's, a server of
 //! their own, or nobody. A key is kept under the service's own name, in a binding that is
-//! good at that service's address and nowhere else.
+//! good at that service's address and nowhere else; one for a server of their own is named
+//! beside its address, so that another server is never given it.
 
 use oath_core::inference::WorkloadClass;
 use oath_runtime::first_run::{self, KeptKey, KnownModel, ProviderKind, Secret, known_models};
@@ -60,6 +61,10 @@ pub(super) fn run(cli: &crate::Cli, args: &SetupArgs) -> Result<(), CliError> {
     }
     if let Some((service, _)) = &key {
         declare(&mut files, *service);
+        if *service == SearchService::Searxng {
+            let named = format!("search.credential={}", service.name());
+            options::set_by_flags(&mut files, None, &[named])?;
+        }
     }
     if !super::write(&mut files, None, &args.answers)? {
         return Ok(());

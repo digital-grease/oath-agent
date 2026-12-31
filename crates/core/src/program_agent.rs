@@ -101,6 +101,10 @@ pub struct ProgramAgentConfig {
     /// that needs a site asks for it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub network: Vec<String>,
+    /// The machines of its person's own network such a program may reach, each
+    /// `name:port` or `address:port`: a model served in the next room, for one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub local_network: Vec<String>,
     /// Whether it may have commands run. One answer for the program and never
     /// a list: the sandbox is what bounds a command. The host runs them, in a
     /// sandbox apart from the program's sign-in.
@@ -359,7 +363,7 @@ impl ProgramAgentConfig {
             );
         }
         self.validate_own_ways()?;
-        if known && !self.network.is_empty() {
+        if known && !(self.network.is_empty() && self.local_network.is_empty()) {
             return malformed(
                 "program_agent.network",
                 "a program this host knows is given its hosts by it, and a command asks for a \
@@ -1174,6 +1178,7 @@ mod tests {
             project_files: Vec::new(),
             description: None,
             data: None,
+            local_network: Vec::new(),
         }
     }
 

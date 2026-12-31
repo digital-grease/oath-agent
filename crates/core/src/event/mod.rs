@@ -26,7 +26,8 @@ pub use payload::{AcceptedTool, IntegrationAccountChanged, IntegrationToolsAccep
 pub use payload::{
     AgentAdmitted, AgentEnded, AgentMessageRead, AgentMessageSent, AgentResultRecorded,
     AgentStarted, ApprovalCancelled, ApprovalDenied, ApprovalExpired, ApprovalGranted,
-    ApprovalRequested, AssistantMessageCompleted, AssistantProgressRecorded, BudgetAllocated,
+    ApprovalRequested, AssistantMessageCompleted, AssistantProgressRecorded, BrowserEnded,
+    BrowserLoaded, BrowserNavigated, BrowserStarted, BrowserTakenOver, BudgetAllocated,
     BudgetReleased, CapabilityApprovalRequired, CapabilityDenied, CapabilityGrantConsumed,
     CapabilityGrantIssued, CapabilityGrantRevoked, ChangeSetConflicted, ChangeSetCreated,
     ChangeSetPublishStarted, ChangeSetPublished, ChangeSetRejected, ChangeSetVerified, ContentRef,

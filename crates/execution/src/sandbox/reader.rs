@@ -156,6 +156,7 @@ impl FileReader {
             masks: None,
             landlock: self.landlock.step().cloned(),
             toolchain: None,
+            files: None,
         };
         let prepared = self
             .backend

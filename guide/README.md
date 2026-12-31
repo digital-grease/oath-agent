@@ -18,17 +18,19 @@ How to install oath, set it up and use it day to day.
    at, and what of it leaves your computer.
 9. [Searching the web](web-search.md): who searches for your agents, what you
    are asked, and what each costs.
-10. [Agent programs as workers](agent-programs.md): giving tasks to
+10. [A browser for your agents](browser.md): what they do in it, what you are
+   asked, and what a page may do.
+11. [Agent programs as workers](agent-programs.md): giving tasks to
    Antigravity, on the plan you have, or to any other agent you run.
-11. [Models on your own machine](local-models.md): Ollama, LM Studio,
+12. [Models on your own machine](local-models.md): Ollama, LM Studio,
    llama.cpp, vLLM, and how much of a prompt they read.
-12. [The sandbox](sandbox.md): what an agent's commands can see, your
+13. [The sandbox](sandbox.md): what an agent's commands can see, your
    toolchain, kernels, and answering what they ask.
-13. [Data](data.md): every place oath writes, backup, restore and
+14. [Data](data.md): every place oath writes, backup, restore and
    uninstall.
-14. [Headless use](headless.md): exit codes, JSON lines, `--no-wait` and
+15. [Headless use](headless.md): exit codes, JSON lines, `--no-wait` and
    standard input.
-15. [Troubleshooting](troubleshooting.md): where every file lives, what
+16. [Troubleshooting](troubleshooting.md): where every file lives, what
    doctor finds and what each provider failure means.
 
 Commented copies of every configuration file are in

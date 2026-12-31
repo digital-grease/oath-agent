@@ -64,6 +64,9 @@ pub const DELEGABLE: &[&str] = &[
     "agents.message",
     // What a person answered of a search holds for the work it is part of.
     "web.search",
+    // Its own pages, and sites its person is asked about each.
+    "browser.read",
+    "browser.act",
     // Delegable only over the child's own view.
     "filesystem.create",
     "filesystem.write",

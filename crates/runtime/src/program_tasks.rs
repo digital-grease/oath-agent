@@ -2772,7 +2772,7 @@ impl Programs {
         };
         // What this host finds of its checks among the commands it ran for the
         // program, in the program's own view.
-        let runs = oath_store::repository::process::list_for_task(&reader, given.task_id)?;
+        let runs = oath_store::repository::process::runs_for_task(&reader, given.task_id, view.id)?;
         let evidence = details.evidence(given.requested_by_agent_id, view.id, &runs);
         Ok(Some((
             oath_core::workspace::ChangeSetVerification {

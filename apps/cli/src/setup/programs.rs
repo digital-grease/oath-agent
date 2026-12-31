@@ -905,7 +905,7 @@ fn offer_servers(folder: &Path, asker: &Asker) -> Result<(), CliError> {
                 }
                 let hosts = asker.line(
                     "The hosts it reaches, each with its port, a space between two (Enter for none)",
-                    "network in its file",
+                    "network or local_network in its file",
                 )?;
                 if !hosts.is_empty() {
                     doc["network"] = value(hosts.split_whitespace().collect::<Array>());

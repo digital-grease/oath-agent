@@ -258,19 +258,24 @@ pub(crate) fn restore(
     });
     let mut taken = Taken::default();
     for result in results.iter_mut().rev() {
-        let Some(asked) = asked
-            .get(&result.operation_id)
-            .filter(|_| result.is_a_look())
-        else {
+        if !result.is_a_look() {
             continue;
-        };
+        }
+        let asked = asked.get(&result.operation_id);
         // One recorded before a look's images were named among its artifacts showed the
         // one it names.
         let shown = match result.shown.as_slice() {
-            [] => asked.artifact_id().into_iter().collect(),
+            [] => asked
+                .and_then(crate::files::ViewRequest::artifact_id)
+                .into_iter()
+                .collect(),
             shown => shown.to_vec(),
         };
-        let Some(viewed) = all_of(&shown, asked.closely(), &read) else {
+        let Some(viewed) = all_of(
+            &shown,
+            asked.is_some_and(crate::files::ViewRequest::closely),
+            &read,
+        ) else {
             continue;
         };
         let pending = PendingImage::new(viewed);

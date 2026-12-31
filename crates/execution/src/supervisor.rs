@@ -129,6 +129,9 @@ pub struct Elevated {
     pub process_id: Option<ProcessId>,
     /// Where its `network.connect` reaches, through the egress gateway.
     pub destinations: Vec<oath_core::egress::NetworkDestination>,
+    /// Where on its person's own network its `network.lan` reaches, through the
+    /// same gateway: each name, and the addresses it was asked for at.
+    pub local_network: Vec<oath_core::egress::NetworkDestination>,
     /// Its references, each with what its variable holds: a value, or a
     /// stand-in.
     pub secrets: Vec<(
@@ -148,6 +151,14 @@ pub struct Elevated {
     /// This host's tools, for an agent program given a task; `None` for every
     /// other process. Not a grant either: each call is authorized as it comes.
     pub tools: Option<crate::program_agent::tools_link::ToolsBinding>,
+    /// Which pages it is for, where it is a browser the host runs; `None` for every
+    /// other process. Its gateway starts with it, whatever it may reach yet, and is
+    /// told more as it runs.
+    pub browser: Option<oath_core::sandbox::BrowserPages>,
+    /// What a browser's pages may load besides ([`crate::egress::Loads`]).
+    pub loads: crate::egress::Loads,
+    /// The folder a browser and its host pass files by.
+    pub files: Option<PathBuf>,
 }
 
 impl Elevated {
@@ -157,11 +168,17 @@ impl Elevated {
         Self::default()
     }
 
+    /// Whether anything outside its sandbox is reached through a gateway.
+    #[must_use]
+    pub fn has_network(&self) -> bool {
+        self.browser.is_some() || !(self.destinations.is_empty() && self.local_network.is_empty())
+    }
+
     /// Whether it holds nothing of its own.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.process_id.is_none()
-            && self.destinations.is_empty()
+            && !self.has_network()
             && self.secrets.is_empty()
             && self.stand_ins.is_empty()
             && self.secret_paths.is_empty()
@@ -187,6 +204,7 @@ impl std::fmt::Debug for Elevated {
         f.debug_struct("Elevated")
             .field("process_id", &self.process_id)
             .field("destinations", &self.destinations)
+            .field("local_network", &self.local_network)
             .field(
                 "secrets",
                 &self.secrets.iter().map(|(r, _)| r).collect::<Vec<_>>(),
@@ -481,6 +499,15 @@ impl ProcessSupervisor {
     pub fn with_egress(mut self, egress: Arc<crate::egress::EgressHost>) -> Self {
         self.egress = Some(egress);
         self
+    }
+
+    /// Its person's own network, as a process asks to reach it; none where this
+    /// host runs no gateway.
+    #[must_use]
+    pub fn own_network(&self) -> Option<&crate::egress::own_network::OwnNetwork> {
+        self.egress
+            .as_deref()
+            .map(crate::egress::EgressHost::own_network)
     }
 
     /// The same supervisor, refusing a workspace binding that is or holds one
@@ -871,7 +898,12 @@ impl ProcessSupervisor {
                 });
             }
         };
-        Ok(crate::background::supervise_channel(Adoption {
+        // A browser's alone is told more as it runs.
+        let gateway = egress
+            .as_ref()
+            .filter(|_| launch.elevated.browser.is_some())
+            .map(crate::egress::EgressGateway::told);
+        let channelled = crate::background::supervise_channel(Adoption {
             process_id,
             owner: crate::background::ProcessOwner::Agent(*context),
             program: launch.command.program.clone(),
@@ -885,7 +917,11 @@ impl ProcessSupervisor {
             // from what it writes; nothing for one that holds none.
             scrubber: launch.elevated.scrubber(),
             egress,
-        }))
+        });
+        Ok(crate::background::Channelled {
+            gateway,
+            ..channelled
+        })
     }
 
     /// Launch a runtime plugin's run, its standard streams the host's
@@ -933,6 +969,7 @@ impl ProcessSupervisor {
             masks: None,
             landlock: self.landlock_step(),
             toolchain: None,
+            files: None,
         };
         let prepared = match self.backend.prepare(&spec, &bindings).await {
             Ok(prepared) => prepared,
@@ -1277,7 +1314,15 @@ impl ProcessSupervisor {
             .iter()
             .map(|(reference, _)| reference.clone())
             .collect();
-        spec = crate::sandbox::with_gateway(spec, &elevated.destinations, &self.layout);
+        if let Some(pages) = elevated.browser {
+            spec = crate::sandbox::with_browser(spec, pages);
+        }
+        spec = crate::sandbox::with_gateway(
+            spec,
+            &elevated.destinations,
+            &elevated.local_network,
+            &self.layout,
+        );
         if elevated.shared.is_some() {
             spec = crate::sandbox::with_shared(spec);
         }
@@ -1297,7 +1342,7 @@ impl ProcessSupervisor {
         }
         // The identity its own grants were minted for, when it asked for
         // any; a process granted network always did.
-        let gateway_process = (!elevated.destinations.is_empty()).then(|| {
+        let gateway_process = elevated.has_network().then(|| {
             elevated
                 .process_id
                 .unwrap_or_else(|| self.writer.ids().next())
@@ -1386,13 +1431,18 @@ impl ProcessSupervisor {
                     )),
                 )
             };
-            match host.open_holding(
-                process_id,
-                elevated.destinations.clone(),
-                Arc::clone(&self.clock),
-                sink,
-                stand_ins,
-            ) {
+            let reach = crate::egress::Reach {
+                destinations: elevated.destinations.clone(),
+                local_network: elevated.local_network.clone(),
+                loads: elevated.loads,
+            };
+            let clock = Arc::clone(&self.clock);
+            let opened = if elevated.browser.is_some() {
+                host.open_for_a_browser(process_id, reach, clock, sink)
+            } else {
+                host.open_holding(process_id, reach, clock, sink, stand_ins)
+            };
+            match opened {
                 Ok(gateway) => Some(gateway),
                 Err(error) => {
                     tracing::warn!(%error, "a process's egress gateway could not be started");
@@ -1423,6 +1473,7 @@ impl ProcessSupervisor {
                 gateway_process.map_or_else(|| shared.clone(), |id| shared.for_process(id))
             }),
             tools: elevated.tools.clone(),
+            files: elevated.files.clone(),
         };
 
         let prepared = match self.backend.prepare(&spec, &bindings).await {

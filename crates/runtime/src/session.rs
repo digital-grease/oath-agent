@@ -1149,6 +1149,9 @@ pub struct InProcessSessionRuntime {
     files: Option<Arc<crate::files::Files>>,
     /// Who searches the web for its agents.
     searcher: crate::searching::Searcher,
+    /// The loopback and the `/tmp` each agent's processes share.
+    loopbacks: Arc<crate::loopbacks::Loopbacks>,
+    browsers: crate::browsers::Browsers,
     /// What writes down what is said in a recording, where a deployment is named for it.
     transcriber: Option<crate::hearing::Transcriber>,
     /// The files given to each session, for its person's next message.
@@ -2138,10 +2141,11 @@ impl InProcessSessionRuntime {
         &self,
         root: WorkspaceRoot,
         delegates: bool,
+        shared: Shares,
         extensions: Option<&crate::extensions::ExtensionHost>,
         classified: oath_execution::protected::ClassifiedPaths,
     ) -> ToolCatalog {
-        self.catalog_with(root, delegates, None, None, extensions, classified)
+        self.catalog_with(root, delegates, None, shared, extensions, classified)
     }
 
     /// A catalogue rooted at `root`, over `view` when it is a child's, its
@@ -2151,12 +2155,13 @@ impl InProcessSessionRuntime {
         root: WorkspaceRoot,
         delegates: bool,
         view: Option<&oath_core::workspace::Workspace>,
-        shared: Option<oath_execution::sandbox::shared::Shared>,
+        shared: Shares,
         extensions: Option<&crate::extensions::ExtensionHost>,
         classified: oath_execution::protected::ClassifiedPaths,
     ) -> ToolCatalog {
         let ephemeral =
             view.is_some_and(|v| v.mode == oath_core::workspace::WorkspaceMode::Ephemeral);
+        let folder = root.path().to_path_buf();
         let broker = Arc::new(crate::required_checks::policy_broker(
             &self.db,
             &self.writer,
@@ -2186,9 +2191,6 @@ impl InProcessSessionRuntime {
         if let Some(view) = view {
             filesystem = filesystem.in_view(view.id);
             process = process.in_view(view.id, ephemeral);
-            if let Some(shared) = shared {
-                process = process.sharing(shared);
-            }
             if let Some(extensions) = extensions {
                 // A child's processes see the skills its delegation handed
                 // it, activated for its task.
@@ -2201,6 +2203,15 @@ impl InProcessSessionRuntime {
                 process = process.with_mounts(Arc::new(extensions.clone()));
             }
         }
+        let loopback = match &shared {
+            Shares::Programs(shared) => crate::browsers::Loopback::Program(shared.clone()),
+            Shares::Agents(own) => crate::browsers::Loopback::Agent(own.clone()),
+        };
+        process = match shared {
+            Shares::Programs(shared) => process.sharing(shared),
+            Shares::Agents(Some(own)) => process.sharing_its_own(own),
+            Shares::Agents(None) => process,
+        };
         let mut catalog = ToolCatalog::new(
             Arc::new(filesystem),
             Arc::new(process),
@@ -2217,6 +2228,18 @@ impl InProcessSessionRuntime {
                 broker.clone(),
             )),
             self.searcher.clone(),
+        )
+        .with_browser(
+            Arc::new(oath_execution::capability::browser::BrokeredBrowser::new(
+                broker.clone(),
+                Arc::clone(&self.db),
+                SqliteEventStore::from_writer(&self.writer),
+                Arc::clone(&self.supervisor),
+            )),
+            self.browsers.clone(),
+            loopback,
+            folder,
+            view.is_none_or(|v| v.mode != oath_core::workspace::WorkspaceMode::SnapshotRo),
         )
         .with_history(
             Arc::new(oath_execution::capability::history::BrokeredHistory::new(
@@ -2298,7 +2321,7 @@ impl InProcessSessionRuntime {
         &self,
         root: WorkspaceRoot,
         view: &oath_core::workspace::Workspace,
-        shared: Option<oath_execution::sandbox::shared::Shared>,
+        shared: Shares,
         extensions: Option<&crate::extensions::ExtensionHost>,
         classified: oath_execution::protected::ClassifiedPaths,
     ) -> ToolCatalog {
@@ -2433,7 +2456,7 @@ impl InProcessSessionRuntime {
                     .catalog_in_view(
                         root,
                         &view,
-                        None,
+                        Shares::Agents(self.loopbacks.of(identity.session_id, child.id)),
                         extensions.as_ref(),
                         self.roots.directories().classified(identity.workspace_id),
                     )
@@ -2609,6 +2632,7 @@ impl InProcessSessionRuntime {
                                 .resume_turn(identity, &turn, cancellation, Some(gate), None)
                                 .await
                                 .map(|_| ());
+                            self.let_go_of_its_loopback(identity.session_id, agent);
                             (agent, resumed)
                         })
                     }
@@ -2616,6 +2640,7 @@ impl InProcessSessionRuntime {
                         active.push(child.id);
                         Box::pin(async move {
                             let ran = self.run_child(identity, &child, cancellation, gate).await;
+                            self.let_go_of_its_loopback(identity.session_id, child.id);
                             (child.id, ran)
                         })
                     }
@@ -2746,6 +2771,21 @@ impl InProcessSessionRuntime {
             gate.resume();
         }
         first_failure.map_or(Ok((moved, root_outcome)), Err)
+    }
+
+    /// Let go of what `child`'s commands shared, where it has ended and not only stopped to
+    /// wait.
+    fn let_go_of_its_loopback(&self, session: SessionId, child: AgentId) {
+        let ended = self
+            .db
+            .reader()
+            .and_then(|reader| agent_repo::get_agent(&reader, child))
+            .is_ok_and(|agent| agent.is_none_or(|agent| agent.status.is_terminal()));
+        if ended {
+            let browsers = self.browsers.clone();
+            tokio::spawn(async move { browsers.end(session, child, None).await });
+            self.loopbacks.end(session, child);
+        }
     }
 
     /// The next child a free running slot takes: one whose wait is over, ahead
@@ -4105,6 +4145,18 @@ pub(crate) fn egress_host(config: &RuntimeConfig) -> Option<oath_execution::egre
         .egress_root
         .clone()
         .or_else(oath_execution::egress::default_root)?;
+    #[cfg(feature = "egress-test-seam")]
+    let host = match &config.egress_seam {
+        Some((resolver, connector)) => oath_execution::egress::EgressHost::with_seam(
+            root,
+            forwarder,
+            std::sync::Arc::clone(resolver),
+            std::sync::Arc::clone(connector),
+            oath_execution::egress::LIMITS,
+        ),
+        None => oath_execution::egress::EgressHost::new(root, forwarder),
+    };
+    #[cfg(not(feature = "egress-test-seam"))]
     let host = oath_execution::egress::EgressHost::new(root, forwarder);
     Some(match &config.egress_authority {
         Some(state) => host.with_authority(
@@ -4355,6 +4407,25 @@ impl InProcessSessionRuntime {
             &config,
             roots.reserved(),
         ));
+        let loopbacks = Arc::new(crate::loopbacks::Loopbacks::new(
+            config.state_dir.as_deref(),
+            supervisor.backend().launcher(),
+        ));
+        let browsers = crate::browsers::Browsers::new(
+            Arc::clone(&supervisor),
+            Arc::clone(&writer),
+            Arc::clone(&clock),
+            Arc::clone(&artifacts) as Arc<dyn oath_store::artifact::ArtifactStore>,
+            config.browser.clone(),
+            config.state_dir.as_deref(),
+            // A page's words go no further than this network for being looked through.
+            embedder.clone().filter(|_| {
+                config
+                    .embedding
+                    .as_ref()
+                    .is_some_and(crate::config::EmbeddingConfig::stays_near)
+            }),
+        );
         let mut memory = crate::memory::MemoryHost::new(
             Arc::clone(&db),
             Arc::clone(&writer),
@@ -4429,6 +4500,8 @@ impl InProcessSessionRuntime {
             roots,
             files: reader_over(&supervisor, &config, transcriber.clone()),
             searcher,
+            loopbacks,
+            browsers,
             transcriber,
             given: Arc::default(),
             supervisor,
@@ -4629,6 +4702,7 @@ impl InProcessSessionRuntime {
                 self.roots.directories(),
                 Some(data_dir.clone()),
                 self.config.kernels,
+                Arc::clone(&self.loopbacks),
             )
         })
     }
@@ -5475,6 +5549,7 @@ impl InProcessSessionRuntime {
         let catalog = self.catalog_rooted(
             root.root.clone(),
             true,
+            Shares::Agents(self.loopbacks.of(identity.session_id, identity.agent_id)),
             extensions.as_ref(),
             root.classified.clone(),
         );
@@ -6278,6 +6353,9 @@ impl SessionRuntime for InProcessSessionRuntime {
         if let Some(extensions) = &self.extensions {
             extensions.shutdown().await;
         }
+        self.browsers
+            .end_all(None, oath_core::browser::BrowserEndReason::Shutdown)
+            .await;
         self.supervisor.shutdown().await;
     }
 
@@ -7855,6 +7933,15 @@ fn waited_processes(arguments: &str) -> Vec<oath_core::ids::ProcessId> {
 /// Whether `tool` runs code that calls the host's tools itself.
 fn makes_calls(tool: &str) -> bool {
     tool == "python.execute" || tool.starts_with("skill.")
+}
+
+/// What an agent's processes share a loopback and a `/tmp` by.
+enum Shares {
+    /// An agent program's, made as it was set to work.
+    Programs(oath_execution::sandbox::shared::Shared),
+    /// An agent's of this host's, made when one needs it; none where this host makes none, and
+    /// each process has its own.
+    Agents(Option<Arc<oath_execution::sandbox::shared::Own>>),
 }
 
 /// One that hears of what `told` tells, and is told at once: whatever was told before it

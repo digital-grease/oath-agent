@@ -233,6 +233,9 @@ pub enum FindingKind {
     /// Nobody can search the web for the person's agents, or whoever they named
     /// cannot be asked.
     SearchUnanswered,
+    /// The person's agents have no browser: none is installed, or the one named
+    /// is not one that runs.
+    BrowserUnready,
     /// A model a deployment serves that its provider is taking out of service.
     ModelLeaving,
     /// A server that reads less of its model at once than its entry declares: what is past it
@@ -323,6 +326,7 @@ impl FindingKind {
             Self::CredentialSourceMissing => "credential_source_missing",
             Self::ModelTakesMore => "model_takes_more",
             Self::SearchUnanswered => "search_unanswered",
+            Self::BrowserUnready => "browser_unready",
             Self::ModelLeaving => "model_leaving",
             Self::WindowServedShorter => "window_served_shorter",
             Self::SocketPathTooLong => "socket_path_too_long",
@@ -405,6 +409,7 @@ impl FindingKind {
             | Self::CredentialSourceMissing
             | Self::ModelTakesMore
             | Self::SearchUnanswered
+            | Self::BrowserUnready
             | Self::ModelLeaving
             | Self::WindowServedShorter
             | Self::DeploymentUnreachable

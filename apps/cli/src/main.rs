@@ -5023,6 +5023,8 @@ fn with_config_files(
     config = config.with_notify(files.settings.notify.clone());
     // Who searches the web for its agents, `[search]`.
     config = config.with_search(files.settings.search.clone());
+    // The browsers its agents have, `[browser]`.
+    config = config.with_browser(files.settings.browser.clone());
     // The checks a pass must have run, by folder, before a standing answer
     // publishes it, `[verify]`: every broker, workspace service and publish
     // question the host builds holds them.
@@ -7410,6 +7412,9 @@ fn print_declared(declared: &oath_protocol::command::ExtensionDeclaredEntry, ind
     use oath_protocol::command::SecretDelivery;
     for destination in &declared.network {
         println!("{indent}network   {destination}");
+    }
+    for destination in &declared.local_network {
+        println!("{indent}network   {destination}, on your own network");
     }
     for reference in &declared.env {
         let how = match reference.delivery {

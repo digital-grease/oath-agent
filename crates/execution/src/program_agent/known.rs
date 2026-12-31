@@ -177,6 +177,9 @@ pub enum NotRunnable {
     /// A host in its configuration is not one.
     #[error("`network` names {0:?}, which is not a host and a port")]
     NotAHost(String),
+    /// What it is to reach of its person's own network is not on one.
+    #[error("`local_network` names {0:?}, which is not a machine of your own network and a port")]
+    NotOnOwnNetwork(String),
 }
 
 impl KnownProgram {
@@ -335,6 +338,29 @@ pub fn destinations(
         let wrong = || NotRunnable::NotAHost(named.clone());
         let (host, port) = named.rsplit_once(':').ok_or_else(wrong)?;
         let destination = host_at(host, port.parse().map_err(|_| wrong())?).map_err(|_| wrong())?;
+        if !out.contains(&destination) {
+            out.push(destination);
+        }
+    }
+    Ok(out)
+}
+
+/// Where on its person's own network a run of `config` may connect.
+///
+/// # Errors
+///
+/// Returns [`NotRunnable::NotOnOwnNetwork`] for one that cannot be there.
+pub fn local_network(config: &ProgramAgentConfig) -> Result<Vec<NetworkDestination>, NotRunnable> {
+    let mut out: Vec<NetworkDestination> = Vec::new();
+    for named in &config.local_network {
+        let destination = NetworkDestination::on_own_network(named)
+            .ok()
+            .filter(|destination| match destination {
+                NetworkDestination::Host { .. } => true,
+                NetworkDestination::HostSuffix { .. } => false,
+                NetworkDestination::AddressRange { range, .. } => range.on_own_network(),
+            })
+            .ok_or_else(|| NotRunnable::NotOnOwnNetwork(named.clone()))?;
         if !out.contains(&destination) {
             out.push(destination);
         }
@@ -560,6 +586,7 @@ pub(crate) mod tests {
             project_files: Vec::new(),
             description: None,
             data: None,
+            local_network: Vec::new(),
         }
     }
 
@@ -617,6 +644,28 @@ pub(crate) mod tests {
         );
         for other in ["", "../settings", "a/b", "a.db", "a b", &"a".repeat(129)] {
             assert_eq!(ANTIGRAVITY.conversation_file(other), None, "{other:?}");
+        }
+    }
+
+    // A model served in the next room is named apart from what is on the web.
+    #[test]
+    fn a_run_reaches_machines_of_the_persons_own_network_named_as_such() {
+        let mut config = config();
+        config.program = ProgramKind::Acp;
+        config.local_network = vec!["gpu:11434".into(), "192.168.1.13:8080".into()];
+        assert_eq!(local_network(&config).unwrap().len(), 2);
+        assert!(destinations(&config, false).unwrap().is_empty());
+        for wrong in [
+            "*.home.local:443",
+            "93.184.215.14:443",
+            "127.0.0.1:80",
+            "gpu",
+        ] {
+            config.local_network = vec![wrong.into()];
+            assert_eq!(
+                local_network(&config),
+                Err(NotRunnable::NotOnOwnNetwork(wrong.into()))
+            );
         }
     }
 

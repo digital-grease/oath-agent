@@ -4388,6 +4388,65 @@ pub struct TurnMessageHeard {
     pub after: Option<u32>,
 }
 
+/// A browser was started for an agent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct BrowserStarted {
+    /// It, as it began.
+    pub run: crate::browser::BrowserRun,
+}
+
+/// A page of a browser's went to another address.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct BrowserNavigated {
+    /// The browser.
+    pub browser_id: crate::ids::BrowserId,
+    /// Its tab.
+    pub tab: String,
+    /// Where it went, without what follows the path: a query may hold what a page was told.
+    pub address: String,
+}
+
+/// A browser's pages asked something of hosts they had not before.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct BrowserLoaded {
+    /// The browser.
+    pub browser_id: crate::ids::BrowserId,
+    /// Each host, with its port where the address said one.
+    pub hosts: Vec<String>,
+    /// How many more there were than are named.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub more: u32,
+}
+
+/// A person took a browser from its agent, or gave it back.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct BrowserTakenOver {
+    /// The browser.
+    pub browser_id: crate::ids::BrowserId,
+    /// Whose word it was.
+    pub by: PrincipalId,
+    /// Whether they have it now.
+    pub taken: bool,
+    /// Whether they typed anything while they had it: it is worked from then on as one its
+    /// person is signed in to is.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub typed: bool,
+}
+
+/// A browser ended, and its pages with it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct BrowserEnded {
+    /// The browser.
+    pub browser_id: crate::ids::BrowserId,
+    /// Why.
+    pub reason: crate::browser::BrowserEndReason,
+}
+
 /// A durable event's typed payload.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
@@ -4901,6 +4960,21 @@ pub enum DomainEvent {
     /// See [`TurnMessageHeard`].
     #[serde(rename = "turn.message.heard")]
     TurnMessageHeard(TurnMessageHeard),
+    /// See [`BrowserStarted`].
+    #[serde(rename = "browser.started")]
+    BrowserStarted(BrowserStarted),
+    /// See [`BrowserNavigated`].
+    #[serde(rename = "browser.navigated")]
+    BrowserNavigated(BrowserNavigated),
+    /// See [`BrowserLoaded`].
+    #[serde(rename = "browser.loaded")]
+    BrowserLoaded(BrowserLoaded),
+    /// See [`BrowserTakenOver`].
+    #[serde(rename = "browser.taken_over")]
+    BrowserTakenOver(BrowserTakenOver),
+    /// See [`BrowserEnded`].
+    #[serde(rename = "browser.ended")]
+    BrowserEnded(BrowserEnded),
     /// See [`SessionSpeedSet`].
     #[serde(rename = "session.speed.set")]
     SessionSpeedSet(SessionSpeedSet),
@@ -5148,6 +5222,11 @@ impl DomainEvent {
             Self::SessionSpeedSet(_) => "session.speed.set",
             Self::TurnMessageReceived(_) => "turn.message.received",
             Self::TurnMessageHeard(_) => "turn.message.heard",
+            Self::BrowserStarted(_) => "browser.started",
+            Self::BrowserNavigated(_) => "browser.navigated",
+            Self::BrowserLoaded(_) => "browser.loaded",
+            Self::BrowserTakenOver(_) => "browser.taken_over",
+            Self::BrowserEnded(_) => "browser.ended",
             Self::SessionPaused(_) => "session.paused",
             Self::SessionResumed(_) => "session.resumed",
             Self::SessionArchived(_) => "session.archived",
@@ -6336,6 +6415,40 @@ mod tests {
                 messages: vec![EventId::generate()],
                 after: Some(3),
             }),
+            DomainEvent::BrowserStarted(BrowserStarted {
+                run: crate::browser::BrowserRun {
+                    id: crate::ids::BrowserId::generate(),
+                    session_id: SessionId::generate(),
+                    agent_id: AgentId::generate(),
+                    task_id: TaskId::generate(),
+                    pages: crate::sandbox::BrowserPages::Own,
+                    site: None,
+                    process_id: ProcessId::generate(),
+                    started_at: Timestamp::UNIX_EPOCH,
+                    ended_at: None,
+                    end_reason: None,
+                },
+            }),
+            DomainEvent::BrowserNavigated(BrowserNavigated {
+                browser_id: crate::ids::BrowserId::generate(),
+                tab: "tab-1".into(),
+                address: "http://localhost:3000/".into(),
+            }),
+            DomainEvent::BrowserLoaded(BrowserLoaded {
+                browser_id: crate::ids::BrowserId::generate(),
+                hosts: vec!["cdn.example.com".into()],
+                more: 0,
+            }),
+            DomainEvent::BrowserTakenOver(BrowserTakenOver {
+                browser_id: crate::ids::BrowserId::generate(),
+                by: crate::principal::LOCAL_USER,
+                taken: true,
+                typed: false,
+            }),
+            DomainEvent::BrowserEnded(BrowserEnded {
+                browser_id: crate::ids::BrowserId::generate(),
+                reason: crate::browser::BrowserEndReason::Idle,
+            }),
             DomainEvent::SessionSpeedSet(SessionSpeedSet {
                 session_id: SessionId::generate(),
                 speed: Some(crate::inference::Speed::Fast),
@@ -7022,11 +7135,16 @@ mod tests {
                 DomainEvent::SessionSpeedSet(_) => 176,
                 DomainEvent::TurnMessageReceived(_) => 177,
                 DomainEvent::TurnMessageHeard(_) => 178,
+                DomainEvent::BrowserStarted(_) => 179,
+                DomainEvent::BrowserNavigated(_) => 180,
+                DomainEvent::BrowserLoaded(_) => 181,
+                DomainEvent::BrowserTakenOver(_) => 182,
+                DomainEvent::BrowserEnded(_) => 183,
             }
         }
         let listed: std::collections::BTreeSet<usize> =
             all_variants().iter().map(ordinal).collect();
-        assert_eq!(listed.len(), 179);
+        assert_eq!(listed.len(), 184);
     }
 
     // A message that was not cut off and a listing that changed no definition,
@@ -7257,7 +7375,7 @@ mod tests {
     fn the_emitted_event_set_is_complete() {
         // `all_variants` holds one of every event in the catalog; a new event
         // joins it and raises the count.
-        assert_eq!(all_variants().len(), 179);
+        assert_eq!(all_variants().len(), 184);
     }
 
     #[test]
@@ -7359,6 +7477,11 @@ mod tests {
                 "approval.presented",
                 "approval.requested",
                 "artifact.collected",
+                "browser.ended",
+                "browser.loaded",
+                "browser.navigated",
+                "browser.started",
+                "browser.taken_over",
                 "budget.allocated",
                 "budget.released",
                 "capability.approval_required",
@@ -7591,6 +7714,8 @@ mod tests {
                         // A person's restore of the whole store from a backup,
                         // an act on the store as such.
                         | "store"
+                        // A browser the host runs for an agent.
+                        | "browser"
                 ),
                 "unexpected namespace {:?}",
                 ty.namespace()

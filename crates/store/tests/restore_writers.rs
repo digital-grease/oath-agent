@@ -109,6 +109,7 @@ fn spec(writable: bool) -> SandboxSpec {
         environment: vec!["PATH".into()],
         syscall_filter: None,
         path: Vec::new(),
+        browser: None,
     }
 }
 

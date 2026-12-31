@@ -35,10 +35,15 @@ test-in-process = []
 # tests that are not about a first run need no `models.toml`; never in a build
 # that serves a person.
 test-unconfigured = []
+# A host's egress gateways ask a test's resolver and dial through its
+# connector, so a test's server stands in for the web; never in a build that
+# serves an outside client.
+egress-test-seam = ["oath-execution/egress-test-seam"]
 
 [dependencies]
 blake3 = { workspace = true }
 oath-core = { workspace = true }
+oath-browser = { workspace = true }
 oath-store = { workspace = true }
 oath-cognition = { workspace = true }
 oath-inference = { workspace = true }
@@ -61,6 +66,7 @@ toml = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+oath-runtime = { path = ".", features = ["egress-test-seam"] }
 tempfile = { workspace = true }
 # Reads a document as the installed binary does in its sandbox, which a library's
 # test has not.

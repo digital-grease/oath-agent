@@ -103,6 +103,18 @@ searches = 3
 # country = "DE"
 # timezone = "Europe/Berlin"
 
+[browser]
+# The browser your agents open pages in, in a sandbox of its own: never your
+# window, and nothing you are signed in to. Without `executable`, the first
+# found of Chromium, Chrome, Brave, Edge and Vivaldi.
+# executable = "/usr/bin/chromium"
+# The most at once, all your agents' together; 0 gives them none.
+max = 6
+# How long one goes unused before it is ended, its pages with it.
+idle_minutes = 30
+# Whether a page of a site you said yes to loads what it needs from others.
+loads = true
+
 [turn]
 # How much one turn may do before it stops. A turn has no limit on its model
 # calls or its tool calls unless you set one here. When one is reached the

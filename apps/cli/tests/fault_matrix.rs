@@ -9137,7 +9137,9 @@ fn a_host_killed_while_its_gateway_serves_leaves_no_socket_and_no_planted_git_on
     with_a_process_credential(&lab);
     let session = lab.session();
     let mark = lab.dir.path().display().to_string();
-    let connect = "import socket; s = socket.create_connection(('127.0.0.1', 3128)); \
+    let connect = "import os, socket, urllib.parse; \
+                   at = urllib.parse.urlsplit(os.environ['HTTPS_PROXY']); \
+                   s = socket.create_connection((at.hostname, at.port)); \
                    s.sendall(b'CONNECT example.com:443 HTTP/1.1\\r\\nHost: example.com:443\\r\\n\\r\\n'); \
                    s.recv(64)";
     let command = format!("{PLANT} && /usr/bin/python3 -c \"{connect}\" # {mark}");

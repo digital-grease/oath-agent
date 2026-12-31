@@ -1327,6 +1327,7 @@ fn left_running(lab: &Lab, session_id: SessionId, agent: AgentId) -> oath_core::
             },
             environment: vec!["PATH".into()],
             syscall_filter: None,
+            browser: None,
         },
         status: SandboxStatus::Active,
         created_at: now,

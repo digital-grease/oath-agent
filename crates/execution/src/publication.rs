@@ -223,12 +223,15 @@ pub(crate) fn runs_of(
         let task =
             oath_store::repository::program_task::get(&reader, program)?.ok_or_else(not_found)?;
         let view = task.workspace_id.ok_or_else(not_found)?;
-        return Ok((view, process::list_for_task(&reader, task.task_id)?));
+        return Ok((view, process::runs_for_task(&reader, task.task_id, view)?));
     }
     let verifier =
         agent::get_agent(&reader, verification.verifier_agent_id)?.ok_or_else(not_found)?;
     let view = verifier.workspace_id.ok_or_else(not_found)?;
-    Ok((view, process::list_for_task(&reader, verifier.task_id)?))
+    Ok((
+        view,
+        process::runs_for_task(&reader, verifier.task_id, view)?,
+    ))
 }
 
 /// Who gave `verification`, by its identity: the program's task where a program

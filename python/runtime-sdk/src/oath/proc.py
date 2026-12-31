@@ -68,7 +68,9 @@ async def run(
 
     Needs `process.exec`. `grants` and `env_refs` ask for what this command
     alone holds, as `exec`'s do: `grants`, a list of
-    `{"capability": "network.connect", "destinations": [...]}` and
+    `{"capability": "network.connect", "destinations": [...]}`,
+    `{"capability": "network.lan", "destinations": ["nas.local:5000"]}`, a
+    machine of the person's own network by its name or address, and
     `{"capability": "workspace.secret_path_read", "paths": [...]}`, the
     secret-looking files, a `.env` or a key, it may read, which otherwise
     read as empty; and

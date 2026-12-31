@@ -206,6 +206,7 @@ fn refusal_counting(
                 Running::AfterEnding => "",
                 Running::BeforeEnding { .. } => {
                     "AND id NOT IN (SELECT process_id FROM python_kernels WHERE session_id = ?1)
+                     AND id NOT IN (SELECT process_id FROM browser_runs WHERE session_id = ?1)
                      AND (task_id IS NULL OR task_id NOT IN
                           (SELECT task_id FROM program_tasks WHERE session_id = ?1))"
                 }
@@ -1229,6 +1230,17 @@ fn remove_records(tx: &Connection, plan: &Plan, removed: &mut DeletedRecords) ->
     removed.kernels = delete(
         "DELETE FROM python_kernels WHERE id IN (SELECT value FROM json_each(?1))",
         &plan.kernels,
+    )?;
+    delete(
+        "DELETE FROM page_checks WHERE browser_id IN
+             (SELECT id FROM browser_runs
+              WHERE process_id IN (SELECT value FROM json_each(?1)))",
+        &plan.processes,
+    )?;
+    // Its browsers' runs, each of which names a process of its.
+    delete(
+        "DELETE FROM browser_runs WHERE process_id IN (SELECT value FROM json_each(?1))",
+        &plan.processes,
     )?;
     // Children's results, messages, and the views and change sets they
     // worked in. A verdict's evidence first, which names it, its operation
