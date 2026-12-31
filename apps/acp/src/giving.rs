@@ -315,7 +315,8 @@ impl<'a> PasswordAsked<'a> {
         let address = page.address()?;
         let id = format!("password_{}", oath_core::ids::ArtifactId::generate());
         let message = format!(
-            "{called} has a password. Type it on a page of this computer's: it goes to oath here              and is kept nowhere."
+            "{called} has a password. Type it on a page of this computer's: it goes to oath here \
+             and is kept nowhere."
         );
         Ok(Self {
             page,
@@ -450,8 +451,10 @@ mod tests {
             if self.types.is_empty() {
                 return;
             }
+            let (_, word) = crate::page::tests::opened(address).await;
             for typed in &self.types {
-                crate::page::tests::asked(address, "POST", &format!("password={typed}")).await;
+                crate::page::tests::asked(address, "POST", &word, &format!("password={typed}"))
+                    .await;
             }
             std::future::pending::<()>().await;
         }

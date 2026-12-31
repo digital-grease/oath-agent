@@ -22,6 +22,7 @@ mod daemon_routing;
 mod daemon_turn_failures;
 mod detach_attach;
 mod doctor;
+mod editor_protocol;
 mod editor_undo;
 mod egress_forwarder;
 mod eval_commands;

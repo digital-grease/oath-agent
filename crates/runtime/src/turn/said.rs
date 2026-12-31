@@ -59,13 +59,15 @@ impl TurnRunner<'_> {
             event_type: oath_core::event::EventType::new(event_type).ok(),
             ..oath_store::EventQuery::for_session(handle.session_id)
         };
-        let (Ok(said), Ok(heard)) = (
+        let (Ok(said), Ok(heard), Ok(unsaid)) = (
             self.events.read(&of("turn.message.received")),
             self.events.read(&of("turn.message.heard")),
+            self.events.read(&of("turn.message.withdrawn")),
         ) else {
             return false;
         };
-        let heard = crate::session::heard_in(&heard);
+        let mut heard = crate::session::heard_in(&heard);
+        heard.extend(crate::session::taken_back_unheard(&unsaid));
         said.iter().any(|event| {
             matches!(&event.payload, DomainEvent::TurnMessageReceived(said)
                 if said.turn_id == turn_id && said.now)
@@ -128,27 +130,27 @@ impl TurnRunner<'_> {
         progress: &mut TurnProgress,
         budget: &mut TurnBudget,
     ) -> Result<(), StopReason> {
-        if !self.is_spoken_to(turn_id) {
-            return Ok(());
-        }
-        let all = self
-            .events
-            .read(&oath_store::EventQuery::for_session(handle.session_id))?;
-        let heard = crate::session::heard_in(&all);
         let after = progress.last_answer;
-        let new: Vec<Said> = crate::session::said_to(&all, turn_id)
-            .filter(|(id, _)| !heard.contains(id))
-            .map(|(event, message)| Said {
-                event,
-                message: message.clone(),
-                after,
-            })
-            .collect();
-        if new.is_empty() {
-            return Ok(());
-        }
-        progress.last_event = self
-            .commit(
+        let new = loop {
+            if !self.is_spoken_to(turn_id) {
+                return Ok(());
+            }
+            let all = self
+                .events
+                .read(&oath_store::EventQuery::for_session(handle.session_id))?;
+            let heard = crate::session::heard_in(&all);
+            let new: Vec<Said> = crate::session::said_to(&all, turn_id)
+                .filter(|(id, _)| !heard.contains(id))
+                .map(|(event, message)| Said {
+                    event,
+                    message: message.clone(),
+                    after,
+                })
+                .collect();
+            if new.is_empty() {
+                return Ok(());
+            }
+            let given = self.commit(
                 NewEvent::builder(
                     StreamRef::turn(turn_id),
                     self.clock.now(),
@@ -166,10 +168,19 @@ impl TurnRunner<'_> {
                 .caused_by(progress.last_event),
                 vec![StateMutation::HearInTurn {
                     turn_id,
-                    messages: u32::try_from(new.len()).unwrap_or(u32::MAX),
+                    messages: new.iter().map(|said| said.event).collect(),
                 }],
-            )?
-            .id;
+            );
+            match given {
+                Ok(given) => {
+                    progress.last_event = given.id;
+                    break new;
+                }
+                // One was taken back since they were read: they are read again.
+                Err(crate::error::RuntimeError::Store(oath_store::StoreError::TakenBack(_))) => {}
+                Err(error) => return Err(error.into()),
+            }
+        };
         // Its files are looked at as those of the message that began the turn are.
         let files: Vec<_> = new
             .iter()

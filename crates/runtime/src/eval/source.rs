@@ -198,6 +198,7 @@ impl ReadOnlyStore {
             .into_iter()
             .filter(|e| e.global_seq <= high_water)
             .collect();
+        let events = crate::session::as_it_stands(events);
 
         let reader = self.db.reader()?;
         let mut manifests: BTreeMap<ContextManifestId, ContextManifest> = BTreeMap::new();

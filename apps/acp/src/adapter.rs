@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 
-use oath_core::ids::{ApprovalRequestId, ArtifactId, SessionId};
+use oath_core::ids::{ApprovalRequestId, ArtifactId, SessionId, TurnId};
 use oath_protocol::client::{Client, ClientError, EventStream};
 use oath_protocol::command::{
     ApprovalPresentParams, ApprovalResolveParams, ArtifactGetParams, EditorServer, ModelListParams,
@@ -134,9 +134,64 @@ pub(crate) struct Adapter {
     watched: std::sync::Mutex<Option<tokio::sync::watch::Sender<bool>>>,
 }
 
+/// Which of the editor's requests, for as long as it is not answered.
+pub(crate) type Ticket = u64;
+
+/// A request of the editor's that is not answered yet.
+#[derive(Debug)]
+struct Arrived {
+    /// How the editor names it.
+    id: Value,
+    /// What it is of a session, for what has to wait for what.
+    what: Arrival,
+    /// Whether its session knows of it, being a prompt: the next one's words come after.
+    is_known: bool,
+    /// Whether it opens its session, which was not open as its turn came.
+    opened: bool,
+    /// The session it is of.
+    session: Option<SessionId>,
+    /// Told once the editor cancels it.
+    cancelled: tokio::sync::watch::Sender<bool>,
+}
+
+/// A request of the editor's until it is answered, however that comes about.
+pub(crate) struct UntilAnswered(Arc<Adapter>, Ticket);
+
+impl Drop for UntilAnswered {
+    fn drop(&mut self) {
+        self.0.state().arrived.remove(&self.1);
+    }
+}
+
+/// What a request of the editor's is, for the order requests are taken in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Arrival {
+    /// `session/prompt`.
+    Prompt,
+    /// One that opens a session there is, or sets an option of it.
+    Settles { opens: bool },
+    /// `session/close` or `session/delete`.
+    Close,
+    /// Any other.
+    Other,
+}
+
+/// What a cancel of the editor's is of.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Meant {
+    /// Whatever is at work in a session.
+    Session(SessionId),
+    /// One prompt of a session's.
+    Prompt(SessionId, Ticket),
+}
+
 #[derive(Debug, Default)]
 struct State {
     initialized: bool,
+    /// The editor's requests that are not answered yet.
+    arrived: HashMap<Ticket, Arrived>,
+    /// How many requests came before.
+    tickets: Ticket,
     /// What this adapter calls itself to the host.
     client_name: Option<String>,
     /// Whether the editor shows a `notice`.
@@ -164,8 +219,8 @@ impl Adapter {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Answer the editor's request.
-    pub(crate) async fn request(self: &Arc<Self>, method: &str, params: Value) -> Reply {
+    /// Do what the editor's request `ticket` asks.
+    async fn request(self: &Arc<Self>, ticket: Ticket, method: &str, params: Value) -> Reply {
         if method != "initialize" && !self.state().initialized {
             return Reply::error(RpcError::new(
                 code::INVALID_REQUEST,
@@ -175,13 +230,16 @@ impl Adapter {
         let answered = match method {
             "initialize" => self.initialize(params),
             "session/new" => self.new_session(params).await,
-            "session/load" => self.reopen(params, true).await,
-            "session/resume" => self.reopen(params, false).await,
+            "session/load" => self.reopen(ticket, params, true).await,
+            "session/resume" => self.reopen(ticket, params, false).await,
             "session/list" => self.list(params).await,
-            "session/prompt" => self.prompt(params).await.map(|reason| Reply::of(&reason)),
-            "session/close" => self.close(params).await,
-            "session/delete" => self.delete(params).await,
-            "session/set_config_option" => self.set_config_option(params).await,
+            "session/prompt" => self
+                .prompt(ticket, params)
+                .await
+                .map(|reason| Reply::of(&reason)),
+            "session/close" => self.close(ticket, params).await,
+            "session/delete" => self.delete(ticket, params).await,
+            "session/set_config_option" => self.set_config_option(ticket, params).await,
             // No method is offered in `authMethods`, so none is answered:
             // the person is the operating system's user.
             _ => Err(RpcError::new(
@@ -192,17 +250,184 @@ impl Adapter {
         answered.unwrap_or_else(Reply::error)
     }
 
-    /// Heed the editor's notification.
-    pub(crate) async fn notified(self: &Arc<Self>, method: &str, params: Value) {
-        if method == "session/cancel"
-            && let Ok(request) = parse::<SessionRequest>(params)
-            && let Ok(session_id) = session_id(&request.session_id)
-        {
-            self.cancel(session_id).await;
+    /// Take note of the editor's request `id` as it is read, before any after it: a prompt a
+    /// cancel may be of, a close what comes after it waits behind.
+    pub(crate) fn arrives(&self, id: &Value, method: &str, params: &Value) -> Ticket {
+        let session = (params.get("sessionId").and_then(Value::as_str))
+            .and_then(|session| session.parse::<SessionId>().ok());
+        let mut state = self.state();
+        state.tickets += 1;
+        let ticket = state.tickets;
+        state.arrived.insert(
+            ticket,
+            Arrived {
+                id: id.clone(),
+                what: match method {
+                    "session/prompt" => Arrival::Prompt,
+                    "session/load" | "session/resume" => Arrival::Settles { opens: true },
+                    "session/set_config_option" => Arrival::Settles { opens: false },
+                    "session/close" | "session/delete" => Arrival::Close,
+                    _ => Arrival::Other,
+                },
+                is_known: false,
+                opened: false,
+                session,
+                cancelled: tokio::sync::watch::Sender::new(false),
+            },
+        );
+        ticket
+    }
+
+    /// Mark what the editor's notification cancels, as it is read; what of it is then to be done,
+    /// if anything is.
+    pub(crate) fn marks(&self, method: &str, params: &Value) -> Option<Meant> {
+        let mut state = self.state();
+        match method {
+            "session/cancel" => {
+                let session = params.get("sessionId")?.as_str()?.parse().ok()?;
+                for arrived in state.arrived.values() {
+                    if arrived.what == Arrival::Prompt && arrived.session == Some(session) {
+                        arrived.cancelled.send_replace(true);
+                    }
+                }
+                // Its prompts already going, and nothing of the session's begins until the host
+                // has answered this.
+                let going = state.sessions.get_mut(&session)?;
+                going.cancelling += 1;
+                going.is_to_stop();
+                for prompt in going.prompt.iter_mut().chain(&mut going.beside) {
+                    prompt.cancelled = true;
+                }
+                Some(Meant::Session(session))
+            }
+            "$/cancel_request" => {
+                let id = params.get("requestId")?;
+                let (ticket, arrived) = state
+                    .arrived
+                    .iter()
+                    .find(|(_, arrived)| arrived.id == *id)
+                    .map(|(ticket, arrived)| (*ticket, arrived))?;
+                arrived.cancelled.send_replace(true);
+                // Any other ends as it would, and is answered as cancelled.
+                let session = arrived
+                    .session
+                    .filter(|_| arrived.what == Arrival::Prompt)?;
+                let going = state.sessions.get_mut(&session)?;
+                going.cancelling += 1;
+                going.is_to_stop_for(ticket);
+                if let Some(prompt) = going.prompt_named(ticket) {
+                    prompt.cancelled = true;
+                }
+                Some(Meant::Prompt(session, ticket))
+            }
+            // Anything else is ignored, as ACP has a receiver ignore what it does not know.
+            _ => None,
         }
-        // Anything else, `$/cancel_request` included, is ignored: every
-        // request this adapter answers ends by itself or by the session's
-        // cancel, and ACP lets a receiver ignore what it does not heed.
+    }
+
+    /// Whether the editor cancelled the request `ticket`.
+    fn is_cancelled(&self, ticket: Ticket) -> bool {
+        (self.state().arrived.get(&ticket)).is_some_and(|arrived| *arrived.cancelled.borrow())
+    }
+
+    /// Wait until the editor cancels the request `ticket`.
+    async fn until_cancelled(&self, ticket: Ticket) {
+        let told = (self.state().arrived.get(&ticket)).map(|arrived| arrived.cancelled.subscribe());
+        if let Some(mut told) = told
+            && told.wait_for(|cancelled| *cancelled).await.is_ok()
+        {
+            return;
+        }
+        // It is over, and no one is left to cancel it.
+        std::future::pending().await
+    }
+
+    /// Answer the editor's request `ticket`: one it cancelled as cancelled, whatever it came to. It
+    /// is here until what [`Self::until_answered`] gave is let go of.
+    pub(crate) async fn answer(
+        self: &Arc<Self>,
+        ticket: Ticket,
+        method: &str,
+        params: Value,
+    ) -> Reply {
+        let mut reply = self.request(ticket, method, params).await;
+        let cancelled = self.is_cancelled(ticket);
+        // One it opened that was not open is not left open where it is told that it is not.
+        let opened = (self.state().arrived.get(&ticket))
+            .filter(|arrived| arrived.opened)
+            .and_then(|arrived| arrived.session);
+        if let Some(session_id) = opened.filter(|_| cancelled || reply.result.is_err())
+            && self.state().sessions.contains_key(&session_id)
+            && let Ok(client) = self.host(None).await
+        {
+            self.forget(&client, session_id).await;
+        }
+        if !cancelled {
+            return reply;
+        }
+        if method == "session/prompt" {
+            return Reply::of(&PromptResponse {
+                stop_reason: StopReason::Cancelled,
+            });
+        }
+        // A session opened meanwhile is let go of: the editor was never told of it.
+        if let (true, Some((session_id, _))) = (method == "session/new", reply.then.take()) {
+            self.let_go_of_new(session_id).await;
+        }
+        reply.result = Err(RpcError::cancelled("the request was cancelled"));
+        reply.then = None;
+        reply
+    }
+
+    /// What holds the editor's request `ticket` as not yet answered: let go of, what waits for it
+    /// goes on.
+    pub(crate) fn until_answered(self: &Arc<Self>, ticket: Ticket) -> UntilAnswered {
+        UntilAnswered(Arc::clone(self), ticket)
+    }
+
+    /// Wait until no request that came before `ticket` for `session_id` is one that `blocks`, at
+    /// most `most`.
+    ///
+    /// # Errors
+    ///
+    /// Where the editor cancels the request meanwhile: nothing of it is to be done.
+    async fn after(
+        &self,
+        ticket: Ticket,
+        session_id: SessionId,
+        most: std::time::Duration,
+        blocks: impl Fn(&Arrived) -> bool,
+    ) -> Result<(), RpcError> {
+        let began = std::time::Instant::now();
+        while began.elapsed() < most
+            && (self.state().arrived.iter()).any(|(before, arrived)| {
+                *before < ticket && arrived.session == Some(session_id) && blocks(arrived)
+            })
+        {
+            if self.is_cancelled(ticket) {
+                return Err(RpcError::cancelled("the request was cancelled"));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        Ok(())
+    }
+
+    /// The session of the prompt `ticket` knows of it: the next may come.
+    fn is_known_of(&self, ticket: Ticket) {
+        if let Some(arrived) = self.state().arrived.get_mut(&ticket) {
+            arrived.is_known = true;
+        }
+    }
+
+    /// Let go of a session whose opening was cancelled: nothing was said in it, so it is put
+    /// where nobody is shown it.
+    async fn let_go_of_new(self: &Arc<Self>, session_id: SessionId) {
+        if let Ok(client) = self.host(None).await {
+            self.forget(&client, session_id).await;
+            let _ = client
+                .call(Request::SessionArchive(SessionArchiveParams { session_id }))
+                .await;
+        }
     }
 
     /// After an answer is sent: tell the person what they should know about
@@ -211,12 +436,49 @@ impl Adapter {
         let Some((session_id, notices)) = reply.then else {
             return;
         };
+        self.is_known(session_id).await;
         for notice in notices {
             self.tell(session_id, notice).await;
         }
         if let Ok(client) = self.host(None).await {
             self.offer_commands(&client, session_id).await;
             self.present_waiting(&client, session_id).await;
+        }
+    }
+
+    /// The editor knows `session_id` from here on: show it what came of it meanwhile, in order.
+    async fn is_known(self: &Arc<Self>, session_id: SessionId) {
+        loop {
+            let untold = {
+                let mut state = self.state();
+                let Some(session) = state.sessions.get_mut(&session_id) else {
+                    return;
+                };
+                match &mut session.untold {
+                    None => return,
+                    Some(untold) if untold.is_empty() => {
+                        session.untold = None;
+                        return;
+                    }
+                    Some(untold) => std::mem::take(untold),
+                }
+            };
+            let client = self.host(None).await.ok();
+            for effect in untold {
+                match (&client, effect) {
+                    (Some(client), effect) => self.apply(client, session_id, effect).await,
+                    // With no host there what needs one is let go of: questions are put to the
+                    // editor once one is again.
+                    (None, Effect::Update(update)) => self.update(session_id, update).await,
+                    (None, Effect::Over(prompt, ending)) => prompt.ends(ending),
+                    (None, _) => {}
+                }
+            }
+            if client.is_none()
+                && let Some(session) = self.state().sessions.get_mut(&session_id)
+            {
+                session.nothing_is_presented();
+            }
         }
     }
 
@@ -260,7 +522,9 @@ impl Adapter {
     // ---- initialize ---------------------------------------------------------
 
     fn initialize(&self, params: Value) -> Result<Reply, RpcError> {
-        let request: InitializeRequest = parse(params)?;
+        let request: InitializeRequest = parse(by_this_versions_names(params))?;
+        // One whose newest is the next shows a notice without saying so.
+        let is_newer = request.protocol_version > u64::from(PROTOCOL_VERSION);
         {
             let mut state = self.state();
             state.initialized = true;
@@ -269,15 +533,15 @@ impl Adapter {
                 .client_capabilities
                 .elicitation
                 .is_some_and(|ways| ways.url.is_some_and(|url| !url.is_null()));
-            state.notices = request
-                .client_capabilities
-                .session
-                .is_some_and(|session| session.notices.is_some());
+            state.notices = is_newer
+                || request
+                    .client_capabilities
+                    .session
+                    .is_some_and(|session| session.notices.is_some());
         }
         // The editor asked for its newest; this is the one this adapter
         // speaks, whatever it asked for, and an editor that cannot speak it
         // closes the connection.
-        let _ = request.protocol_version;
         Ok(Reply::of(&InitializeResponse {
             protocol_version: PROTOCOL_VERSION,
             agent_capabilities: AgentCapabilities {
@@ -348,9 +612,28 @@ impl Adapter {
 
     /// `session/load`, which replays the session's history before it
     /// answers, or `session/resume`, which does not.
-    async fn reopen(self: &Arc<Self>, params: Value, load: bool) -> Result<Reply, RpcError> {
+    async fn reopen(
+        self: &Arc<Self>,
+        ticket: Ticket,
+        params: Value,
+        load: bool,
+    ) -> Result<Reply, RpcError> {
         let request: ReopenSessionRequest = parse(params)?;
         let session_id = session_id(&request.session_id)?;
+        self.after(ticket, session_id, ANY_TIME, |before| {
+            matches!(
+                before.what,
+                Arrival::Close | Arrival::Settles { opens: true }
+            )
+        })
+        .await?;
+        {
+            let mut state = self.state();
+            let was_open = state.sessions.contains_key(&session_id);
+            if let Some(arrived) = state.arrived.get_mut(&ticket) {
+                arrived.opened = !was_open;
+            }
+        }
         let cwd = folder(&request.cwd)?;
         let servers = request.mcp_servers.as_deref().map(servers).transpose()?;
         // A folder that is gone is no folder for a daemon to start in.
@@ -449,9 +732,15 @@ impl Adapter {
                 .or_insert_with(|| Session::new(session_id, cwd.clone()));
             session.cwd = cwd;
             if show && cursor == Some(EventCursor::BEGINNING) {
+                // Its replay is shown as it comes, before the load is answered, and holds what was
+                // to be told.
+                session.forget_untold();
+            }
+            if show && cursor == Some(EventCursor::BEGINNING) {
                 session.show_again();
             }
             session.replay = Some(Replay {
+                by: Arc::as_ptr(client) as usize,
                 show,
                 done: Some(done),
             });
@@ -607,40 +896,90 @@ impl Adapter {
         Ok(Reply::of(&ListSessionsResponse { sessions }))
     }
 
-    /// The editor's close: its work cancelled, as ACP asks, and the session
-    /// let go of here. The session itself goes on, to be loaded again; a
-    /// person ends one with `oath session close`.
-    async fn close(self: &Arc<Self>, params: Value) -> Result<Reply, RpcError> {
+    /// The editor's close: what is at work in the session stopped, whoever began it, as ACP asks,
+    /// each call shown to its end, and the session let go of here. The session itself goes on, to
+    /// be loaded again; a person ends one with `oath session close`. One not open here is closed.
+    async fn close(self: &Arc<Self>, ticket: Ticket, params: Value) -> Result<Reply, RpcError> {
         let request: SessionRequest = parse(params)?;
-        let session_id = session_id(&request.session_id)?;
+        let Ok(session_id) = session_id(&request.session_id) else {
+            return Ok(Reply::of(&json!({})));
+        };
+        // What opens it has opened it first.
+        self.after(ticket, session_id, ANY_TIME, |before| {
+            before.what == Arrival::Settles { opens: true }
+        })
+        .await?;
+        let (host, said) = {
+            let mut state = self.state();
+            for (before, arrived) in &state.arrived {
+                if *before < ticket
+                    && arrived.what == Arrival::Prompt
+                    && arrived.session == Some(session_id)
+                {
+                    arrived.cancelled.send_replace(true);
+                }
+            }
+            let Some(session) = state.sessions.get_mut(&session_id) else {
+                return Ok(Reply::of(&json!({})));
+            };
+            session.is_to_stop();
+            for prompt in session.prompt.iter_mut().chain(&mut session.beside) {
+                prompt.cancelled = true;
+            }
+            (session.host, session.take_back_all())
+        };
         let client = self.host(None).await?;
-        let (running, withdrawn, host) = {
+        // Whatever works there, whether or not it is known here: between two turns none is.
+        self.stop_on_host(&client, host, None).await;
+        self.take_back(&client, host, said).await;
+        let began = std::time::Instant::now();
+        let works = || {
+            let state = self.state();
+            let session = state.sessions.get(&session_id);
+            session.is_some_and(Session::works)
+        };
+        while works() && began.elapsed() < TO_CLOSE {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        if works() {
+            self.tell(
+                session_id,
+                Notice {
+                    severity: "warning",
+                    title: "What this session was doing has not stopped yet".to_owned(),
+                    description: Some(format!(
+                        "It was told to. `oath session show {}` says how it stands.",
+                        oath_core::ids::short_form(&session_id)
+                    )),
+                },
+            )
+            .await;
+        }
+        let (withdrawn, host, still_held) = {
             let mut state = self.state();
             let Some(mut session) = state.sessions.remove(&session_id) else {
-                return Err(RpcError::not_found(format!(
-                    "session {session_id} is not open here"
-                )));
+                return Ok(Reply::of(&json!({})));
             };
+            session.finish_all(&Ok(StopReason::Cancelled));
             let host = session.host;
-            let running = session.prompt.is_some();
-            session.finish_all(&Ok(crate::wire::StopReason::Cancelled));
-            let withdrawn: Vec<i64> = session
-                .asked
-                .values()
-                .filter_map(|asked| asked.request)
-                .collect();
-            (running, withdrawn, host)
+            let still_held = state.sessions.values().any(|other| other.host == host);
+            (session.requests(), host, still_held)
         };
-        if running {
-            self.cancel_on_host(&client, host).await;
-        }
         for request in withdrawn {
             self.withdraw(request).await;
         }
-        let _ = client
-            .call(Request::SessionDetach(SessionDetachParams {
-                session_id: host,
-            }))
+        if !still_held {
+            let _ = client
+                .call(Request::SessionDetach(SessionDetachParams {
+                    session_id: host,
+                }))
+                .await;
+        }
+        // Its prompts are answered first.
+        let _ = self
+            .after(ticket, session_id, TO_CLOSE, |before| {
+                before.what == Arrival::Prompt
+            })
             .await;
         Ok(Reply::of(&json!({})))
     }
@@ -655,11 +994,23 @@ impl Adapter {
     /// host as it is now: the fork an undo continued it in, and never the
     /// archived original; one whose continuation was deleted is refused,
     /// naming it.
-    async fn delete(self: &Arc<Self>, params: Value) -> Result<Reply, RpcError> {
+    async fn delete(self: &Arc<Self>, ticket: Ticket, params: Value) -> Result<Reply, RpcError> {
         let request: SessionRequest = parse(params.clone())?;
-        let session_id = session_id(&request.session_id)?;
+        // One there is not is deleted.
+        let Ok(session_id) = session_id(&request.session_id) else {
+            return Ok(Reply::of(&json!({})));
+        };
+        self.after(ticket, session_id, ANY_TIME, |before| {
+            before.what == Arrival::Settles { opens: true }
+        })
+        .await?;
         let client = self.host(None).await?;
-        let listed = listing(&client, session_id).await?;
+        let listed = match listing(&client, session_id).await {
+            Err(error) if error.code == code::RESOURCE_NOT_FOUND => {
+                return Ok(Reply::of(&json!({})));
+            }
+            listed => listed?,
+        };
         if let Some(deleted) = listed.continuation_deleted {
             return Err(deleted_continuation(session_id, deleted));
         }
@@ -667,7 +1018,7 @@ impl Adapter {
         let open = self.state().sessions.contains_key(&session_id);
         if open {
             self.continuation(&client, session_id).await?;
-            self.close(params).await?;
+            self.close(ticket, params).await?;
         }
         client
             .call(Request::SessionArchive(SessionArchiveParams {
@@ -678,9 +1029,17 @@ impl Adapter {
         Ok(Reply::of(&json!({})))
     }
 
-    async fn set_config_option(self: &Arc<Self>, params: Value) -> Result<Reply, RpcError> {
+    async fn set_config_option(
+        self: &Arc<Self>,
+        ticket: Ticket,
+        params: Value,
+    ) -> Result<Reply, RpcError> {
         let request: SetConfigOptionRequest = parse(params)?;
         let session_id = session_id(&request.session_id)?;
+        self.after(ticket, session_id, ANY_TIME, |before| {
+            matches!(before.what, Arrival::Close | Arrival::Settles { .. })
+        })
+        .await?;
         if request.config_id != MODEL_OPTION {
             return Err(RpcError::invalid_params(format!(
                 "there is no option `{}`",
@@ -793,9 +1152,21 @@ impl Adapter {
 
     // ---- prompts ----------------------------------------------------------------
 
-    async fn prompt(self: &Arc<Self>, params: Value) -> Result<PromptResponse, RpcError> {
+    async fn prompt(
+        self: &Arc<Self>,
+        ticket: Ticket,
+        params: Value,
+    ) -> Result<PromptResponse, RpcError> {
         let request: PromptRequest = parse(params)?;
         let session_id = session_id(&request.session_id)?;
+        // After what came first: a close, an opening or an option until it is answered, and a
+        // prompt until its session knows of it, so that words are said in the order they were sent.
+        self.after(ticket, session_id, ANY_TIME, |before| match before.what {
+            Arrival::Close | Arrival::Settles { .. } => true,
+            Arrival::Prompt => !before.is_known,
+            Arrival::Other => false,
+        })
+        .await?;
         let folder = self
             .state()
             .sessions
@@ -815,7 +1186,7 @@ impl Adapter {
         self.writable(session_id)?;
         // Undo and redo, the person's, never sent as their words.
         if let Some(command) = crate::undo::command(&text) {
-            return self.undo(session_id, command?).await;
+            return self.undo(ticket, session_id, command?).await;
         }
         // What the person tells an agent program at work, likewise.
         for name in ["/tell", "/programs"] {
@@ -827,6 +1198,7 @@ impl Adapter {
             if !rest.trim().is_empty() {
                 return Err(RpcError::invalid_params("/browser takes nothing after it"));
             }
+            self.is_known_of(ticket);
             return self.show_browser(session_id).await;
         }
         let (text, saying) = saying(&text)?;
@@ -843,9 +1215,11 @@ impl Adapter {
         self.refollow(&client, session_id).await?;
         let host = self.usable(session_id)?;
         let (done, ended) = oneshot::channel();
-        let serial;
+        let serial = ticket;
         {
             let mut state = self.state();
+            let cancelled =
+                (state.arrived.get(&ticket)).is_some_and(|arrived| *arrived.cancelled.borrow());
             let Some(session) = state.sessions.get_mut(&session_id) else {
                 return Err(not_open(session_id));
             };
@@ -856,7 +1230,13 @@ impl Adapter {
             }
             let mut prompt = Prompt::new(text.clone(), done);
             prompt.for_next = saying == Saying::Next;
-            serial = prompt.serial;
+            prompt.serial = ticket;
+            // Cancelled while it was read: nothing of it is sent.
+            if cancelled {
+                return Ok(PromptResponse {
+                    stop_reason: StopReason::Cancelled,
+                });
+            }
             // With a turn at work, or a prompt that is to start one, it is
             // said to that, or waits for it to end.
             if session.prompt.is_some() || session.at_work.is_some() {
@@ -865,6 +1245,7 @@ impl Adapter {
                 session.prompt = Some(prompt);
             }
         }
+        self.is_known_of(ticket);
         let me = Arc::clone(self);
         tokio::spawn(async move {
             // What the person gave is the host's before the words that go
@@ -897,6 +1278,7 @@ impl Adapter {
             {
                 return;
             }
+            me.after_cancelling(session_id).await;
             if me.cancelled(session_id, serial) {
                 me.finish(session_id, serial, Ok(StopReason::Cancelled));
                 return;
@@ -958,9 +1340,16 @@ impl Adapter {
                 Step::Wait => {}
                 Step::Say => match client.call(Request::SessionSay(said.clone())).await {
                     Ok(Response::SessionSay(result)) if result.said_to != SaidTo::Nobody => {
-                        if let Some(session) = self.state().sessions.get_mut(&session_id) {
-                            session.said_to_turn(serial, result.cursor);
-                        }
+                        let taken_back = {
+                            let mut state = self.state();
+                            state
+                                .sessions
+                                .get_mut(&session_id)
+                                .map_or(result.cursor, |session| {
+                                    session.said_to_turn(serial, result.cursor)
+                                })
+                        };
+                        self.take_back(client, host, taken_back).await;
                         return false;
                     }
                     // The turn has not started yet, or has just ended.
@@ -1008,35 +1397,99 @@ impl Adapter {
             .is_none_or(|prompt| prompt.cancelled)
     }
 
-    /// The editor cancelled a session's prompt.
-    async fn cancel(self: &Arc<Self>, session_id: SessionId) {
-        let running = {
-            let mut state = self.state();
-            state.sessions.get_mut(&session_id).is_some_and(|session| {
-                let mut running = false;
-                for prompt in session.prompt.iter_mut().chain(&mut session.beside) {
-                    prompt.cancelled = true;
-                    running = true;
+    /// Do what a cancel of the editor's, already marked, asks of the host.
+    pub(crate) async fn cancel(self: &Arc<Self>, meant: Meant) {
+        let session_id = match meant {
+            Meant::Session(session_id) => {
+                let going = {
+                    let mut state = self.state();
+                    state.sessions.get_mut(&session_id).map(|session| {
+                        let turn = (session.prompt.as_ref())
+                            .and_then(|prompt| prompt.turn)
+                            .or(session.at_work);
+                        let works = session.works();
+                        (session.host, works.then_some(turn), session.take_back_all())
+                    })
+                };
+                if let Some((host, works, said)) = going
+                    && (works.is_some() || !said.is_empty())
+                    && let Ok(client) = self.host(None).await
+                {
+                    if let Some(turn) = works {
+                        self.stop_on_host(&client, host, turn).await;
+                    }
+                    self.take_back(&client, host, said).await;
                 }
-                // What was said to a turn that is over, and that none is to
-                // answer, ends now.
-                if session.at_work.is_none() {
-                    session.end_said();
+                session_id
+            }
+            Meant::Prompt(session_id, ticket) => {
+                // Its own turn, and no other: one it is still to begin is stopped as it does. One said
+                // to a turn at work, or that waits for one to end, is taken back alone.
+                let going = {
+                    let mut state = self.state();
+                    state.sessions.get_mut(&session_id).map(|session| {
+                        let its = (session.prompt.as_ref()).filter(|p| p.serial == ticket);
+                        let turn = its.and_then(|prompt| prompt.turn);
+                        (session.host, turn, session.take_back(ticket))
+                    })
+                };
+                if let Some((host, turn, said)) = going
+                    && (turn.is_some() || said.is_some())
+                    && let Ok(client) = self.host(None).await
+                {
+                    if turn.is_some() {
+                        self.stop_on_host(&client, host, turn).await;
+                    }
+                    self.take_back(&client, host, said).await;
                 }
-                running
-            })
+                session_id
+            }
         };
-        // The session its prompt went.
-        if running && let Ok(client) = self.host(None).await {
-            self.cancel_on_host(&client, self.host_of(session_id)).await;
+        if let Some(session) = self.state().sessions.get_mut(&session_id) {
+            session.cancelling = session.cancelling.saturating_sub(1);
         }
     }
 
-    async fn cancel_on_host(&self, client: &Client, session_id: SessionId) {
+    /// Wait until the host has answered each cancel of `session_id`'s that came first.
+    async fn after_cancelling(&self, session_id: SessionId) {
+        while (self.state().sessions.get(&session_id)).is_some_and(|session| session.cancelling > 0)
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Have the host take back what was said to turns of its session `host`, each of `said` by where
+    /// it is recorded: no turn answers it, and one that does is stopped.
+    async fn take_back(
+        &self,
+        client: &Client,
+        host: SessionId,
+        said: impl IntoIterator<Item = EventCursor>,
+    ) {
+        for message in said {
+            self.cancel_on_host(client, host, None, Some(message)).await;
+        }
+    }
+
+    /// Have the host stop what is at work in its `session_id`: `turn` where it is known, and none
+    /// begun since, or whatever works.
+    async fn stop_on_host(&self, client: &Client, session_id: SessionId, turn: Option<TurnId>) {
+        self.cancel_on_host(client, session_id, turn, None).await;
+    }
+
+    async fn cancel_on_host(
+        &self,
+        client: &Client,
+        session_id: SessionId,
+        turn: Option<TurnId>,
+        message: Option<EventCursor>,
+    ) {
         if let Err(error) = client
             .call(Request::SessionCancel(SessionCancelParams {
                 session_id,
                 reason: Some("cancelled in the editor".to_owned()),
+                turn_id: turn,
+                message,
             }))
             .await
         {
@@ -1105,11 +1558,18 @@ impl Adapter {
     /// The connection was lost: every prompt in flight ends in an error, as
     /// does any replay being waited for; the next request connects again.
     async fn lost(&self, client: &Arc<Client>) {
+        // What it was replaying comes no more, whichever connection is the one now.
+        let by = Arc::as_ptr(client) as usize;
+        for session in self.state().sessions.values_mut() {
+            session.replay.take_if(|replay| replay.by == by);
+        }
         {
             let mut held = self.host.lock().await;
-            if held.as_ref().is_some_and(|c| Arc::ptr_eq(c, client)) {
-                *held = None;
+            // One that was let go of already, or that another took the place of, ends nothing more.
+            if !held.as_ref().is_some_and(|c| Arc::ptr_eq(c, client)) {
+                return;
             }
+            *held = None;
         }
         let mut state = self.state();
         for session in state.sessions.values_mut() {
@@ -1117,9 +1577,7 @@ impl Adapter {
                 "the connection to the host was lost; the turn goes on there",
             )));
             session.replay = None;
-            for asked in session.asked.values_mut() {
-                asked.presenting = asked.request.is_some();
-            }
+            session.nothing_is_presented();
         }
     }
 
@@ -1143,7 +1601,15 @@ impl Adapter {
                 .sessions
                 .values_mut()
                 .filter(|session| session.host == host)
-                .map(|session| (session.id, session.observe(&frame)))
+                .filter_map(|session| {
+                    let effects = session.takes(&frame);
+                    // The editor is told of a session after the answer that opens it.
+                    if let Some(untold) = &mut session.untold {
+                        untold.extend(effects);
+                        return None;
+                    }
+                    Some((session.id, effects))
+                })
                 .collect()
         };
         for (session_id, effects) in effects {
@@ -1222,7 +1688,8 @@ impl Adapter {
                         mime_type,
                         size,
                         otherwise,
-                    } => match read_bytes(client, artifact, size).await {
+                    } => match read_bytes(client, artifact, size, translate::MAX_IMAGE_BYTES).await
+                    {
                         Some(bytes) => {
                             use base64::Engine as _;
                             vec![ToolCallContent::Content {
@@ -1256,10 +1723,38 @@ impl Adapter {
             Effect::Present(question) => self.present(client, session_id, question).await,
             Effect::PresentSignIn(ask) => self.present_sign_in(client, session_id, ask).await,
             Effect::Withdraw(request) => self.withdraw(request).await,
+            Effect::Over(prompt, ending) => prompt.ends(ending),
+            Effect::Stop(turn) => {
+                let host = self.host_of(session_id);
+                self.stop_on_host(client, host, Some(turn)).await;
+            }
+            Effect::Given { file, message_id } => {
+                let room = {
+                    let state = self.state();
+                    let session = state.sessions.get(&session_id);
+                    MOST_GIVEN.saturating_sub(session.map_or(0, |session| session.given_back))
+                };
+                let (content, size) = given(client, &file, room.min(LARGEST_GIVEN)).await;
+                if let Some(session) = self.state().sessions.get_mut(&session_id) {
+                    session.given_back += size;
+                }
+                self.update(
+                    session_id,
+                    SessionUpdate::UserMessageChunk {
+                        content,
+                        message_id: Some(message_id),
+                    },
+                )
+                .await;
+            }
         }
     }
 
+    /// Tell the editor `update` of a session it has open; nothing of one it has closed.
     async fn update(&self, session_id: SessionId, update: SessionUpdate) {
+        if !self.state().sessions.contains_key(&session_id) {
+            return;
+        }
         self.peer
             .notify(
                 "session/update",
@@ -1388,7 +1883,7 @@ impl Adapter {
         };
         let mut content = vec![ToolCallContent::text(ask.text())];
         content.extend(review);
-        let (_request, answer) = self
+        let (request, answer) = self
             .peer
             .request(
                 "session/request_permission",
@@ -1404,10 +1899,20 @@ impl Adapter {
                 }),
             )
             .await;
+        if let Some(asked) = (self.state().sessions.get_mut(&session_id))
+            .and_then(|session| session.instructions.get_mut(&ask.path))
+        {
+            asked.request = Some(request);
+        }
         let client = Arc::clone(client);
         let me = Arc::clone(self);
         tokio::spawn(async move {
             let answered = answer.await.ok().and_then(Result::ok);
+            if let Some(asked) = (me.state().sessions.get_mut(&session_id))
+                .and_then(|session| session.instructions.get_mut(&ask.path))
+            {
+                asked.request = None;
+            }
             me.instruction_answered(&client, session_id, ask, answered)
                 .await;
         });
@@ -1818,6 +2323,24 @@ impl Adapter {
         }
     }
 
+    /// Ask the editor `method`, for the prompt `ticket`: its answer, none where it gave an error or
+    /// the prompt was cancelled first, the question then taken back.
+    async fn asked_until_cancelled(
+        &self,
+        ticket: Ticket,
+        method: &str,
+        params: Value,
+    ) -> Option<Value> {
+        let (request, answer) = self.peer.request(method, params).await;
+        tokio::select! {
+            answer = answer => answer.ok().and_then(Result::ok),
+            () = self.until_cancelled(ticket) => {
+                self.withdraw(request).await;
+                None
+            }
+        }
+    }
+
     async fn withdraw(&self, request: i64) {
         self.peer
             .notify("$/cancel_request", json!({ "requestId": request }))
@@ -1935,6 +2458,7 @@ impl Adapter {
     /// when the command does.
     async fn undo(
         self: &Arc<Self>,
+        ticket: Ticket,
         session_id: SessionId,
         command: crate::undo::Command,
     ) -> Result<PromptResponse, RpcError> {
@@ -1954,7 +2478,10 @@ impl Adapter {
             }
             session.undoing = true;
         }
-        let asked = self.undo_in(&client, session_id, host, command).await;
+        self.is_known_of(ticket);
+        let asked = self
+            .undo_in(&client, ticket, session_id, host, command)
+            .await;
         if let Some(session) = self.state().sessions.get_mut(&session_id) {
             session.undoing = false;
         }
@@ -2080,6 +2607,7 @@ impl Adapter {
     async fn undo_in(
         self: &Arc<Self>,
         client: &Arc<Client>,
+        ticket: Ticket,
         session_id: SessionId,
         host: SessionId,
         command: crate::undo::Command,
@@ -2170,28 +2698,21 @@ impl Adapter {
             }),
         )
         .await;
-        let (_request, answer) = self
-            .peer
-            .request(
-                "session/request_permission",
-                to_value(&RequestPermission {
-                    session_id: session_id.to_string(),
-                    tool_call: PermissionToolCall {
-                        tool_call_id: tool_call_id.clone(),
-                        title,
-                        status: ToolCallStatus::Pending,
-                        content: crate::undo::plan_content(&plan, &cwd),
-                    },
-                    options: crate::undo::options(),
-                }),
-            )
-            .await;
-        // "Restore" alone makes it; "Cancel", a cancelled request and an
-        // option not offered restore nothing.
-        let chosen = answer
+        let request = to_value(&RequestPermission {
+            session_id: session_id.to_string(),
+            tool_call: PermissionToolCall {
+                tool_call_id: tool_call_id.clone(),
+                title,
+                status: ToolCallStatus::Pending,
+                content: crate::undo::plan_content(&plan, &cwd),
+            },
+            options: crate::undo::options(),
+        });
+        // "Restore" alone makes it; "Cancel", a cancelled request, a cancelled
+        // prompt and an option not offered restore nothing.
+        let chosen = self
+            .asked_until_cancelled(ticket, "session/request_permission", request)
             .await
-            .ok()
-            .and_then(Result::ok)
             .and_then(|value| serde_json::from_value::<PermissionResponse>(value).ok())
             .and_then(|response| match response.outcome {
                 crate::wire::PermissionOutcome::Selected { option_id } => Some(option_id),
@@ -2299,12 +2820,69 @@ async fn pump(me: Weak<Adapter>, client: Arc<Client>, mut events: EventStream) {
     }
 }
 
+/// The largest file a person gave that a load gives back whole, in bytes. **Provisional**: a
+/// photograph or a long document; one larger is named.
+const LARGEST_GIVEN: u64 = 8 * 1024 * 1024;
+
+/// The most bytes of such files one load gives back, in all: past it they are named. **Provisional**.
+const MOST_GIVEN: u64 = 64 * 1024 * 1024;
+
+/// A file the person gave with a message, as they gave it, and how many bytes that is: a picture and a
+/// recording as such, any other whole. One larger than `most`, or that had a password, which it is
+/// kept without, by its name.
+async fn given(client: &Client, file: &session::GivenFile, most: u64) -> (ContentBlock, u64) {
+    use base64::Engine as _;
+    let name = oath_core::text::reveal(&file.name).into_owned();
+    let named = || (ContentBlock::text(format!("\n\n(with {name})")), 0);
+    if file.was_locked {
+        return named();
+    }
+    let size = match client
+        .call(Request::ArtifactGet(ArtifactGetParams {
+            artifact_id: file.artifact_id,
+            line_range: None,
+            byte_range: Some(oath_protocol::command::ByteRange {
+                offset: 0,
+                length: 1,
+            }),
+        }))
+        .await
+    {
+        Ok(Response::ArtifactGet(got)) => got.artifact.size,
+        _ => return named(),
+    };
+    let Some(bytes) = read_bytes(client, file.artifact_id, size, most).await else {
+        return named();
+    };
+    let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+    let mime_type = file.media_type.clone();
+    let content = if translate::IMAGE_TYPES.contains(&mime_type.as_str()) {
+        ContentBlock::Image { data, mime_type }
+    } else if mime_type.starts_with("audio/") {
+        ContentBlock::Audio { data, mime_type }
+    } else {
+        ContentBlock::Resource {
+            resource: crate::wire::EmbeddedBlob {
+                uri: format!("artifact://{}/{name}", file.artifact_id),
+                mime_type: (!mime_type.is_empty()).then_some(mime_type),
+                blob: data,
+            },
+        }
+    };
+    (content, size)
+}
+
 /// The `size` bytes of an artifact, read in `artifact.get`'s byte slices;
 /// `None` when they cannot all be read, or the artifact holds other than
-/// `size` bytes, or more than an image shown inline may.
-async fn read_bytes(client: &Client, artifact: ArtifactId, size: u64) -> Option<Vec<u8>> {
+/// `size` bytes, or more than `most`.
+async fn read_bytes(
+    client: &Client,
+    artifact: ArtifactId,
+    size: u64,
+    most: u64,
+) -> Option<Vec<u8>> {
     use base64::Engine as _;
-    if size > translate::MAX_IMAGE_BYTES {
+    if size > most {
         return None;
     }
     let mut bytes = Vec::new();
@@ -2442,6 +3020,13 @@ pub(crate) enum Saying {
     Next,
 }
 
+/// As long as it takes: what is waited for ends by itself.
+const ANY_TIME: std::time::Duration = std::time::Duration::MAX;
+
+/// How long what a session is doing is waited for to stop as its editor closes it. **Provisional**:
+/// a command is ended within five.
+const TO_CLOSE: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// How often a prompt that waits for a turn to end, or to start, looks whether
 /// it has. **Provisional**: nobody notices so short a wait, and it is a look at
 /// this process's own state.
@@ -2484,30 +3069,23 @@ impl crate::giving::Asks for Asking {
             name: name.to_owned(),
             kind,
         };
-        let (_, answer) = self
+        let request = to_value(&RequestPermission {
+            session_id: self.session_id.to_string(),
+            tool_call: PermissionToolCall {
+                tool_call_id: tool_call_id.clone(),
+                title,
+                status: ToolCallStatus::Pending,
+                content,
+            },
+            options: vec![
+                option(GIVE, "Give it", PermissionOptionKind::AllowOnce),
+                option("leave", "Do not send it", PermissionOptionKind::RejectOnce),
+            ],
+        });
+        let gives = self
             .adapter
-            .peer
-            .request(
-                "session/request_permission",
-                to_value(&RequestPermission {
-                    session_id: self.session_id.to_string(),
-                    tool_call: PermissionToolCall {
-                        tool_call_id: tool_call_id.clone(),
-                        title,
-                        status: ToolCallStatus::Pending,
-                        content,
-                    },
-                    options: vec![
-                        option(GIVE, "Give it", PermissionOptionKind::AllowOnce),
-                        option("leave", "Do not send it", PermissionOptionKind::RejectOnce),
-                    ],
-                }),
-            )
-            .await;
-        let gives = answer
+            .asked_until_cancelled(self.serial, "session/request_permission", request)
             .await
-            .ok()
-            .and_then(Result::ok)
             .and_then(|value| serde_json::from_value::<PermissionResponse>(value).ok())
             .is_some_and(|response| {
                 matches!(
@@ -2537,29 +3115,22 @@ impl crate::giving::Asks for Asking {
     }
 
     async fn declines_page(&self, id: &str, address: &str, message: &str) {
-        let (_, answer) = self
+        let page = json!({
+            "sessionId": self.session_id,
+            "mode": "url",
+            "elicitationId": id,
+            "url": address,
+            "message": message,
+        });
+        let agreed = self
             .adapter
-            .peer
-            .request(
-                "elicitation/create",
-                json!({
-                    "sessionId": self.session_id,
-                    "mode": "url",
-                    "elicitationId": id,
-                    "url": address,
-                    "message": message,
-                }),
-            )
-            .await;
-        let agreed = answer
+            .asked_until_cancelled(self.serial, "elicitation/create", page)
             .await
-            .ok()
-            .and_then(Result::ok)
             .is_some_and(|said| said["action"] == "accept");
         // Agreeing is to open the page, not to have typed there: from then on only the
         // prompt's cancel ends the wait.
-        while agreed && !self.adapter.cancelled(self.session_id, self.serial) {
-            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        if agreed {
+            self.adapter.until_cancelled(self.serial).await;
         }
     }
 
@@ -2977,6 +3548,24 @@ fn listed_title(summary: &oath_protocol::dto::SessionSummary) -> Option<String> 
         mark(format!("waiting for you: {}", held_words(held)));
     }
     title
+}
+
+/// `initialize`'s parameters by the names this version has for them, where the editor wrote them by
+/// the next one's.
+fn by_this_versions_names(mut params: Value) -> Value {
+    if let Some(params) = params.as_object_mut() {
+        for (theirs, ours) in [
+            ("capabilities", "clientCapabilities"),
+            ("info", "clientInfo"),
+        ] {
+            if !params.contains_key(ours)
+                && let Some(said) = params.remove(theirs)
+            {
+                params.insert(ours.to_owned(), said);
+            }
+        }
+    }
+    params
 }
 
 fn folder(cwd: &str) -> Result<PathBuf, RpcError> {

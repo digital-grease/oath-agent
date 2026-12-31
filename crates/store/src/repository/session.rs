@@ -638,6 +638,8 @@ const TURN_COLUMNS: &str = "id, session_id, task_id, root_agent_id, status, trig
 ///
 /// Returns [`crate::StoreError::AlreadyExists`] if the turn is already recorded.
 pub(crate) fn insert_turn(tx: &Transaction<'_>, turn: &Turn) -> StoreResult<()> {
+    // What its person took back is answered by none, however close the two came.
+    refuse_taken_back(tx, turn.session_id, turn.trigger_event_id)?;
     let result = tx.execute(
         "INSERT INTO turns (id, session_id, task_id, root_agent_id, status, trigger_event_id,
                             started_at, completed_at, agent_id, intent, budget_id)
@@ -732,16 +734,92 @@ pub(crate) fn say_to_turn(tx: &Transaction<'_>, turn_id: TurnId) -> StoreResult<
     )?)
 }
 
+/// Refuse where `message` was taken back.
+fn refuse_taken_back(
+    tx: &Transaction<'_>,
+    session_id: SessionId,
+    message: EventId,
+) -> StoreResult<()> {
+    let taken_back = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM events
+                        WHERE session_id = ?1 AND type = 'turn.message.withdrawn'
+                          AND json_extract(payload, '$.message') = ?2)",
+        params![session_id.to_string(), message.to_string()],
+        |row| row.get::<_, bool>(0),
+    )?;
+    if taken_back {
+        return Err(StoreError::TakenBack(message));
+    }
+    Ok(())
+}
+
+/// The session `turn_id` is of.
+fn session_of(tx: &Transaction<'_>, turn_id: TurnId) -> StoreResult<SessionId> {
+    let session: Option<String> = tx
+        .query_row(
+            "SELECT session_id FROM turns WHERE id = ?1",
+            [turn_id.to_string()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let session = session.ok_or_else(|| StoreError::NotFound {
+        entity: TURN_ENTITY,
+        id: turn_id.to_string(),
+    })?;
+    id_from_sql(TURN_ENTITY, "session_id", &session)
+}
+
 /// Count `messages` said to a turn as given to its model.
+///
+/// # Errors
+///
+/// Returns [`StoreError::TakenBack`] where one of them was taken back since they were read, and
+/// nothing is counted.
 pub(crate) fn hear_in_turn(
     tx: &Transaction<'_>,
     turn_id: TurnId,
-    messages: u32,
+    messages: &[EventId],
 ) -> StoreResult<()> {
-    tx.execute(
-        "UPDATE turns SET unheard = unheard - ?1 WHERE id = ?2",
-        params![messages, turn_id.to_string()],
+    let session_id = session_of(tx, turn_id)?;
+    for message in messages {
+        refuse_taken_back(tx, session_id, *message)?;
+    }
+    let count = u32::try_from(messages.len()).unwrap_or(u32::MAX);
+    let changed = tx.execute(
+        "UPDATE turns SET unheard = unheard - ?1 WHERE id = ?2 AND unheard >= ?1",
+        params![count, turn_id.to_string()],
     )?;
+    if changed == 1 {
+        return Ok(());
+    }
+    Err(turn_refused(
+        tx,
+        turn_id,
+        "given more than was said to it and not heard",
+    )?)
+}
+
+/// Take back `message`, said to a turn: one its model was not given is counted no more.
+pub(crate) fn take_back(
+    tx: &Transaction<'_>,
+    turn_id: TurnId,
+    message: EventId,
+) -> StoreResult<()> {
+    let session_id = session_of(tx, turn_id)?;
+    let heard = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM events
+                        WHERE session_id = ?1 AND type = 'turn.message.heard'
+                          AND EXISTS (SELECT 1 FROM json_each(payload, '$.messages')
+                                      WHERE value = ?2))",
+        params![session_id.to_string(), message.to_string()],
+        |row| row.get::<_, bool>(0),
+    )?;
+    if !heard {
+        tx.execute(
+            "UPDATE turns SET unheard = unheard - 1 WHERE id = ?1 AND unheard > 0",
+            [turn_id.to_string()],
+        )?;
+    }
     Ok(())
 }
 

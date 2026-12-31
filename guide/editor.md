@@ -102,8 +102,15 @@ CodeCompanion.nvim, and any other ACP client, can run the same command,
   editor, with "once", "for the task" or "no". A standing answer is given
   in the shell or with `oath approval resolve`.
 - **Cancelling.** The editor's cancel ends the turn at once, a command it
-  was running included, and the prompt ends "cancelled". A turn that had
-  already ended says how it ended instead.
+  was running included, and the prompt ends "cancelled", as does an undo or a
+  file's password you were asked for.
+  One prompt cancelled alone, sent while your agent was at work and not read
+  yet, is taken back: your agent does not read it and goes on with the rest.
+- **Closing a session.** Closing its tab stops what is at work in it, also what
+  another client began, as the protocol asks of an agent. The session itself
+  stays: load it again to go on. Closing the editor stops nothing.
+- **A turn that stops at a limit** says which as its last message, and one
+  whose answer was cut off at its length ends "max tokens".
 - **Why a turn failed.** A failed turn's error says why, in the same words
   the shell prints, and its data holds each deployment the turn tried.
 - **Agent programs.** A task your agent gives an [agent

@@ -4740,6 +4740,51 @@ pub struct TurnEndingSummary {
     /// sign of life.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_last_alive_at: Option<Timestamp>,
+    /// For a turn that reached a bound, which. Additive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bound: Option<TurnBound>,
+}
+
+/// What a turn is bounded in, as the wire describes it: a deliberate copy, for the
+/// reason given on [`SessionState`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum TurnBound {
+    /// How many calls of a model it makes.
+    ModelCalls,
+    /// How many tools it calls.
+    ToolCalls,
+    /// How often it goes round with nothing of its task changed.
+    NoProgress,
+    /// How long it runs.
+    RunningTime,
+    /// What its models read.
+    InputTokens,
+    /// What they write.
+    OutputTokens,
+    /// What it costs.
+    Cost,
+    /// How often it sends to remote agents.
+    ExternalCalls,
+    /// One a newer host names.
+    #[serde(other)]
+    Other,
+}
+
+impl From<oath_core::session::TurnBound> for TurnBound {
+    fn from(bound: oath_core::session::TurnBound) -> Self {
+        use oath_core::session::TurnBound as B;
+        match bound {
+            B::ModelCalls => Self::ModelCalls,
+            B::ToolCalls => Self::ToolCalls,
+            B::NoProgress => Self::NoProgress,
+            B::RunningTime => Self::RunningTime,
+            B::InputTokens => Self::InputTokens,
+            B::OutputTokens => Self::OutputTokens,
+            B::Cost => Self::Cost,
+            B::ExternalCalls => Self::ExternalCalls,
+        }
+    }
 }
 
 impl From<&oath_core::session::TurnEnding> for TurnEndingSummary {
@@ -4752,6 +4797,7 @@ impl From<&oath_core::session::TurnEnding> for TurnEndingSummary {
                 .map(TurnAttemptSummary::from)
                 .collect(),
             host_last_alive_at: ending.host_last_alive_at,
+            bound: ending.bound.map(Into::into),
         }
     }
 }
@@ -5762,6 +5808,8 @@ pub struct Vocabularies {
     pub turn_state: TurnState,
     /// See [`TurnOutcome`].
     pub turn_outcome: TurnOutcome,
+    /// See [`TurnBound`].
+    pub turn_bound: TurnBound,
     /// See [`ReasoningEffort`].
     pub reasoning_effort: ReasoningEffort,
     /// See [`ReasoningSource`].

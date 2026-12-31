@@ -484,6 +484,9 @@ pub fn words(frame: &EventFrame) -> Option<String> {
                 .map(|said| format!("  {}", said.replace('\n', "\n  ")))
         }
         "turn.message.heard" => Some("  (your agent has read what you said)".to_owned()),
+        "turn.message.withdrawn" => {
+            Some("  (you took back what you said: your agent does not answer it)".to_owned())
+        }
         "session.user_message.received" | "turn.message.received" => {
             let said = text_of(frame, "content").map(|text| {
                 match oath_protocol::inference_words::given(frame) {

@@ -178,6 +178,7 @@ impl InProcessSessionRuntime {
                 ),
                 media_type: attached.media_type,
                 path: path.map(|path| path.to_string_lossy().into_owned()),
+                was_locked: false,
             }
         }));
         // Attributed to the turn that waits on it, when one does.

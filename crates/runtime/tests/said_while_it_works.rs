@@ -62,6 +62,19 @@ impl Room {
             .unwrap()
     }
 
+    /// Say `words` to the turn at work, and give where they are recorded.
+    async fn said_at(&self, words: &str) -> oath_core::event::GlobalSeq {
+        match self.say(words).await {
+            Said::ToTurn { at, .. } => at,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn take_back(&self, at: oath_core::event::GlobalSeq) -> Option<oath_core::ids::TurnId> {
+        let rt = &self.live.rt;
+        rt.take_back(self.person, self.session, at).unwrap()
+    }
+
     /// What a proposal of its agent's would cite as the person's words.
     fn cites(&self) -> String {
         let latest = oath_store::repository::memory::latest_user_message(
@@ -374,6 +387,186 @@ async fn nothing_left_unanswered_is_forgotten_by_a_wait() {
     assert!(asked(&bodies[3]).contains("and its tests"));
     assert_eq!(room.prompt("thanks").await, LoopOutcome::TurnComplete);
     assert_eq!(room.live.bodies().len(), 5, "nothing is answered twice");
+}
+
+// What its person takes back before a turn is given it is given to none and stands in no
+// conversation, and what they said beside it is; taken back once a turn answers it, that turn is the
+// one to stop, unless it is at something else they said too.
+#[tokio::test]
+async fn words_taken_back_are_given_to_no_turn_and_answered_by_none() {
+    let room = Room::with(vec![
+        late(WIRE.tool_call()),
+        WIRE.text("the tests too"),
+        WIRE.text("hello"),
+    ])
+    .await;
+    let speak = async {
+        room.asked(1).await;
+        let docs = room.said_at("and its docs").await;
+        room.say("and its tests").await;
+        assert_eq!(room.take_back(docs), None);
+        assert_eq!(room.take_back(docs), None, "again it is nothing more");
+    };
+    let (outcome, ()) = tokio::join!(room.prompt("fix the parser"), speak);
+    assert_eq!(outcome, LoopOutcome::TurnComplete);
+    assert_eq!(room.prompt("thanks").await, LoopOutcome::TurnComplete);
+    let bodies = room.live.bodies();
+    assert_eq!(bodies.len(), 3, "none was begun for them");
+    for body in &bodies[1..] {
+        in_order(body, &["fix the parser", "and its tests"]);
+        assert!(!body.to_string().contains("and its docs"), "{body}");
+    }
+    let heard = room.events().into_iter().find_map(|event| match event {
+        DomainEvent::TurnMessageHeard(heard) => Some(heard.messages.len()),
+        _ => None,
+    });
+    assert_eq!(heard, Some(1));
+    let nowhere = oath_core::event::GlobalSeq::new(1);
+    let rt = &room.live.rt;
+    assert!(rt.take_back(room.person, room.session, nowhere).is_err());
+}
+
+// Taken back as a turn was about to record that its model has them, words are not given to it, and
+// what was said since is; the count of what it has not heard stays right.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn words_taken_back_as_they_are_heard_are_not_and_the_turn_goes_on() {
+    let replies = ["one", "two", "three"].map(|text| WIRE.text(text));
+    let first_reply = late(WIRE.tool_call());
+    let room = Room::with([first_reply].into_iter().chain(replies).collect()).await;
+    let room = std::sync::Arc::new(room);
+    let works = tokio::spawn({
+        let room = std::sync::Arc::clone(&room);
+        async move { room.prompt("fix the parser").await }
+    });
+    room.asked(1).await;
+    let docs = room.said_at("and its docs").await;
+    let (turn_id, message) = {
+        let events = oath_store::SqliteEventStore::from_writer(&room.live.writer);
+        let all = events.read(&oath_store::EventQuery::for_session(room.session));
+        (all.unwrap().iter())
+            .find_map(|event| match &event.payload {
+                DomainEvent::TurnMessageReceived(said) => Some((said.turn_id, event.id)),
+                _ => None,
+            })
+            .unwrap()
+    };
+    room.take_back(docs);
+    room.say("and its tests").await;
+    let heard = oath_core::event::NewEvent::builder(
+        oath_core::event::StreamRef::turn(turn_id),
+        oath_core::Clock::now(&*room.live.clock),
+        DomainEvent::TurnMessageHeard(oath_core::event::TurnMessageHeard {
+            turn_id,
+            messages: vec![message],
+            after: None,
+        }),
+    )
+    .session(room.session)
+    .turn(turn_id)
+    .build();
+    let hears = oath_store::StateMutation::HearInTurn {
+        turn_id,
+        messages: vec![message],
+    };
+    let refused = room.live.writer.commit(heard, vec![hears]).unwrap_err();
+    assert!(matches!(refused, oath_store::StoreError::TakenBack(of) if of == message));
+    room.say("and its changelog").await;
+    assert_eq!(works.await.unwrap(), LoopOutcome::TurnComplete);
+    let last = room.live.bodies().last().unwrap().clone();
+    in_order(&last, &["and its tests", "and its changelog"]);
+    assert!(!last.to_string().contains("and its docs"));
+}
+
+// What is asked to be remembered in words that are taken back is not, and in words that a turn was
+// given it is, once.
+#[tokio::test]
+async fn what_was_taken_back_is_not_remembered() {
+    let room = Room::with(vec![
+        late(WIRE.tool_call()),
+        WIRE.text("done"),
+        WIRE.text("with ada"),
+        WIRE.text("with ada, still"),
+    ])
+    .await;
+    let speak = async {
+        room.asked(1).await;
+        let zanzibar = "remember everywhere that the parser is deployed with zanzibar";
+        let at = room.said_at(zanzibar).await;
+        assert_eq!(room.take_back(at), None);
+        room.say("remember everywhere that the parser is owned by ada")
+            .await;
+    };
+    let (outcome, ()) = tokio::join!(room.prompt("fix the parser"), speak);
+    assert_eq!(outcome, LoopOutcome::TurnComplete);
+    for asked in ["who owns the parser?", "are you sure?"] {
+        assert_eq!(room.prompt(asked).await, LoopOutcome::TurnComplete);
+    }
+    for body in room.live.bodies() {
+        assert!(!body.to_string().contains("zanzibar"), "{body}");
+    }
+    let proposed = |event: &DomainEvent| matches!(event, DomainEvent::MemoryProposalCreated(_));
+    assert_eq!(
+        room.events().iter().filter(|event| proposed(event)).count(),
+        1
+    );
+}
+
+// Left over by a turn that ended without reading them, words that are taken back are passed over, and
+// those after them are answered; where a turn is at them already it is told which, and the rest is
+// answered once that has been stopped.
+#[tokio::test]
+async fn what_was_said_beside_words_taken_back_is_answered_all_the_same() {
+    let refused = || {
+        json!({ "id": "r", "object": "response", "status": "completed",
+                "output": [{ "type": "nobody_knows" }],
+                "usage": { "input_tokens": 1, "output_tokens": 1 } })
+    };
+    let asked = |body: &Value| {
+        let text = WIRE.user_input(body);
+        text[text.rfind("<current_user").unwrap()..].to_owned()
+    };
+    let room = Room::with(vec![late(refused()), WIRE.text("the tests too")]).await;
+    let speak = async {
+        room.asked(1).await;
+        let docs = room.said_at("and its docs").await;
+        room.say("and its tests").await;
+        room.take_back(docs);
+    };
+    let (outcome, ()) = tokio::join!(room.prompt("fix the parser"), speak);
+    assert_eq!(outcome, LoopOutcome::TurnComplete);
+    let bodies = room.live.bodies();
+    assert_eq!(bodies.len(), 2);
+    assert!(asked(&bodies[1]).contains("and its tests"));
+
+    let room = Room::with(vec![
+        late(refused()),
+        late(WIRE.text("never read")),
+        WIRE.text("the tests too"),
+        WIRE.text("the changelog too"),
+    ])
+    .await;
+    let cancellation = Cancellation::new();
+    let speak = async {
+        room.asked(1).await;
+        let docs = room.said_at("and its docs").await;
+        room.say("and its tests").await;
+        room.asked(2).await;
+        assert!(room.take_back(docs).is_some(), "a turn answers them");
+        cancellation.cancel();
+        // Said as that is being stopped, it is no more lost than what was said before.
+        let said = room.say("and its changelog").await;
+        assert!(matches!(said, Said::ToTurn { .. }), "{said:?}");
+    };
+    let prompted = room.stoppable("fix the parser", cancellation.clone());
+    let (outcome, ()) = tokio::join!(prompted, speak);
+    assert_eq!(outcome, LoopOutcome::Cancelled);
+    let rest = (room.live.rt).answer_the_rest(room.session, Cancellation::new());
+    let rest = rest.await.unwrap().expect("something was left");
+    assert_eq!(rest.outcome, LoopOutcome::TurnComplete);
+    let bodies = room.live.bodies();
+    assert_eq!(bodies.len(), 4);
+    assert!(asked(&bodies[2]).contains("and its tests"));
+    assert!(asked(&bodies[3]).contains("and its changelog"));
 }
 
 // What a turn heard before it waited stands in its place once it goes on, and is not said again.

@@ -152,6 +152,8 @@ pub struct Message {
     /// What it is once its agent has read it: words said to a turn at work,
     /// marked until then.
     pub(super) unread: Option<String>,
+    /// What these words are named by, for them to be told apart as they are taken back.
+    said: Option<String>,
     /// The file a tool call changed, and its first changed line, which
     /// `o` opens.
     pub change: Option<Change>,
@@ -356,6 +358,7 @@ impl Message {
             settled: false,
             thought: None,
             unread: None,
+            said: None,
             change: None,
             fold: None,
             mark: None,
@@ -1330,12 +1333,13 @@ impl ClientState {
             // A Ctrl-C cancels a running turn; the turn's changed files are its
             // own.
             PublicEvent::TurnMessageHeard => {
-                self.have_been_read();
+                self.have_been_read(None);
                 return;
             }
+            PublicEvent::TurnMessageWithdrawn => self.have_been_read(field("message").as_deref()),
             PublicEvent::TurnStarted => {
                 self.turn_running = true;
-                self.have_been_read();
+                self.have_been_read(None);
                 self.changes.clear();
                 self.requested.clear();
             }
@@ -1443,19 +1447,25 @@ impl ClientState {
             message.unread = text
                 .strip_suffix(&format!("\n  ({when})"))
                 .map(str::to_owned);
+            message.said = field("message_id");
         }
         self.push(message);
     }
 
     /// The agent has what its person said to its turn: those words lose the
-    /// mark that said it had not.
-    fn have_been_read(&mut self) {
-        if self.messages.iter().all(|message| message.unread.is_none()) {
+    /// mark that said it had not. Those of `one` alone where it is named, which it will not have.
+    fn have_been_read(&mut self, one: Option<&str>) {
+        let is_it = |message: &Message| {
+            message.unread.is_some() && (one.is_none() || message.said.as_deref() == one)
+        };
+        if !self.messages.iter().any(is_it) {
             return;
         }
         self.keep_view(|state| {
             for index in 0..state.messages.len() {
-                if let Some(words) = state.messages[index].unread.take() {
+                if is_it(&state.messages[index])
+                    && let Some(words) = state.messages[index].unread.take()
+                {
                     let mut read = Message::new(Kind::Prompt, &words);
                     state.decorate(&mut read);
                     state.messages[index] = read;

@@ -288,6 +288,8 @@ async fn a_question_that_ends_without_a_yes_reaches_the_editor_too() {
         .call(Request::SessionCancel(SessionCancelParams {
             session_id: withdrawn,
             reason: None,
+            turn_id: None,
+            message: None,
         }))
         .await
         .unwrap();

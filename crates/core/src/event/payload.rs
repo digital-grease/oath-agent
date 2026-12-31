@@ -264,6 +264,10 @@ pub struct GivenFile {
     /// Where it was, where it was a file of the person's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
+    /// Whether it had a password, which its contents are kept without: it is given back to nobody
+    /// who did not give it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub was_locked: bool,
 }
 
 /// A continuation cycle began.
@@ -2134,7 +2138,8 @@ impl TurnCompleted {
     /// Refuse a turn's end whose parts disagree: a status other than its
     /// outcome's, an ending for a turn that completed its work, attempts for an
     /// outcome other than `FAILED`, a host's last sign of life for one not
-    /// `INTERRUPTED`, or an ending or a usage that does not hold.
+    /// `INTERRUPTED`, a bound for one not `BUDGET_EXHAUSTED`, or an ending or a
+    /// usage that does not hold.
     ///
     /// A refusal and every stopped outcome may say why in words; only a turn
     /// that completed or completed its task has nothing to explain, so its
@@ -2168,6 +2173,12 @@ impl TurnCompleted {
                 return malformed(
                     "TurnCompleted.ending.host_last_alive_at",
                     "a host's last sign of life is named for a turn it interrupted",
+                );
+            }
+            if ending.bound.is_some() && self.outcome != LoopOutcome::BudgetExhausted {
+                return malformed(
+                    "TurnCompleted.ending.bound",
+                    "a bound is named for a turn that reached one",
                 );
             }
             ending.validate()?;
@@ -4389,6 +4400,20 @@ pub struct TurnMessageHeard {
     pub after: Option<u32>,
 }
 
+/// The person took back what they had said to a turn.
+///
+/// A turn's model that was not given it yet is not, no turn is begun to answer it, and it is no part
+/// of the conversation. One that was given it before keeps it. A turn that was begun to answer it is
+/// stopped, and what was said to that beside it is answered by the next.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct TurnMessageWithdrawn {
+    /// The turn it was said to.
+    pub turn_id: TurnId,
+    /// The [`TurnMessageReceived`] event.
+    pub message: EventId,
+}
+
 /// A browser was started for an agent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
@@ -4961,6 +4986,9 @@ pub enum DomainEvent {
     /// See [`TurnMessageHeard`].
     #[serde(rename = "turn.message.heard")]
     TurnMessageHeard(TurnMessageHeard),
+    /// See [`TurnMessageWithdrawn`].
+    #[serde(rename = "turn.message.withdrawn")]
+    TurnMessageWithdrawn(TurnMessageWithdrawn),
     /// See [`BrowserStarted`].
     #[serde(rename = "browser.started")]
     BrowserStarted(BrowserStarted),
@@ -5223,6 +5251,7 @@ impl DomainEvent {
             Self::SessionSpeedSet(_) => "session.speed.set",
             Self::TurnMessageReceived(_) => "turn.message.received",
             Self::TurnMessageHeard(_) => "turn.message.heard",
+            Self::TurnMessageWithdrawn(_) => "turn.message.withdrawn",
             Self::BrowserStarted(_) => "browser.started",
             Self::BrowserNavigated(_) => "browser.navigated",
             Self::BrowserLoaded(_) => "browser.loaded",
@@ -5482,6 +5511,7 @@ mod tests {
                         Some("connection refused"),
                     )],
                     host_last_alive_at: None,
+                    bound: None,
                 }),
                 usage: Some(crate::session::TurnUsage {
                     input_tokens: 12_300,
@@ -6416,6 +6446,10 @@ mod tests {
                 messages: vec![EventId::generate()],
                 after: Some(3),
             }),
+            DomainEvent::TurnMessageWithdrawn(TurnMessageWithdrawn {
+                turn_id: TurnId::generate(),
+                message: EventId::generate(),
+            }),
             DomainEvent::BrowserStarted(BrowserStarted {
                 run: crate::browser::BrowserRun {
                     id: crate::ids::BrowserId::generate(),
@@ -7141,11 +7175,12 @@ mod tests {
                 DomainEvent::BrowserLoaded(_) => 181,
                 DomainEvent::BrowserTakenOver(_) => 182,
                 DomainEvent::BrowserEnded(_) => 183,
+                DomainEvent::TurnMessageWithdrawn(_) => 185,
             }
         }
         let listed: std::collections::BTreeSet<usize> =
             all_variants().iter().map(ordinal).collect();
-        assert_eq!(listed.len(), 184);
+        assert_eq!(listed.len(), 185);
     }
 
     // A message that was not cut off and a listing that changed no definition,
@@ -7376,7 +7411,7 @@ mod tests {
     fn the_emitted_event_set_is_complete() {
         // `all_variants` holds one of every event in the catalog; a new event
         // joins it and raises the count.
-        assert_eq!(all_variants().len(), 184);
+        assert_eq!(all_variants().len(), 185);
     }
 
     #[test]
@@ -7631,6 +7666,7 @@ mod tests {
                 "turn.completed",
                 "turn.message.heard",
                 "turn.message.received",
+                "turn.message.withdrawn",
                 "turn.resumed",
                 "turn.started",
                 "turn.waiting",
@@ -8283,6 +8319,18 @@ mod tests {
         assert!(
             with(LoopOutcome::Failed, stopped).validate().is_err(),
             "a host's last sign of life is an interruption's"
+        );
+        let mut bounded = crate::session::TurnEnding::new("cost reached its limit");
+        bounded.bound = Some(crate::session::TurnBound::Cost);
+        let reached = with(LoopOutcome::BudgetExhausted, bounded.clone());
+        assert!(reached.validate().is_ok());
+        assert_eq!(
+            serde_json::to_value(&reached).unwrap()["ending"]["bound"],
+            "COST"
+        );
+        assert!(
+            with(LoopOutcome::Failed, bounded).validate().is_err(),
+            "a bound is one reached"
         );
         let unpriced_cost = TurnCompleted {
             usage: Some(crate::session::TurnUsage {

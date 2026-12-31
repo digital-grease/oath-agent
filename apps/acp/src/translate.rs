@@ -6,7 +6,7 @@
 
 use std::path::Path;
 
-use oath_protocol::dto::{ApprovalAnswer, TurnEndingSummary, TurnOutcome};
+use oath_protocol::dto::{ApprovalAnswer, TurnBound, TurnEndingSummary, TurnOutcome};
 use serde_json::Value;
 
 use crate::rpc::RpcError;
@@ -29,7 +29,7 @@ pub(crate) const MAX_IMAGE_BYTES_PER_CALL: u64 = 4 * 1024 * 1024;
 /// The media types shown as an image: raster ones, which carry no script.
 /// SVG, which can, and HTML are never images here: they are links, or their
 /// text form.
-const IMAGE_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
+pub(crate) const IMAGE_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
 
 /// Media types that can carry script, named in a link's name but never
 /// given as its media type, so an editor that renders by media type has no
@@ -491,8 +491,15 @@ pub(crate) fn stop_reason(
 ) -> Result<Option<StopReason>, RpcError> {
     Ok(Some(match outcome {
         TurnOutcome::TaskComplete | TurnOutcome::TurnComplete => StopReason::EndTurn,
-        TurnOutcome::BudgetExhausted => StopReason::MaxTurnRequests,
-        TurnOutcome::Refused | TurnOutcome::PolicyBlocked => StopReason::Refusal,
+        TurnOutcome::BudgetExhausted => match ending.and_then(|ending| ending.bound) {
+            Some(TurnBound::ModelCalls) => StopReason::MaxTurnRequests,
+            Some(TurnBound::InputTokens | TurnBound::OutputTokens) => StopReason::MaxTokens,
+            _ => StopReason::EndTurn,
+        },
+        // The host keeps what was said in a turn its policy stopped, which an editor told of a
+        // refusal would show as taken back.
+        TurnOutcome::PolicyBlocked => StopReason::EndTurn,
+        TurnOutcome::Refused => StopReason::Refusal,
         TurnOutcome::Cancelled => StopReason::Cancelled,
         TurnOutcome::Waiting => return Ok(None),
         TurnOutcome::Failed => {
@@ -1023,7 +1030,7 @@ mod tests {
         );
         assert_eq!(
             stop_reason(TurnOutcome::PolicyBlocked, None),
-            Ok(Some(StopReason::Refusal))
+            Ok(Some(StopReason::EndTurn))
         );
         assert!(stop_reason(TurnOutcome::Failed, None).is_err());
     }
@@ -1034,6 +1041,7 @@ mod tests {
     #[test]
     fn a_failed_turn_is_answered_with_its_reason_and_its_attempts() {
         let ending = TurnEndingSummary {
+            bound: None,
             detail: "the provider failed on box (127.0.0.1): connection refused".to_owned(),
             attempts: vec![oath_protocol::dto::TurnAttemptSummary {
                 deployment: "box".to_owned(),
@@ -1059,6 +1067,7 @@ mod tests {
         assert_eq!(bare.message, "the turn failed");
         assert_eq!(bare.data.unwrap()["attempts"], serde_json::json!([]));
         let blank = TurnEndingSummary {
+            bound: None,
             detail: "  ".to_owned(),
             attempts: Vec::new(),
             host_last_alive_at: None,
@@ -1072,6 +1081,7 @@ mod tests {
 
         let alive = oath_core::time::Timestamp::from_unix_nanos(1_700_000_000_000_000_000).unwrap();
         let stopped = TurnEndingSummary {
+            bound: None,
             detail: "the daemon was stopped while the turn ran".to_owned(),
             attempts: Vec::new(),
             host_last_alive_at: Some(alive),

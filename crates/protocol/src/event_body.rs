@@ -73,10 +73,11 @@ pub fn transient_body(
     }
 }
 
-/// The body of the wire frame for `envelope`: its event's [`body`], and for
+/// The body of the wire frame for `envelope`: its event's [`body`], for
 /// `operation.completed` the artifacts the operation produced, which its
 /// envelope declares rather than its payload, so a client can fetch a patch's
-/// diff.
+/// diff, and for what the person said its `message_id`, by which other events
+/// name it.
 #[must_use]
 pub fn envelope_body(envelope: &oath_core::event::EventEnvelope) -> Option<Value> {
     let mut data = body(&envelope.payload)?;
@@ -86,6 +87,9 @@ pub fn envelope_body(envelope: &oath_core::event::EventEnvelope) -> Option<Value
             .iter()
             .map(|reference| json!(reference.artifact_id))
             .collect();
+    }
+    if envelope.payload.said_by_the_person().is_some() {
+        data["message_id"] = json!(envelope.id);
     }
     Some(data)
 }
@@ -237,8 +241,14 @@ pub fn body(event: &DomainEvent) -> Option<Value> {
             "messages": heard.messages,
             "after": heard.after,
         })),
+        DomainEvent::TurnMessageWithdrawn(withdrawn) => Some(json!({
+            "turn_id": withdrawn.turn_id,
+            "message": withdrawn.message,
+        })),
+        // What it answers, by the `message_id` of what the person said, where that is what began it.
         DomainEvent::TurnStarted(started) => Some(json!({
             "turn_id": started.turn_id,
+            "answers": started.trigger_event_id,
         })),
         DomainEvent::InferenceInvocationCompleted(completed) => Some(json!({
             "invocation_id": completed.invocation_id,
@@ -952,11 +962,16 @@ fn given_files(files: &[oath_core::event::GivenFile]) -> Value {
     files
         .iter()
         .map(|file| {
-            json!({
+            let mut given = json!({
                 "artifact_id": file.artifact_id,
                 "name": file.name,
                 "media_type": file.media_type,
-            })
+            });
+            // One that had a password is kept without it, and shown by its name alone.
+            if file.was_locked {
+                given["was_locked"] = json!(true);
+            }
+            given
         })
         .collect()
 }
@@ -968,6 +983,23 @@ mod tests {
     use oath_core::ids::{TaskId, TurnId};
     use oath_core::session::{LoopOutcome, TurnStatus};
     use oath_core::task::{TaskStateField, TaskStatus};
+
+    // A file that had a password is said to have had one, since it is kept without it and is to be
+    // shown again to nobody; of any other nothing is said.
+    #[test]
+    fn a_given_file_that_had_a_password_says_so() {
+        let file = |was_locked| oath_core::event::GivenFile {
+            artifact_id: oath_core::ids::ArtifactId::generate(),
+            name: "plan.pdf".into(),
+            media_type: "application/pdf".into(),
+            path: Some("/home/ada/plan.pdf".into()),
+            was_locked,
+        };
+        let shown = given_files(&[file(true), file(false)]);
+        assert_eq!(shown[0]["was_locked"], true);
+        assert!(shown[1].get("was_locked").is_none(), "{shown}");
+        assert!(!shown.to_string().contains("/home/ada"), "{shown}");
+    }
 
     // A person's message names the MCP prompt they invoked, their words, and
     // the artifacts its server's answer is kept in, never the answer's text.

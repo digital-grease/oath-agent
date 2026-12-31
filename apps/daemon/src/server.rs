@@ -1814,46 +1814,20 @@ impl Daemon {
             Request::SessionCancel(SessionCancelParams {
                 session_id,
                 reason: _,
+                turn_id,
+                message,
             }) => {
-                // Cancelling an idle session is not an error: the client asked
-                // for the session to stop working, and it is not working.
-                if let Some(worker) = self.registry.running(session_id) {
-                    // What the request means to end: the turns running or
-                    // waiting as it arrives, read before the signal, so a
-                    // turn a later prompt starts is never among them.
-                    let meant: Vec<oath_core::ids::TurnId> =
-                        session_repo::list_turns(&self.db.reader()?, session_id)?
-                            .into_iter()
-                            .filter(|turn| {
-                                matches!(
-                                    turn.status,
-                                    oath_core::session::TurnStatus::Running
-                                        | oath_core::session::TurnStatus::Waiting
-                                )
-                            })
-                            .map(|turn| turn.id)
-                            .collect();
-                    let stopped = worker.cancel();
-                    tracing::info!(%session_id, stopped, "cancelled at a client's request");
-                    if !meant.is_empty() {
-                        self.cancel_waiting_behind(session_id, meant);
-                    }
-                } else if session_repo::get(&self.db.reader()?, session_id)?.is_some() {
-                    // A turn waiting on an approval runs on no worker, so a
-                    // signal would reach nothing. It is ended here, its
-                    // questions withdrawn, through the session's worker so it
-                    // cannot race a resumption.
-                    let worker = self.registry.worker_for(session_id);
-                    let runtime = Arc::clone(&self.runtime);
-                    let ended = worker
-                        .run_turn(Cancellation::new(), |_| async move {
-                            runtime.cancel_waiting(session_id).await
-                        })
-                        .await;
-                    self.registry.release(session_id);
-                    if ended?.is_some() {
-                        tracing::info!(%session_id, "a waiting turn was cancelled");
-                    }
+                let Some(message) = message else {
+                    self.cancel(session_id, turn_id).await?;
+                    return Ok((Response::SessionCancel, None));
+                };
+                let by = identified(connection.principal)?;
+                let at = message.to_global_seq().ok_or_else(|| {
+                    DaemonError::InvalidParams("nothing was said at the beginning".to_owned())
+                })?;
+                if let Some(turn) = self.runtime.take_back(by, session_id, at)? {
+                    self.cancel(session_id, Some(turn)).await?;
+                    self.answer_the_rest_in_background(session_id);
                 }
                 Ok((Response::SessionCancel, None))
             }
@@ -3058,6 +3032,87 @@ impl Daemon {
             match resumed {
                 Ok(_) | Err(oath_runtime::RuntimeError::Refused(_)) => {}
                 Err(error) => tracing::warn!(%error, "a waiting turn could not be resumed"),
+            }
+        });
+    }
+
+    /// Stop what is at work in `session_id`: everything there is, or `named` alone, where that is
+    /// what a client says it means.
+    async fn cancel(
+        self: &Arc<Self>,
+        session_id: SessionId,
+        named: Option<oath_core::ids::TurnId>,
+    ) -> Result<(), DaemonError> {
+        // What the request means to end: the turns running or
+        // waiting as it arrives, read before the signal, so a
+        // turn a later prompt starts is never among them.
+        let meant: Vec<oath_core::ids::TurnId> =
+            session_repo::list_turns(&self.db.reader()?, session_id)?
+                .into_iter()
+                .filter(|turn| {
+                    matches!(
+                        turn.status,
+                        oath_core::session::TurnStatus::Running
+                            | oath_core::session::TurnStatus::Waiting
+                    )
+                })
+                .map(|turn| turn.id)
+                .collect();
+        // One that has ended is left so, whatever has begun since.
+        if named.is_some_and(|turn| !meant.contains(&turn)) {
+            return Ok(());
+        }
+        // Cancelling an idle session is not an error: the client asked
+        // for the session to stop working, and it is not working.
+        if let Some(worker) = self.registry.running(session_id) {
+            // What was asked after a turn that is named is no part of it.
+            let stopped = if named.is_some() {
+                usize::from(worker.cancel_running())
+            } else {
+                worker.cancel()
+            };
+            tracing::info!(%session_id, stopped, "cancelled at a client's request");
+            if !meant.is_empty() {
+                self.cancel_waiting_behind(session_id, meant);
+            }
+        } else if session_repo::get(&self.db.reader()?, session_id)?.is_some() {
+            // A turn waiting on an approval runs on no worker, so a
+            // signal would reach nothing. It is ended here, its
+            // questions withdrawn, through the session's worker so it
+            // cannot race a resumption.
+            let worker = self.registry.worker_for(session_id);
+            let runtime = Arc::clone(&self.runtime);
+            let ended = worker
+                .run_turn(Cancellation::new(), |_| async move {
+                    runtime.cancel_waiting(session_id).await
+                })
+                .await;
+            self.registry.release(session_id);
+            if ended?.is_some() {
+                tracing::info!(%session_id, "a waiting turn was cancelled");
+            }
+        }
+        Ok(())
+    }
+
+    /// Have what was said beside words that were taken back be answered, once the turn that was
+    /// stopped for those has ended.
+    fn answer_the_rest_in_background(self: &Arc<Self>, session_id: SessionId) {
+        let daemon = Arc::clone(self);
+        tokio::spawn(async move {
+            if daemon.stopping() {
+                return;
+            }
+            let worker = daemon.registry.worker_for(session_id);
+            let runtime = Arc::clone(&daemon.runtime);
+            let answered = worker
+                .run_turn(Cancellation::new(), |cancellation| async move {
+                    runtime.answer_the_rest(session_id, cancellation).await
+                })
+                .await;
+            daemon.registry.release(session_id);
+            if let Err(error) = answered {
+                tracing::warn!(%error, %session_id, "what was said was not answered");
             }
         });
     }

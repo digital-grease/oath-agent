@@ -142,6 +142,8 @@ pub fn transcript_tail_kept(
 /// where none was, when it was said.
 struct SaidSince<'e> {
     messages: std::collections::HashMap<EventId, &'e oath_core::event::UserMessageReceived>,
+    /// What they took back before any model was given it, which is shown nowhere.
+    unsaid: std::collections::HashSet<EventId>,
     heard: std::collections::HashSet<EventId>,
 }
 
@@ -155,6 +157,7 @@ impl<'e> SaidSince<'e> {
                     _ => None,
                 })
                 .collect(),
+            unsaid: crate::session::taken_back_unheard(all),
             heard: crate::session::heard_in(all),
         }
     }
@@ -166,7 +169,9 @@ impl<'e> SaidSince<'e> {
     ) -> impl Iterator<Item = (EventId, TranscriptEntry)> {
         let shown: Vec<EventId> = match &event.payload {
             DomainEvent::TurnMessageHeard(given) => given.messages.clone(),
-            DomainEvent::TurnMessageReceived(_) if !self.heard.contains(&event.id) => {
+            DomainEvent::TurnMessageReceived(_)
+                if !self.heard.contains(&event.id) && !self.unsaid.contains(&event.id) =>
+            {
                 vec![event.id]
             }
             _ => Vec::new(),
@@ -725,7 +730,8 @@ pub fn children_in(
 /// The part of a session's ledger that is `agent`'s own past, the part its
 /// context is compiled: a child's own events and nothing else, so it never
 /// reads its parent's transcript; and for the root, every event no child wrote,
-/// since what a child did reaches its parent only as the result it returns.
+/// since what a child did reaches its parent only as the result it returns, and
+/// what its person took back before a model was given it is in none.
 #[must_use]
 pub fn own_events(
     all: &[oath_core::event::EventEnvelope],
@@ -738,14 +744,16 @@ pub fn own_events(
             .cloned()
             .collect()
     } else {
-        all.iter()
-            .filter(|event| {
-                event
-                    .agent_id
-                    .is_none_or(|writer| !children.contains(&writer))
-            })
-            .cloned()
-            .collect()
+        crate::session::as_it_stands(
+            all.iter()
+                .filter(|event| {
+                    event
+                        .agent_id
+                        .is_none_or(|writer| !children.contains(&writer))
+                })
+                .cloned()
+                .collect(),
+        )
     }
 }
 
@@ -901,6 +909,7 @@ pub fn transcript_event_types() -> Vec<EventType> {
         "session.user_message.received",
         "turn.message.received",
         "turn.message.heard",
+        "turn.message.withdrawn",
         "session.assistant_message.completed",
     ]
     .into_iter()
@@ -1165,6 +1174,7 @@ mod tests {
                 "session.user_message.received",
                 "turn.message.received",
                 "turn.message.heard",
+                "turn.message.withdrawn",
                 "session.assistant_message.completed"
             ]
         );

@@ -4,10 +4,12 @@
 //! while that turn runs or waits, which the commit judges, so a message and a turn's end that
 //! meet are in one order, whichever process each came from. The turn gives it to its model after
 //! what it is about ([`crate::turn`]). One that no turn was given before the last ended is what
-//! the next turn answers.
+//! the next turn answers. One its person takes back first (`turn.message.withdrawn`) is given to none
+//! and answered by none, which the store holds a turn's start to.
 
 use oath_core::event::{
-    DomainEvent, EventEnvelope, StreamRef, TurnMessageReceived, UserMessageReceived,
+    DomainEvent, EventEnvelope, StreamRef, TurnMessageReceived, TurnMessageWithdrawn,
+    UserMessageReceived,
 };
 use oath_core::ids::{EventId, PrincipalId, SessionId, TurnId};
 use oath_core::session::{LoopOutcome, SessionStatus, Turn, TurnStatus};
@@ -41,17 +43,68 @@ pub enum Said {
     NobodyWorks,
 }
 
-/// Which events of `all` were said to `turn`, in order, with what each holds.
+/// Which events of `all` were said to `turn`, in order, with what each holds: none that was taken
+/// back before the turn's model was given it.
 pub(crate) fn said_to(
     all: &[EventEnvelope],
     turn: TurnId,
 ) -> impl Iterator<Item = (EventId, &UserMessageReceived)> {
+    let unsaid = taken_back_unheard(all);
     all.iter().filter_map(move |event| match &event.payload {
-        DomainEvent::TurnMessageReceived(said) if said.turn_id == turn => {
+        DomainEvent::TurnMessageReceived(said)
+            if said.turn_id == turn && !unsaid.contains(&event.id) =>
+        {
             Some((event.id, &said.message))
         }
         _ => None,
     })
+}
+
+/// Which of what was said to any turn of `all` its person took back.
+fn taken_back_in(all: &[EventEnvelope]) -> std::collections::HashSet<EventId> {
+    all.iter()
+        .filter_map(|event| match &event.payload {
+            DomainEvent::TurnMessageWithdrawn(withdrawn) => Some(withdrawn.message),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Which of these no model was given before, by a turn that heard it or that it began: they are no
+/// part of the conversation.
+pub(crate) fn taken_back_unheard(all: &[EventEnvelope]) -> std::collections::HashSet<EventId> {
+    let mut unsaid = taken_back_in(all);
+    if !unsaid.is_empty() {
+        let heard = heard_in(all);
+        let begun = begun_by(all);
+        unsaid.retain(|message| !heard.contains(message) && !begun.contains(message));
+    }
+    unsaid
+}
+
+/// What began each turn of `all`.
+fn begun_by(all: &[EventEnvelope]) -> std::collections::HashSet<EventId> {
+    all.iter()
+        .filter_map(|event| match &event.payload {
+            DomainEvent::TurnStarted(started) => Some(started.trigger_event_id),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `all` as whoever reads the conversation is shown it: nothing in it that its person took back
+/// before any model was given it, nor that they did.
+pub(crate) fn as_it_stands(all: Vec<EventEnvelope>) -> Vec<EventEnvelope> {
+    let unsaid = taken_back_unheard(&all);
+    if unsaid.is_empty() {
+        return all;
+    }
+    all.into_iter()
+        .filter(|event| match &event.payload {
+            DomainEvent::TurnMessageWithdrawn(withdrawn) => !unsaid.contains(&withdrawn.message),
+            _ => !unsaid.contains(&event.id),
+        })
+        .collect()
 }
 
 /// Which of what was said to any turn of `all` was given to its model.
@@ -67,6 +120,119 @@ pub(crate) fn heard_in(all: &[EventEnvelope]) -> std::collections::HashSet<Event
 }
 
 impl InProcessSessionRuntime {
+    /// Take back what was said to a turn of the session's, recorded at `at`, as `by`, its person:
+    /// the turn that is to be stopped for it, one begun to answer it whose model was given nothing
+    /// else they said.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::Refused`] for another person's session, and where nothing was said
+    /// there.
+    pub(super) fn taken_back(
+        &self,
+        by: PrincipalId,
+        session_id: SessionId,
+        at: oath_core::event::GlobalSeq,
+    ) -> RuntimeResult<Option<TurnId>> {
+        let identity = self.identity(session_id)?;
+        if identity.principal_id != by {
+            return Err(RuntimeError::Refused(
+                "only the session's own person takes back what was said to its turn".to_owned(),
+            ));
+        }
+        let all = self.events.read(&EventQuery::for_session(session_id))?;
+        let said = all.iter().find_map(|event| match &event.payload {
+            DomainEvent::TurnMessageReceived(said) if event.global_seq == at => {
+                Some((event.id, said.turn_id))
+            }
+            _ => None,
+        });
+        let Some((message, turn_id)) = said else {
+            return Err(RuntimeError::Refused(
+                "nothing was said to a turn there".to_owned(),
+            ));
+        };
+        if taken_back_in(&all).contains(&message) {
+            return Ok(None);
+        }
+        let event = oath_core::event::NewEvent::builder(
+            StreamRef::session(session_id),
+            self.clock.now(),
+            DomainEvent::TurnMessageWithdrawn(TurnMessageWithdrawn { turn_id, message }),
+        )
+        .principal(by)
+        .session(session_id)
+        .turn(turn_id)
+        .agent(identity.agent_id)
+        .caused_by(message)
+        .build();
+        let take_back = StateMutation::TakeBackFromTurn { turn_id, message };
+        self.writer.commit(event, vec![take_back])?;
+        // From here on none is begun for it; one that was is at it, and may have been given what
+        // else was said to it meanwhile too.
+        let Some(turn) = self
+            .turn_at_work(&identity)?
+            .filter(|turn| turn.trigger_event_id == message)
+        else {
+            return Ok(None);
+        };
+        let given_more = !self
+            .events
+            .read(&EventQuery::for_stream(StreamRef::turn(turn.id)))?
+            .iter()
+            .all(|event| !matches!(event.payload, DomainEvent::TurnMessageHeard(_)));
+        Ok((!given_more).then_some(turn.id))
+    }
+
+    /// Have what the person asked to be remembered in what they said to turns be proposed, once a
+    /// model has it: until then they may take it back. Each is read once.
+    pub(super) fn remember_what_was_said(&self, session_id: SessionId) -> RuntimeResult<()> {
+        let said_any = self.events.read(&EventQuery {
+            event_type: oath_core::event::EventType::new("turn.message.received").ok(),
+            limit: Some(1),
+            ..EventQuery::for_session(session_id)
+        })?;
+        if said_any.is_empty() {
+            return Ok(());
+        }
+        let identity = self.identity(session_id)?;
+        let all = self.events.read(&EventQuery::for_session(session_id))?;
+        let (taken_back, heard, begun) = (taken_back_in(&all), heard_in(&all), begun_by(&all));
+        let read: std::collections::HashSet<EventId> = (all.iter())
+            .filter(|event| matches!(event.payload, DomainEvent::MemoryProposalCreated(_)))
+            .filter_map(|event| event.causation_id)
+            .collect();
+        // One no turn heard is in the conversation that the next prompt's turn read.
+        let prompted = (all.iter())
+            .filter(|event| begun.contains(&event.id))
+            .filter(|event| matches!(event.payload, DomainEvent::UserMessageReceived(_)))
+            .map(|event| event.global_seq)
+            .max();
+        for event in &all {
+            let DomainEvent::TurnMessageReceived(said) = &event.payload else {
+                continue;
+            };
+            let has_been_given = heard.contains(&event.id)
+                || begun.contains(&event.id)
+                || prompted.is_some_and(|at| at > event.global_seq);
+            if !has_been_given || taken_back.contains(&event.id) || read.contains(&event.id) {
+                continue;
+            }
+            self.memory.remember_in_message(
+                &crate::memory::Origin {
+                    principal_id: identity.principal_id,
+                    project: Some(identity.workspace_id),
+                    session_id: Some(session_id),
+                    task_id: event.task_id,
+                    agent_id: Some(identity.agent_id),
+                },
+                &self.content_text(&said.message.content)?,
+                event.id,
+            )?;
+        }
+        Ok(())
+    }
+
     /// The turn of the session's own agent that runs or waits, where one does.
     pub(super) fn turn_at_work(&self, identity: &SessionIdentity) -> RuntimeResult<Option<Turn>> {
         Ok(
@@ -177,7 +343,7 @@ impl InProcessSessionRuntime {
             Err(StoreError::InvalidTransition { .. }) => return Ok(Said::NobodyWorks),
             Err(error) => return Err(error.into()),
         };
-        self.taken(&identity, task_id, message_id, words, &received)?;
+        self.taken(&identity, task_id, &received);
         // It may have begun to wait since.
         let waits = self
             .turn_at_work(&identity)?
@@ -206,9 +372,10 @@ impl InProcessSessionRuntime {
                 _ => None,
             })
             .collect();
+        let unsaid = taken_back_unheard(all);
         let said_in = |event: &&EventEnvelope| {
             matches!(&event.payload, DomainEvent::TurnMessageReceived(said)
-                if turns.contains(&said.turn_id))
+                if turns.contains(&said.turn_id) && !unsaid.contains(&event.id))
         };
         // What started the first of them; or, of one that another act did, the latest message
         // that was not said to any.
@@ -250,8 +417,8 @@ impl InProcessSessionRuntime {
     /// model was not given, and what it was given and said nothing after before a limit or a
     /// failure ended it. Read from the ledger, so that it is the same whoever asks and when.
     ///
-    /// None of a turn its person stopped, whose words stand in the conversation for their next
-    /// prompt, nor of one its host's stop interrupted, which goes on with them; and none said
+    /// None of a turn its person stopped, but for one stopped for words that were taken back, whose
+    /// words stand in the conversation for their next prompt, nor of one its host's stop interrupted, which goes on with them; and none said
     /// before a prompt that has started a turn since, which read them there.
     fn left_unanswered(&self, session_id: SessionId) -> RuntimeResult<Vec<(EventId, String)>> {
         let said_any = self.events.read(&EventQuery {
@@ -265,11 +432,21 @@ impl InProcessSessionRuntime {
         let begun: std::collections::HashSet<EventId> =
             turns.iter().map(|turn| turn.trigger_event_id).collect();
         let all = self.events.read(&EventQuery::for_session(session_id))?;
+        let taken_back = taken_back_in(&all);
+        // One stopped for what it was begun to answer, which was taken back, takes nothing else
+        // with it: it merely ended.
+        let stopped_alone = |turn: TurnId| {
+            (turns.iter()).any(|one| one.id == turn && taken_back.contains(&one.trigger_event_id))
+        };
         let ended = |turn: TurnId| {
-            all.iter().rev().find_map(|event| match &event.payload {
+            let outcome = all.iter().rev().find_map(|event| match &event.payload {
                 DomainEvent::TurnCompleted(ended) if ended.turn_id == turn => Some(ended.outcome),
                 _ => None,
-            })
+            });
+            if outcome == Some(LoopOutcome::Cancelled) && stopped_alone(turn) {
+                return Some(LoopOutcome::Failed);
+            }
+            outcome
         };
         let heard_at = |id: EventId| {
             all.iter().find_map(|event| match &event.payload {
@@ -321,7 +498,10 @@ impl InProcessSessionRuntime {
                     ) => !spoke_after(said.turn_id, at),
                     (Some(_), Some(_)) => false,
                 };
-                unanswered && !begun.contains(&event.id) && !prompted_after(event.global_seq)
+                unanswered
+                    && !taken_back.contains(&event.id)
+                    && !begun.contains(&event.id)
+                    && !prompted_after(event.global_seq)
             })
             .map(|(event, said)| {
                 Ok((
@@ -412,7 +592,12 @@ impl InProcessSessionRuntime {
                 cancellation.clone(),
                 Admission::fresh(intent, self.config.limits_for(intent.intent)),
             ))
-            .await?;
+            .await;
+            let outcome = match outcome {
+                // Taken back as it was about to be answered.
+                Err(RuntimeError::Store(StoreError::TakenBack(_))) => continue,
+                outcome => outcome?,
+            };
             let goes_on = !matches!(
                 outcome.outcome,
                 LoopOutcome::Waiting | LoopOutcome::Cancelled | LoopOutcome::Interrupted

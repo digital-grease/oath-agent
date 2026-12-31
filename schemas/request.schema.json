@@ -1597,11 +1597,38 @@
             "string",
             "null"
           ]
+        },
+        "turn_id": {
+          "description": "The turn meant, where the client knows it: one that has ended meanwhile is left\nso, and no turn begun since is stopped for it. Absent, whatever works. Additive.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TurnId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "message": {
+          "description": "What was said to a turn and is taken back, by the cursor [`Method::SessionSay`] answered with:\nits model is not given it where it was not yet, and no turn answers it; one begun to answer\nit alone is stopped, and what was said beside it is answered as it would be. Nothing else is\nstopped. Additive.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EventCursor"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
         "session_id"
       ]
+    },
+    "TurnId": {
+      "description": "Opaque durable identifier of the form `turn_<uuid>`.",
+      "type": "string",
+      "pattern": "^turn_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
     },
     "SessionResumeParams": {
       "description": "Parameters for [`Method::SessionResume`].\n\nResumes the session's turn that waited for approvals, once none of them is\nstill pending. Refused, naming them, while any is.",
@@ -1802,11 +1829,6 @@
           "additionalProperties": false
         }
       ]
-    },
-    "TurnId": {
-      "description": "Opaque durable identifier of the form `turn_<uuid>`.",
-      "type": "string",
-      "pattern": "^turn_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
     },
     "RestoreId": {
       "description": "Opaque durable identifier of the form `restore_<uuid>`.",

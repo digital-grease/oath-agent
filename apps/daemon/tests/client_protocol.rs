@@ -865,6 +865,8 @@ async fn cancelling_a_session_is_answered_whether_or_not_it_was_working() {
                 oath_protocol::command::SessionCancelParams {
                     session_id,
                     reason: Some("the person changed their mind".to_owned()),
+                    turn_id: None,
+                    message: None,
                 },
             ))
             .await
@@ -874,6 +876,29 @@ async fn cancelling_a_session_is_answered_whether_or_not_it_was_working() {
 
     // And the session is still there to work with afterwards.
     prompt(&client, session_id, "carry on then").await;
+    harness.stop().await;
+}
+
+// A cancel that names a turn stops that one: where it has ended, whatever began since goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cancel_that_names_an_ended_turn_stops_nothing() {
+    let harness = Harness::start().await;
+    let (client, _events) = harness.client().await;
+    let session_id = create(&client, "go on").await;
+    prompt(&client, session_id, "one").await;
+    let answered = client
+        .call(Request::SessionCancel(
+            oath_protocol::command::SessionCancelParams {
+                session_id,
+                reason: None,
+                turn_id: Some(oath_core::ids::TurnId::generate()),
+                message: None,
+            },
+        ))
+        .await
+        .expect("cancel is answered");
+    assert!(matches!(answered, Response::SessionCancel));
+    prompt(&client, session_id, "two").await;
     harness.stop().await;
 }
 

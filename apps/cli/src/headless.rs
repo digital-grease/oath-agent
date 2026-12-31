@@ -677,6 +677,8 @@ async fn cancel(client: &Client, session: SessionId) -> Result<(), CliError> {
         .call(Request::SessionCancel(SessionCancelParams {
             session_id: session,
             reason: Some("the person interrupted `oath session prompt`".to_owned()),
+            turn_id: None,
+            message: None,
         }))
         .await?;
     Ok(())
@@ -1061,6 +1063,7 @@ mod tests {
 
     fn failed_with(classes: &[ProviderErrorClass]) -> u8 {
         let ending = TurnEndingSummary {
+            bound: None,
             detail: "it failed".to_owned(),
             attempts: classes
                 .iter()

@@ -350,6 +350,8 @@ fn read(path: &std::path::Path) -> Result<Vec<u8>, String> {
 
 /// What a file was found to be.
 struct Opened {
+    /// Whether it had a password, and is without one here.
+    was_locked: bool,
     /// It, without its password where it had one.
     bytes: Vec<u8>,
     media_type: String,
@@ -373,6 +375,7 @@ async fn open(
     {
         let text = text.to_owned();
         return Ok(Ok(Opened {
+            was_locked: false,
             media_type: "text/plain; charset=utf-8".to_owned(),
             described: match text.lines().count() {
                 1 => "text, 1 line".to_owned(),
@@ -386,6 +389,7 @@ async fn open(
         && let Ok(facts) = oath_core::image::inspect_source(media_type, &bytes)
     {
         return Ok(Ok(Opened {
+            was_locked: false,
             described: format!("a picture, {}x{} pixels", facts.width, facts.height),
             media_type: media_type.to_owned(),
             words: None,
@@ -421,6 +425,7 @@ async fn open(
     }
     let described = crate::files::described(&found);
     Ok(Ok(Opened {
+        was_locked: opened.is_some(),
         bytes: opened.unwrap_or_else(|| kept.to_vec()),
         media_type: essence.unwrap_or("application/octet-stream").to_owned(),
         described: described.trim_end_matches('.').to_owned(),
@@ -495,6 +500,7 @@ pub(crate) async fn take(
             name,
             media_type: opened.media_type,
             path,
+            was_locked: opened.was_locked,
         },
     })
 }

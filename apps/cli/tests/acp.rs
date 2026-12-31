@@ -675,6 +675,30 @@ async fn an_editors_files_are_given_and_a_secret_one_is_asked_about() {
         .filter(|name| name.starts_with("oath-editor-"))
         .collect();
     assert!(left.is_empty(), "{left:?}");
+
+    // Loaded elsewhere, each is there again as it was given.
+    let mut other = Editor::start(&host.endpoint);
+    other.initialize().await;
+    let mut seen = Vec::new();
+    other
+        .call(
+            "session/load",
+            json!({ "sessionId": session, "cwd": folder, "mcpServers": [] }),
+            &mut seen,
+        )
+        .await
+        .unwrap();
+    let given: Vec<&Value> = updates(&seen, "user_message_chunk")
+        .map(|m| &m["params"]["update"]["content"])
+        .collect();
+    assert_eq!(given[0]["text"], "what is this?");
+    assert_eq!(given[1]["type"], "image");
+    assert_eq!(given[1]["data"], PNG);
+    let whole = &given[2]["resource"];
+    assert!(whole["uri"].as_str().unwrap().ends_with("/read me.txt"));
+    assert_eq!(whole["blob"], "ZnJvbSBlbHNld2hlcmUK");
+    assert_eq!(given.len(), 4);
+    other.close().await;
     editor.close().await;
     host.stop().await;
 }

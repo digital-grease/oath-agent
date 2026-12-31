@@ -3788,6 +3788,8 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                         oath_protocol::command::SessionCancelParams {
                             session_id,
                             reason: None,
+                            turn_id: None,
+                            message: None,
                         },
                     ))
                     .await

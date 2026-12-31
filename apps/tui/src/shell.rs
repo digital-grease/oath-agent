@@ -2237,6 +2237,8 @@ async fn cancel(client: &Client, session_id: SessionId) -> Vec<String> {
         .call(Request::SessionCancel(SessionCancelParams {
             session_id,
             reason: Some("the person cancelled it from the shell".to_owned()),
+            turn_id: None,
+            message: None,
         }))
         .await
     {

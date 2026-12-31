@@ -96,6 +96,7 @@
         "turn.waiting",
         "turn.message.received",
         "turn.message.heard",
+        "turn.message.withdrawn",
         "tool.call.requested",
         "operation.started",
         "operation.completed",

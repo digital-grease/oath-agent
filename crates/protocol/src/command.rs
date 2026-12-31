@@ -864,6 +864,16 @@ pub struct SessionCancelParams {
     pub session_id: SessionId,
     /// Why, for the audit record.
     pub reason: Option<String>,
+    /// The turn meant, where the client knows it: one that has ended meanwhile is left
+    /// so, and no turn begun since is stopped for it. Absent, whatever works. Additive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<TurnId>,
+    /// What was said to a turn and is taken back, by the cursor [`Method::SessionSay`] answered with:
+    /// its model is not given it where it was not yet, and no turn answers it; one begun to answer
+    /// it alone is stopped, and what was said beside it is answered as it would be. Nothing else is
+    /// stopped. Additive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<EventCursor>,
 }
 
 /// Parameters for [`Method::SessionResume`].
@@ -3916,6 +3926,8 @@ mod tests {
             Request::SessionCancel(SessionCancelParams {
                 session_id: SessionId::generate(),
                 reason: None,
+                turn_id: None,
+                message: None,
             }),
             Request::SessionResume(SessionResumeParams {
                 session_id: SessionId::generate(),

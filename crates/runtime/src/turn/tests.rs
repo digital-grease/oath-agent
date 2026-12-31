@@ -52,8 +52,10 @@ fn a_failed_turn_names_its_latest_six_attempts() {
         TurnId::generate(),
         LoopOutcome::Failed,
         Some(&detail),
-        attempts,
-        None,
+        Whence {
+            attempts,
+            ..Whence::default()
+        },
         None,
     );
     assert!(completed.validate().is_ok());
@@ -78,8 +80,10 @@ fn an_ending_that_breaks_its_rules_is_left_out_and_the_turn_still_ends() {
         turn,
         LoopOutcome::Failed,
         Some("why"),
-        vec![attempt("127.0.0.1")],
-        None,
+        Whence {
+            attempts: vec![attempt("127.0.0.1")],
+            ..Whence::default()
+        },
         None,
     );
     assert_eq!(held.ending.map(|e| e.detail), Some("why".to_owned()));
@@ -87,8 +91,10 @@ fn an_ending_that_breaks_its_rules_is_left_out_and_the_turn_still_ends() {
         turn,
         LoopOutcome::Failed,
         Some("why"),
-        vec![attempt("h/ost")],
-        None,
+        Whence {
+            attempts: vec![attempt("h/ost")],
+            ..Whence::default()
+        },
         None,
     );
     assert_eq!(broken.ending, None);
@@ -97,15 +103,14 @@ fn an_ending_that_breaks_its_rules_is_left_out_and_the_turn_still_ends() {
         turn,
         LoopOutcome::TurnComplete,
         Some("why"),
-        Vec::new(),
-        None,
+        Whence::default(),
         None,
     );
     assert_eq!(
         completed.ending, None,
         "a turn that completed has nothing to explain"
     );
-    let quiet = turn_completed(turn, LoopOutcome::Cancelled, None, Vec::new(), None, None);
+    let quiet = turn_completed(turn, LoopOutcome::Cancelled, None, Whence::default(), None);
     assert_eq!(quiet.ending, None);
     // A usage that breaks its rules is left out on its own, the ending
     // kept.
@@ -115,8 +120,7 @@ fn an_ending_that_breaks_its_rules_is_left_out_and_the_turn_still_ends() {
         turn,
         LoopOutcome::Failed,
         Some("why"),
-        Vec::new(),
-        None,
+        Whence::default(),
         Some(costed),
     );
     assert_eq!(unpriced_with_a_cost.usage, None);
@@ -128,8 +132,7 @@ fn an_ending_that_breaks_its_rules_is_left_out_and_the_turn_still_ends() {
         turn,
         LoopOutcome::TurnComplete,
         None,
-        Vec::new(),
-        None,
+        Whence::default(),
         Some(crate::usage::summed([])),
     );
     assert_eq!(used.usage.map(|u| u.invocations), Some(0));
@@ -154,8 +157,7 @@ fn a_cancel_and_a_refusal_are_given_words_and_a_completed_turn_none() {
         TurnId::generate(),
         LoopOutcome::Refused,
         unexplained(LoopOutcome::Refused).as_deref(),
-        Vec::new(),
-        None,
+        Whence::default(),
         None,
     );
     assert!(refused.validate().is_ok());
@@ -171,8 +173,10 @@ fn a_turn_its_hosts_stop_interrupted_names_the_stops_time() {
         TurnId::generate(),
         LoopOutcome::Interrupted,
         Some("its host was stopped while it ran"),
-        Vec::new(),
-        Some(at),
+        Whence {
+            host_last_alive_at: Some(at),
+            ..Whence::default()
+        },
         None,
     );
     assert!(interrupted.validate().is_ok());

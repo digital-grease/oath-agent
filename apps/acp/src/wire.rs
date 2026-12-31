@@ -316,11 +316,14 @@ pub(crate) struct PromptResponse {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum StopReason {
-    /// It answered.
+    /// It answered; or something stopped it that this protocol has no word for, which its last
+    /// message says.
     EndTurn,
-    /// It reached its limit of steps.
+    /// It reached a limit of tokens, or its last answer the most one may be.
+    MaxTokens,
+    /// It reached the most calls of a model it may make.
     MaxTurnRequests,
-    /// It, or the host's policy, declined to go on.
+    /// Its model declined: the prompt and what came of it are in no prompt after it.
     Refusal,
     /// The editor cancelled it.
     Cancelled,
@@ -427,6 +430,19 @@ pub(crate) enum ContentBlock {
         #[serde(rename = "mimeType")]
         mime_type: String,
     },
+    /// A recording, its bytes base64.
+    Audio {
+        /// Its bytes, standard base64.
+        data: String,
+        /// Its media type.
+        #[serde(rename = "mimeType")]
+        mime_type: String,
+    },
+    /// A file whole.
+    Resource {
+        /// It.
+        resource: EmbeddedBlob,
+    },
     /// A pointer to a resource.
     ResourceLink {
         /// Where it is.
@@ -437,6 +453,18 @@ pub(crate) enum ContentBlock {
         #[serde(rename = "mimeType", skip_serializing_if = "Option::is_none")]
         mime_type: Option<String>,
     },
+}
+
+/// A file's own bytes, as ACP carries them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct EmbeddedBlob {
+    /// Where it is, its name last.
+    pub(crate) uri: String,
+    /// Its media type.
+    #[serde(rename = "mimeType", skip_serializing_if = "Option::is_none")]
+    pub(crate) mime_type: Option<String>,
+    /// Its bytes, standard base64.
+    pub(crate) blob: String,
 }
 
 impl ContentBlock {

@@ -47,6 +47,10 @@ pub enum StoreError {
     #[error("turn {0} has been said something it has not heard")]
     Unheard(oath_core::ids::TurnId),
 
+    /// A turn was not given what was said, or did not begin to answer it: it was taken back.
+    #[error("message {0} was taken back, and no turn answers it")]
+    TakenBack(oath_core::ids::EventId),
+
     /// Another writer advanced the stream first.
     ///
     /// An event and its state update commit together, so a losing writer must

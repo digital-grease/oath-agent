@@ -93,6 +93,10 @@ fn samples() -> Vec<DomainEvent> {
             messages: vec![oath_core::ids::EventId::generate()],
             after: Some(1),
         }),
+        DomainEvent::TurnMessageWithdrawn(oath_core::event::TurnMessageWithdrawn {
+            turn_id: TurnId::generate(),
+            message: oath_core::ids::EventId::generate(),
+        }),
         DomainEvent::AssistantMessageCompleted(AssistantMessageCompleted {
             cut_off: false,
             cut_by: None,

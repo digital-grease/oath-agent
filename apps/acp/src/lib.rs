@@ -9,8 +9,8 @@
 //! # What it translates
 //!
 //! - A session opens on the folder the editor names, created at once, loaded with its
-//!   history replayed, or resumed without it; closing one in the editor lets go of it here
-//!   and ends nothing.
+//!   history replayed, or resumed without it; closing one in the editor stops what is at work
+//!   in it, as the protocol has it, and ends the session itself no more than leaving does.
 //! - A prompt is the person's words, with the files the editor attached as
 //!   editor context; the answer streams as it arrives, and the prompt ends when the turn its
 //!   message started ends.
@@ -57,9 +57,13 @@
 //! - A prompt whose turn failed, or that its host's stop interrupted, is
 //!   answered with an error whose message is the turn's own reason, its
 //!   ending's detail, and whose data holds the outcome and every attempt
-//!   its chain made; a cancel is answered with what the turn came to,
-//!   `cancelled` when it ended cancelled and its real outcome when it ended
-//!   first.
+//!   its chain made. One the editor cancelled is answered `cancelled`, whatever
+//!   its turn came to and whatever it was: a turn, an undo, a file's password.
+//! - Messages are taken in the order they came: a cancel finds the prompt sent
+//!   right before it, stops the turn that was meant and none begun since, and a
+//!   session closed is closed before it is loaded again. What an editor is told
+//!   of a session comes after the answer that opened it, and what a prompt came
+//!   to after everything its turn showed.
 //! - A session whose folder no longer exists loads read only: its history
 //!   shown, every prompt refused naming the folder, and the editor's list,
 //!   which titles each session with its objective, marking it.
@@ -80,7 +84,6 @@
 use std::path::Path;
 
 use oath_protocol::client::{Client, EventStream};
-use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncWrite, BufReader};
 
 mod adapter;
@@ -136,7 +139,7 @@ where
     while let Some(read) = rpc::read_line(&mut input, &mut line).await? {
         if read == rpc::Line::TooLong {
             peer.respond(
-                Value::Null,
+                rpc::id_of(&line),
                 Err(rpc::RpcError::new(
                     rpc::code::INVALID_REQUEST,
                     "the message is larger than this agent reads",
@@ -154,21 +157,32 @@ where
             // first session at once is not refused for the order the two
             // happened to run in.
             rpc::Message::Request { id, method, params } if method == "initialize" => {
-                let reply = adapter.request(&method, params).await;
+                let ticket = adapter.arrives(&id, &method, &params);
+                let _held = adapter.until_answered(ticket);
+                let reply = adapter.answer(ticket, &method, params).await;
                 peer.respond(id, reply.result).await;
             }
             rpc::Message::Request { id, method, params } => {
                 let adapter = std::sync::Arc::clone(&adapter);
                 let peer = peer.clone();
+                // Known, and a close known to what comes after it, before the next
+                // message is read: a cancel sent right behind a prompt finds it.
+                let ticket = adapter.arrives(&id, &method, &params);
+                let held = adapter.until_answered(ticket);
                 tokio::spawn(async move {
-                    let reply = adapter.request(&method, params).await;
+                    let reply = adapter.answer(ticket, &method, params).await;
                     peer.respond(id, reply.result.clone()).await;
+                    drop(held);
                     adapter.follow(reply).await;
                 });
             }
             rpc::Message::Notification { method, params } => {
-                let adapter = std::sync::Arc::clone(&adapter);
-                tokio::spawn(async move { adapter.notified(&method, params).await });
+                // Marked before the next message is read, so that a prompt sent right
+                // behind a cancel is not what it cancels.
+                if let Some(meant) = adapter.marks(&method, &params) {
+                    let adapter = std::sync::Arc::clone(&adapter);
+                    tokio::spawn(async move { adapter.cancel(meant).await });
+                }
             }
             rpc::Message::Response { id, outcome } => peer.answered(&id, outcome),
             rpc::Message::Invalid { id, error } => peer.respond(id, Err(error)).await,

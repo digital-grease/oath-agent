@@ -1853,6 +1853,17 @@ fn a_runaway_loop_stops_on_its_budget() {
     assert_ne!(outcome.outcome, LoopOutcome::Failed);
     assert_eq!(outcome.model_calls, 3);
     assert!(outcome.failure.unwrap().contains("model calls"));
+    // Its end names the bound, for whoever reads no words.
+    let ending = (h.all_events().into_iter())
+        .find_map(|event| match event.payload {
+            DomainEvent::TurnCompleted(completed) => completed.ending,
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        ending.bound,
+        Some(oath_core::session::TurnBound::ModelCalls)
+    );
 }
 
 // A person's turn stopped at a limit their `[turn]` sets says how to go on and

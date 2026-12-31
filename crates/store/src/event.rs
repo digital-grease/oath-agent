@@ -115,8 +115,17 @@ pub enum StateMutation {
     HearInTurn {
         /// Which turn.
         turn_id: TurnId,
-        /// How many messages.
-        messages: u32,
+        /// The events of what was said: refused where one of them was taken back since they were
+        /// read.
+        messages: Vec<oath_core::ids::EventId>,
+    },
+    /// Take back what was said to a turn, with its `turn.message.withdrawn`: it is counted no more
+    /// where its turn was not given it, and none is begun to answer it after.
+    TakeBackFromTurn {
+        /// Which turn.
+        turn_id: TurnId,
+        /// The event of what was said.
+        message: oath_core::ids::EventId,
     },
     /// Refuse the commit while anything said to a turn is unheard: with the end of one that
     /// answered.
@@ -1715,7 +1724,10 @@ fn apply_mutation(
         }
         StateMutation::SayToTurn { turn_id } => session::say_to_turn(tx, *turn_id)?,
         StateMutation::HearInTurn { turn_id, messages } => {
-            session::hear_in_turn(tx, *turn_id, *messages)?;
+            session::hear_in_turn(tx, *turn_id, messages)?;
+        }
+        StateMutation::TakeBackFromTurn { turn_id, message } => {
+            session::take_back(tx, *turn_id, *message)?;
         }
         StateMutation::RequireHeard { turn_id } => session::require_heard(tx, *turn_id)?,
         StateMutation::InsertTask(t) => task::insert(tx, t)?,

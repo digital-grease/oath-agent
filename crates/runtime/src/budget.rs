@@ -234,6 +234,12 @@ pub const NO_PROGRESS: &str = "iterations without progress";
 /// The bound on a root turn's running time, as a stop names it, in seconds.
 pub const RUNNING_TIME: &str = "seconds of running time";
 
+/// The bound on what a turn's models read, as a stop names it.
+pub const INPUT_TOKENS: &str = "input tokens";
+
+/// The bound on a turn's sends to remote agents, as a stop names it.
+pub const EXTERNAL_CALLS: &str = "external calls";
+
 /// The bound on what a turn's models write, as a stop names it.
 pub const OUTPUT_TOKENS: &str = "output tokens";
 
@@ -264,6 +270,23 @@ impl std::fmt::Display for BudgetExhausted {
 }
 
 impl BudgetExhausted {
+    /// Which bound it is, as a turn's ending records it.
+    #[must_use]
+    pub fn turn_bound(&self) -> Option<oath_core::session::TurnBound> {
+        use oath_core::session::TurnBound as B;
+        Some(match self.bound {
+            MODEL_CALLS => B::ModelCalls,
+            TOOL_CALLS => B::ToolCalls,
+            NO_PROGRESS => B::NoProgress,
+            RUNNING_TIME => B::RunningTime,
+            INPUT_TOKENS => B::InputTokens,
+            OUTPUT_TOKENS => B::OutputTokens,
+            COST => B::Cost,
+            EXTERNAL_CALLS => B::ExternalCalls,
+            _ => return None,
+        })
+    }
+
     /// The `[turn]` key that sets this bound, for one a person's
     /// `config.toml` sets ([`crate::settings::TURN_KEYS`]); `None` for one
     /// only a delegation or an evaluation's case sets.
@@ -534,7 +557,7 @@ impl TurnBudget {
             && spent >= limit
         {
             return Err(BudgetExhausted {
-                bound: "external calls",
+                bound: EXTERNAL_CALLS,
                 limit,
                 spent,
             });
@@ -632,7 +655,7 @@ impl TurnBudget {
             && input_used.saturating_add(input) > limit
         {
             return Err(BudgetExhausted {
-                bound: "input tokens",
+                bound: INPUT_TOKENS,
                 limit,
                 spent: input_used.saturating_add(input),
             });
@@ -643,7 +666,7 @@ impl TurnBudget {
             let left = limit.saturating_sub(output_used);
             if left == 0 {
                 return Err(BudgetExhausted {
-                    bound: "output tokens",
+                    bound: OUTPUT_TOKENS,
                     limit,
                     spent: output_used,
                 });
@@ -672,7 +695,7 @@ impl TurnBudget {
                     .saturating_add(u128::from(output_price))
                     .div_ceil(1_000_000);
                 return Err(BudgetExhausted {
-                    bound: "cost",
+                    bound: COST,
                     limit,
                     spent: u64::try_from(u128::from(cost_used) + worst).unwrap_or(u64::MAX),
                 });
@@ -860,7 +883,7 @@ mod tests {
     fn exhaustion_is_never_an_ordinary_failure() {
         // And 20. The whole point of the outcome vocabulary.
         let exhausted = BudgetExhausted {
-            bound: "model calls",
+            bound: MODEL_CALLS,
             limit: 1,
             spent: 1,
         };
@@ -1174,7 +1197,7 @@ mod tests {
         }
         // A bound no `[turn]` key sets names none.
         let tokens = BudgetExhausted {
-            bound: "input tokens",
+            bound: INPUT_TOKENS,
             limit: 1,
             spent: 1,
         };

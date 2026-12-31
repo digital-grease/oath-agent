@@ -44,6 +44,8 @@ pub(crate) mod code {
     pub(crate) const INTERNAL_ERROR: i64 = -32603;
     /// What the request names does not exist.
     pub(crate) const RESOURCE_NOT_FOUND: i64 = -32002;
+    /// The request was cancelled, by the editor or for what it was part of.
+    pub(crate) const REQUEST_CANCELLED: i64 = -32800;
 }
 
 /// A JSON-RPC error, as sent or received.
@@ -84,6 +86,10 @@ impl RpcError {
 
     pub(crate) fn not_found(message: impl Into<String>) -> Self {
         Self::new(code::RESOURCE_NOT_FOUND, message)
+    }
+
+    pub(crate) fn cancelled(message: impl Into<String>) -> Self {
+        Self::new(code::REQUEST_CANCELLED, message)
     }
 
     fn to_value(&self) -> Value {
@@ -178,8 +184,26 @@ pub(crate) fn parse(line: &[u8]) -> Message {
 pub(crate) enum Line {
     /// A whole line, in the buffer, without its newline.
     Whole,
-    /// A line longer than [`MAX_LINE_BYTES`], read past and dropped.
+    /// A line longer than [`MAX_LINE_BYTES`], read past and dropped, its beginning in the buffer.
     TooLong,
+}
+
+/// How much of a line too long to be read is kept: where whoever wrote it says which request it is.
+const BEGINNING: usize = 4 * 1024;
+
+/// Which request the line that `began` so is, where that is said before what it holds.
+pub(crate) fn id_of(began: &[u8]) -> Value {
+    let began = String::from_utf8_lossy(began);
+    let before = began.split("\"params\"").next().unwrap_or_default();
+    let Some((_, rest)) = before.split_once("\"id\"") else {
+        return Value::Null;
+    };
+    let rest = rest.trim_start().trim_start_matches(':');
+    let mut values = serde_json::Deserializer::from_str(rest).into_iter::<Value>();
+    match values.next() {
+        Some(Ok(id @ (Value::Number(_) | Value::String(_)))) => id,
+        _ => Value::Null,
+    }
 }
 
 /// Read the next line into `buffer`, holding at most [`MAX_LINE_BYTES`] of
@@ -210,7 +234,8 @@ pub(crate) async fn read_line<R: AsyncBufRead + Unpin>(
         if !too_long {
             if buffer.len() + taken > MAX_LINE_BYTES {
                 too_long = true;
-                buffer.clear();
+                buffer.extend_from_slice(&available[..taken.min(BEGINNING)]);
+                buffer.truncate(BEGINNING);
             } else {
                 buffer.extend_from_slice(&available[..taken]);
             }
@@ -334,6 +359,42 @@ impl Peer {
 mod tests {
     use super::*;
 
+    // A line too long to be read is still somebody's request, which is answered by its own name.
+    #[tokio::test]
+    async fn a_line_too_long_says_which_request_it_was() {
+        use tokio::io::AsyncReadExt as _;
+        for (began, id) in [
+            (
+                r#"{"jsonrpc":"2.0","id":7,"method":"session/prompt","params":{"id":9"#,
+                json!(7),
+            ),
+            (
+                r#"{"method":"session/prompt", "id" : "a-1", "params":{"#,
+                json!("a-1"),
+            ),
+            (
+                r#"{"method":"session/prompt","params":{"id":9"#,
+                Value::Null,
+            ),
+            ("not one", Value::Null),
+        ] {
+            assert_eq!(id_of(began.as_bytes()), id, "{began}");
+        }
+        let began = r#"{"jsonrpc":"2.0","id":7,"method":"x","params":{"a":""#;
+        let long = tokio::io::repeat(b'x').take(MAX_LINE_BYTES as u64 + 10);
+        let input = began.as_bytes().chain(long).chain(&b"\"}}\n{}\n"[..]);
+        let mut input = tokio::io::BufReader::new(input);
+        let mut line = Vec::new();
+        let read = read_line(&mut input, &mut line).await.unwrap();
+        assert_eq!(read, Some(Line::TooLong));
+        assert_eq!(id_of(&line), json!(7));
+        assert_eq!(
+            read_line(&mut input, &mut line).await.unwrap(),
+            Some(Line::Whole)
+        );
+        assert_eq!(line, b"{}");
+    }
+
     #[test]
     fn each_kind_of_message_is_told_apart() {
         assert!(matches!(
@@ -383,7 +444,7 @@ mod tests {
             read_line(&mut reader, &mut buffer).await.unwrap(),
             Some(Line::TooLong)
         );
-        assert!(buffer.is_empty());
+        assert_eq!(buffer.len(), BEGINNING);
         assert_eq!(
             read_line(&mut reader, &mut buffer).await.unwrap(),
             Some(Line::Whole)

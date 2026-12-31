@@ -1003,6 +1003,8 @@ async fn cancelling_a_waiting_session_over_the_socket_withdraws_its_question() {
             oath_protocol::command::SessionCancelParams {
                 session_id,
                 reason: None,
+                turn_id: None,
+                message: None,
             },
         ))
         .await

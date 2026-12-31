@@ -36,6 +36,10 @@
       "description": "See [`TurnOutcome`].",
       "$ref": "#/$defs/TurnOutcome"
     },
+    "turn_bound": {
+      "description": "See [`TurnBound`].",
+      "$ref": "#/$defs/TurnBound"
+    },
     "reasoning_effort": {
       "description": "See [`ReasoningEffort`].",
       "$ref": "#/$defs/ReasoningEffort"
@@ -270,6 +274,7 @@
     "task_field",
     "turn_state",
     "turn_outcome",
+    "turn_bound",
     "reasoning_effort",
     "reasoning_source",
     "structured_output_mechanism",
@@ -698,6 +703,56 @@
         }
       ]
     },
+    "TurnBound": {
+      "description": "What a turn is bounded in, as the wire describes it: a deliberate copy, for the\nreason given on [`SessionState`].",
+      "oneOf": [
+        {
+          "description": "How many calls of a model it makes.",
+          "type": "string",
+          "const": "MODEL_CALLS"
+        },
+        {
+          "description": "How many tools it calls.",
+          "type": "string",
+          "const": "TOOL_CALLS"
+        },
+        {
+          "description": "How often it goes round with nothing of its task changed.",
+          "type": "string",
+          "const": "NO_PROGRESS"
+        },
+        {
+          "description": "How long it runs.",
+          "type": "string",
+          "const": "RUNNING_TIME"
+        },
+        {
+          "description": "What its models read.",
+          "type": "string",
+          "const": "INPUT_TOKENS"
+        },
+        {
+          "description": "What they write.",
+          "type": "string",
+          "const": "OUTPUT_TOKENS"
+        },
+        {
+          "description": "What it costs.",
+          "type": "string",
+          "const": "COST"
+        },
+        {
+          "description": "How often it sends to remote agents.",
+          "type": "string",
+          "const": "EXTERNAL_CALLS"
+        },
+        {
+          "description": "One a newer host names.",
+          "type": "string",
+          "const": "OTHER"
+        }
+      ]
+    },
     "ReasoningEffort": {
       "description": "How much reasoning a route asked for, or a session's turns prefer, as\nthe wire describes it.\n\nA deliberate copy, for the reason given on [`SessionState`]. Not carried by\nany event this build exposes; a session's snapshot carries it\n([`ReasoningSummary`]), and `session.set_reasoning` takes it.",
       "oneOf": [
@@ -780,6 +835,7 @@
         "turn.waiting",
         "turn.message.received",
         "turn.message.heard",
+        "turn.message.withdrawn",
         "tool.call.requested",
         "operation.started",
         "operation.completed",

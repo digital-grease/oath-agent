@@ -644,6 +644,33 @@ pub struct TurnEnding {
     /// otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_last_alive_at: Option<Timestamp>,
+    /// For a turn that ended [`LoopOutcome::BudgetExhausted`], the bound it reached. Absent
+    /// otherwise, and for a turn recorded before it was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bound: Option<TurnBound>,
+}
+
+/// What a turn is bounded in. Closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum TurnBound {
+    /// How many calls of a model it makes.
+    ModelCalls,
+    /// How many tools it calls.
+    ToolCalls,
+    /// How often it goes round with nothing of its task changed.
+    NoProgress,
+    /// How long it runs.
+    RunningTime,
+    /// What its models read.
+    InputTokens,
+    /// What they write.
+    OutputTokens,
+    /// What it costs.
+    Cost,
+    /// How often it sends to remote agents.
+    ExternalCalls,
 }
 
 /// One attempt of a failed chain, as a turn's ending names it.
@@ -832,6 +859,7 @@ impl TurnEnding {
             detail: bounded_words(detail, Self::DETAIL_CHARS),
             attempts: Vec::new(),
             host_last_alive_at: None,
+            bound: None,
         }
     }
 

@@ -67,6 +67,8 @@ pub struct SessionWorker {
     /// a cancel be answered and then be followed by a turn the client believed it
     /// had cancelled.
     in_flight: std::sync::Mutex<Vec<(u64, Cancellation)>>,
+    /// Which of them runs, for a cancel that names what it is of.
+    running: std::sync::Mutex<Option<u64>>,
     /// Tickets, so a finishing turn removes its own handle rather than whichever
     /// one happens to be last.
     next_ticket: AtomicU64,
@@ -95,9 +97,27 @@ impl SessionWorker {
         let ticket = self.next_ticket.fetch_add(1, Ordering::Relaxed);
         self.register(ticket, &cancellation);
         let _queued = self.turn_lock.lock().await;
+        self.runs(Some(ticket));
         let outcome = work(cancellation).await;
+        self.runs(None);
         self.unregister(ticket);
         outcome
+    }
+
+    fn runs(&self, ticket: Option<u64>) {
+        *(self.running.lock()).unwrap_or_else(std::sync::PoisonError::into_inner) = ticket;
+    }
+
+    /// Ask the continuation that runs to stop, and none that waits behind it: what a client says of
+    /// one turn is not of what was asked after it. Whether one runs.
+    pub fn cancel_running(&self) -> bool {
+        let running = *(self.running.lock()).unwrap_or_else(std::sync::PoisonError::into_inner);
+        let held = (self.in_flight.lock()).unwrap_or_else(std::sync::PoisonError::into_inner);
+        let runs = held.iter().find(|(ticket, _)| Some(*ticket) == running);
+        if let Some((_, cancellation)) = runs {
+            cancellation.cancel();
+        }
+        runs.is_some()
     }
 
     fn register(&self, ticket: u64, cancellation: &Cancellation) {
@@ -218,6 +238,7 @@ impl SessionRegistry {
             started_at: self.clock.now(),
             turn_lock: tokio::sync::Mutex::new(()),
             in_flight: std::sync::Mutex::new(Vec::new()),
+            running: std::sync::Mutex::default(),
             next_ticket: AtomicU64::new(0),
             leases: AtomicU64::new(1),
         });

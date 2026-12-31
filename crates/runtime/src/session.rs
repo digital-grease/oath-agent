@@ -65,7 +65,7 @@ mod restore_listing;
 mod restore_plan;
 mod said;
 pub use said::Said;
-pub(crate) use said::{heard_in, said_to};
+pub(crate) use said::{as_it_stands, heard_in, said_to, taken_back_unheard};
 mod sign_in_waits;
 mod waits;
 
@@ -444,6 +444,41 @@ pub trait SessionRuntime: Send + Sync + std::fmt::Debug {
         Err(RuntimeError::Refused(
             "this runtime's turns hear nothing as they work".to_owned(),
         ))
+    }
+
+    /// Take back, as `by`, its person, what was said to a turn of the session's and recorded at `at`:
+    /// its model is not given it where it was not yet, and none is begun to answer it. Which turn is
+    /// to be stopped for it, where one is at work on that alone.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::Refused`] for another person's session, where nothing was said there,
+    /// and by a runtime whose turns hear nothing.
+    fn take_back(
+        &self,
+        by: PrincipalId,
+        session_id: SessionId,
+        at: oath_core::event::GlobalSeq,
+    ) -> RuntimeResult<Option<oath_core::ids::TurnId>> {
+        let _ = (by, session_id, at);
+        Err(RuntimeError::Refused(
+            "this runtime's turns hear nothing as they work".to_owned(),
+        ))
+    }
+
+    /// Answer what was said to turns of the session's that ended without answering it, where a turn
+    /// that would have been answered before it was stopped alone.
+    ///
+    /// # Errors
+    ///
+    /// As [`SessionRuntime::prompt`].
+    async fn answer_the_rest(
+        &self,
+        session_id: SessionId,
+        cancellation: Cancellation,
+    ) -> RuntimeResult<Option<TurnOutcome>> {
+        let _ = (session_id, cancellation);
+        Ok(None)
     }
 
     /// Resume the session's waiting turn, once every question it raised has
@@ -1432,7 +1467,8 @@ impl InProcessSessionRuntime {
         message.extend(received.taints.iter().cloned());
         let trigger = self.writer.commit_all(message)?.remove(0);
         if from_person {
-            self.taken(&identity, task.id, trigger.id, instruction, &received)?;
+            self.taken(&identity, task.id, &received);
+            self.remember_what_was_asked(&identity, task.id, trigger.id, instruction)?;
         } else {
             self.given.taken(session_id, &received.message.files);
         }
@@ -1525,22 +1561,25 @@ impl InProcessSessionRuntime {
         })
     }
 
-    /// What follows once a person's message, the event `message_id`, is recorded: its files are
-    /// taken, the links its prompt's answer gave reach the task from its server, and what it
-    /// asks to have remembered is proposed, cited to it.
-    fn taken(
-        &self,
-        identity: &SessionIdentity,
-        task_id: TaskId,
-        message_id: oath_core::ids::EventId,
-        words: &str,
-        received: &Received,
-    ) -> RuntimeResult<()> {
+    /// What follows once a person's message is recorded: its files are taken, and the links its
+    /// prompt's answer gave reach the task from its server.
+    fn taken(&self, identity: &SessionIdentity, task_id: TaskId, received: &Received) {
         self.given
             .taken(identity.session_id, &received.message.files);
         if let Some((host, invoked)) = &received.invoked {
             host.reached(task_id, invoked.invocation.integration_id, &invoked.links);
         }
+    }
+
+    /// What a person's prompt, the event `message_id`, asks to have remembered is proposed, cited to
+    /// it.
+    fn remember_what_was_asked(
+        &self,
+        identity: &SessionIdentity,
+        task_id: TaskId,
+        message_id: oath_core::ids::EventId,
+        words: &str,
+    ) -> RuntimeResult<()> {
         if self.memory_in_effect().is_some() {
             self.memory.remember_in_message(
                 &crate::memory::Origin {
@@ -4577,6 +4616,9 @@ impl InProcessSessionRuntime {
         if self.memory_in_effect().is_none() {
             return;
         }
+        if let Err(error) = self.remember_what_was_said(session_id) {
+            tracing::warn!(%error, %session_id, "what was said was not read for what to remember");
+        }
         // The curator's call is a model call, which a paused session does
         // not start: its proposals wait for the next pass after it is resumed.
         if self
@@ -5664,6 +5706,23 @@ impl SessionRuntime for InProcessSessionRuntime {
     ) -> RuntimeResult<Said> {
         self.said(by, session_id, words, attachments, invoked, now)
             .await
+    }
+
+    fn take_back(
+        &self,
+        by: PrincipalId,
+        session_id: SessionId,
+        at: oath_core::event::GlobalSeq,
+    ) -> RuntimeResult<Option<oath_core::ids::TurnId>> {
+        self.taken_back(by, session_id, at)
+    }
+
+    async fn answer_the_rest(
+        &self,
+        session_id: SessionId,
+        cancellation: Cancellation,
+    ) -> RuntimeResult<Option<TurnOutcome>> {
+        self.answer_left(session_id, &cancellation, None).await
     }
 
     async fn give_file(

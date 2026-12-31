@@ -1233,6 +1233,13 @@ async fn an_answer_to_a_question_carries_the_files_given_with_it() {
         .await
         .unwrap();
     let notes = give(&host, session, &notes, None, false).await.unwrap();
+    // Its contents are kept without the password, and it is said that it had one.
+    for (given, had_one) in [(&plan, true), (&notes, false)] {
+        assert!(
+            matches!(given, Given::Held { file, .. } if file.was_locked == had_one),
+            "{given:?}"
+        );
+    }
     let outcome = host
         .prompt_from(
             session,

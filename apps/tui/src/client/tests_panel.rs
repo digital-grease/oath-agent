@@ -598,6 +598,32 @@ fn what_is_said_to_a_turn_is_marked_until_its_agent_has_read_it() {
     assert!(shown(&state).contains("your agent stops to read this"));
 }
 
+// Words that were taken back are marked no more, what was said beside them is, and it is said that no
+// answer comes to them.
+#[test]
+fn words_that_were_taken_back_wait_to_be_read_no_more() {
+    let mut state = client((80, 24));
+    said(&mut state, PublicEvent::TurnStarted, serde_json::json!({}));
+    for (id, text) in [("event_1", "and its docs"), ("event_2", "and its tests")] {
+        let words = serde_json::json!({ "content": { "text": text }, "message_id": id });
+        said(&mut state, PublicEvent::TurnMessageReceived, words);
+    }
+    let shown = |state: &ClientState| screen(state).join("\n");
+    assert_eq!(
+        shown(&state).matches("your agent reads this when").count(),
+        2
+    );
+    let back = serde_json::json!({ "message": "event_1" });
+    said(&mut state, PublicEvent::TurnMessageWithdrawn, back);
+    let now = shown(&state);
+    assert_eq!(
+        now.matches("your agent reads this when").count(),
+        1,
+        "{now}"
+    );
+    assert!(now.contains("you took back what you said"), "{now}");
+}
+
 // What is a prompt is told as the session loop tells it, by the one table: a
 // line beginning with `:` and no letter is a prompt, held while a question
 // waits as any prompt is, never sent to be taken as a new one; and a prompt

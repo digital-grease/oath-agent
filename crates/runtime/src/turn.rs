@@ -1167,6 +1167,10 @@ impl<'a> TurnRunner<'a> {
         ended: &mut Option<EventId>,
     ) -> RuntimeResult<TurnOutcome> {
         let mut provider_attempts = Vec::new();
+        let bound = match &stop {
+            Err(StopReason::Budget(exhausted)) => exhausted.turn_bound(),
+            _ => None,
+        };
         let (outcome, failure) = match stop {
             Ok(outcome) => (outcome, None),
             Err(StopReason::Budget(exhausted)) => (
@@ -1295,8 +1299,11 @@ impl<'a> TurnRunner<'a> {
                         turn_id,
                         outcome,
                         ending_words.as_deref(),
-                        provider_attempts,
-                        stopped_at,
+                        Whence {
+                            attempts: provider_attempts,
+                            host_last_alive_at: stopped_at,
+                            bound: bound.filter(|_| outcome == LoopOutcome::BudgetExhausted),
+                        },
                         // What it used, summed over every invocation of
                         // every run of its loop.
                         crate::usage::of_turn_in(self.writer.database(), turn_id),
@@ -8417,6 +8424,17 @@ impl From<oath_store::StoreError> for StopReason {
     }
 }
 
+/// What a turn's end came of, beside its words.
+#[derive(Debug, Default)]
+struct Whence {
+    /// Each attempt of a failure in the provider.
+    attempts: Vec<oath_core::session::TurnAttempt>,
+    /// When its host, stopped as it ran, last showed that it was alive.
+    host_last_alive_at: Option<oath_core::time::Timestamp>,
+    /// The bound it reached.
+    bound: Option<oath_core::session::TurnBound>,
+}
+
 /// A turn's end, saying why in the person's words wherever the loop has
 /// words for it, and for a turn its provider failed each attempt: the record
 /// the shell, the full-screen client and the editor all read. Held to its own
@@ -8427,8 +8445,7 @@ fn turn_completed(
     turn_id: TurnId,
     outcome: LoopOutcome,
     failure: Option<&str>,
-    attempts: Vec<oath_core::session::TurnAttempt>,
-    host_last_alive_at: Option<oath_core::time::Timestamp>,
+    whence: Whence,
     usage: Option<oath_core::session::TurnUsage>,
 ) -> oath_core::event::TurnCompleted {
     let mut completed = oath_core::event::TurnCompleted::plain(turn_id, outcome);
@@ -8444,8 +8461,9 @@ fn turn_completed(
     // A turn its host's stop interrupted names the stop's own time as its
     // host's last sign of life.
     completed.ending = failure.map(|detail| oath_core::session::TurnEnding {
-        attempts,
-        host_last_alive_at,
+        attempts: whence.attempts,
+        host_last_alive_at: whence.host_last_alive_at,
+        bound: whence.bound,
         ..oath_core::session::TurnEnding::new(detail)
     });
     if completed.validate().is_err() {
