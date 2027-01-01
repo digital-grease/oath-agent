@@ -32,7 +32,7 @@ enum Choice {
 
 /// `oath setup --search`.
 pub(super) fn run(cli: &crate::Cli, args: &SetupArgs) -> Result<(), CliError> {
-    let mut files = Files::read(super::person_directory()?)?;
+    let mut files = super::read_files()?;
     let asker = Asker::for_answers(&args.answers);
     options::set_by_flags(&mut files, None, &args.answers.set)?;
     let named = args
@@ -274,7 +274,7 @@ pub(super) fn offer_after_setup(
     plan: &Plan,
     asker: &Asker,
 ) -> Result<(), CliError> {
-    let files = Files::read(super::person_directory()?)?;
+    let files = super::read_files()?;
     let said = files
         .file(Which::Config)
         .is_ok_and(|file| file.doc.get("search").is_some());

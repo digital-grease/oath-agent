@@ -582,6 +582,7 @@ pub mod notify;
 pub mod observation;
 pub mod options;
 mod pause;
+pub mod person_files;
 pub mod plugin_delivery;
 pub mod plugins;
 pub mod policy_files;
@@ -618,6 +619,7 @@ pub mod tools;
 pub mod turn;
 pub mod usage;
 pub mod waits;
+pub mod whose;
 pub mod working_memory;
 pub mod workspaces;
 

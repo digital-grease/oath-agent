@@ -24,7 +24,9 @@ use oath_runtime::options::{Offered, PROGRAM};
 use oath_runtime::program_access;
 use toml_edit::{Array, DocumentMut, Item, Table, value};
 
-use super::options::{DEFAULT, held_in, put, read, shown};
+use oath_runtime::person_files::{DEFAULT, held_in, put, shown};
+
+use super::options::read;
 use super::{Asker, difference, existing, person_directory, write_whole};
 use crate::accounts::Store;
 use crate::{Cli, CliError};

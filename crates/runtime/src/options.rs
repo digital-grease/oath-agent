@@ -23,6 +23,7 @@ use oath_inference::configuration::{
 };
 
 use crate::settings;
+use crate::whose::{Change, Seen, Unset, Whose};
 
 /// The largest whole number a file holds.
 const ANY: u64 = i64::MAX.unsigned_abs();
@@ -120,6 +121,10 @@ pub struct Offered {
     pub unset: &'static str,
     /// An answer it takes.
     pub example: &'static str,
+    /// What of its value an agent is shown.
+    pub seen: Seen,
+    /// Whose each way of changing it is to apply, where an agent proposes it.
+    pub change: Change,
 }
 
 /// Settings about one thing.
@@ -345,6 +350,27 @@ const WAITING: Takes = Takes::Whole {
 };
 const TOKENS: Takes = Takes::Whole { from: 1, to: ANY };
 
+/// A change nobody need think about.
+const YES: Whose = Whose::Yes;
+const PROGRAM_RUNS: Whose = Whose::Hand("it names a program, which would run as you");
+const WHERE_WORDS_GO: Whose = Whose::Hand("it decides where your words go");
+const GIVES_MORE: Whose = Whose::Hand("it lets agents do more, or for longer");
+const SPENDS_MORE: Whose = Whose::Hand("it lets more be spent");
+const SAID_OF_A_MODEL: Whose =
+    Whose::Hand("it says what a model can do, which oath then relies on");
+const CALLS_MOVE: Whose = Whose::Hand("calls could go to another deployment");
+const WHO_IS_FOLLOWED: Whose = Whose::Hand("it decides whose instructions are followed");
+const WHAT_COMMANDS_GET: Whose = Whose::Hand("it changes what every command is given");
+const LESS_TO_UNDO: Whose = Whose::Hand("less of what an agent does could be undone");
+const LESS_CHECKED: Whose = Whose::Hand("less is checked before a change reaches your folder");
+const AT_ONCE_MORE: Whose = Whose::Hand("more of them work, and spend, at once");
+/// A limit on what a turn or a task may do or spend: one nobody set is as much as there is.
+const LIMIT: Change = Change::Amount {
+    less: YES,
+    more: Whose::Hand("it lets more be done, or spent, before it stops"),
+    unset: Unset::Most,
+};
+
 /// Every setting offered, by what it is about.
 pub const GROUPS: &[Group] = &[
     Group {
@@ -356,6 +382,8 @@ pub const GROUPS: &[Group] = &[
                 takes: Takes::Numbers(prices),
                 unset: "none: its turns are shown as not priced",
                 example: "input=2 output=10 cached_input=0.1",
+                seen: Seen::Value,
+                change: Change::Always(SPENDS_MORE),
             },
             Offered {
                 key: "deployment.workloads",
@@ -363,6 +391,8 @@ pub const GROUPS: &[Group] = &[
                 takes: Takes::SomeOf(workloads),
                 unset: "all agents' work, and none of memory's",
                 example: "AGENT_FOREGROUND AGENT_SUBTASK MEMORY_EXTRACTION",
+                seen: Seen::Value,
+                change: Change::Always(WHERE_WORDS_GO),
             },
             Offered {
                 key: "deployment.policy_tags",
@@ -370,6 +400,8 @@ pub const GROUPS: &[Group] = &[
                 takes: Takes::SomeOf(policy_tags),
                 unset: "none",
                 example: "NO_EXTERNAL_RETENTION",
+                seen: Seen::Value,
+                change: Change::Always(WHERE_WORDS_GO),
             },
             Offered {
                 key: "deployment.timeout_seconds",
@@ -378,6 +410,12 @@ pub const GROUPS: &[Group] = &[
                 unset: "600 for an answer sent whole; a streamed one, once it has begun, an \
                         hour from a provider and no limit from a server of yours",
                 example: "900",
+                seen: Seen::Value,
+                change: Change::Amount {
+                    less: CALLS_MOVE,
+                    more: Whose::Said("you may wait longer for one that does not answer"),
+                    unset: Unset::Unknown,
+                },
             },
             Offered {
                 key: "deployment.first_event_seconds",
@@ -385,6 +423,12 @@ pub const GROUPS: &[Group] = &[
                 takes: SECONDS,
                 unset: "60, or as long as stall_seconds for a server of yours",
                 example: "120",
+                seen: Seen::Value,
+                change: Change::Amount {
+                    less: CALLS_MOVE,
+                    more: Whose::Said("you may wait longer for one that does not answer"),
+                    unset: Unset::Unknown,
+                },
             },
             Offered {
                 key: "deployment.stall_seconds",
@@ -392,6 +436,12 @@ pub const GROUPS: &[Group] = &[
                 takes: SECONDS,
                 unset: "300, and longer where a model thinks without a sign of it",
                 example: "600",
+                seen: Seen::Value,
+                change: Change::Amount {
+                    less: CALLS_MOVE,
+                    more: Whose::Said("you may wait longer for one that does not answer"),
+                    unset: Unset::Unknown,
+                },
             },
             Offered {
                 key: "deployment.prompt_cache",
@@ -401,6 +451,10 @@ pub const GROUPS: &[Group] = &[
                 unset: "auto: an hour at Anthropic in a turn you watch, and as long as the \
                         provider does by default otherwise",
                 example: "long",
+                seen: Seen::Value,
+                change: Change::Always(Whose::Said(
+                    "it changes how long its provider keeps your words, and what writing them there costs",
+                )),
             },
             Offered {
                 key: "deployment.thinking_shown",
@@ -410,6 +464,10 @@ pub const GROUPS: &[Group] = &[
                 unset: "auto: what a Claude model writes for you between its steps, or else a \
                         summary of its thinking; `:thinking` hides either",
                 example: "summaries",
+                seen: Seen::Value,
+                change: Change::Always(Whose::Said(
+                    "you see more or less of what a model does as it works",
+                )),
             },
             Offered {
                 key: "deployment.connection",
@@ -419,6 +477,8 @@ pub const GROUPS: &[Group] = &[
                 unset: "auto: one connection at OpenAI's own addresses, and requests where that \
                         cannot be had",
                 example: "http",
+                seen: Seen::Value,
+                change: Change::Always(YES),
             },
             Offered {
                 key: "deployment.speed",
@@ -428,6 +488,12 @@ pub const GROUPS: &[Group] = &[
                 takes: Takes::OneOf(speeds),
                 unset: "the ordinary speed, or what your OpenAI project is set to",
                 example: "fast",
+                seen: Seen::Value,
+                change: Change::Ranked {
+                    order: speeds,
+                    less: YES,
+                    more: SPENDS_MORE,
+                },
             },
             Offered {
                 key: "deployment.inference_geo",
@@ -436,6 +502,8 @@ pub const GROUPS: &[Group] = &[
                 takes: Takes::OneOf(geos),
                 unset: "wherever Anthropic has room, or what your workspace is set to",
                 example: "us",
+                seen: Seen::Value,
+                change: Change::Always(WHERE_WORDS_GO),
             },
             Offered {
                 key: "deployment.verbosity",
@@ -443,6 +511,12 @@ pub const GROUPS: &[Group] = &[
                 takes: Takes::OneOf(verbosities),
                 unset: "as many as the model does by itself",
                 example: "low",
+                seen: Seen::Value,
+                change: Change::Ranked {
+                    order: verbosities,
+                    less: YES,
+                    more: Whose::Said("more is written, and paid for"),
+                },
             },
             Offered {
                 key: "deployment.reasoning_mode",
@@ -451,6 +525,8 @@ pub const GROUPS: &[Group] = &[
                 takes: Takes::OneOf(reasoning_modes),
                 unset: "as its level says",
                 example: "pro",
+                seen: Seen::Value,
+                change: Change::Always(Whose::Said("it costs more, or less")),
             },
             Offered {
                 key: "deployment.headers",
@@ -460,6 +536,8 @@ pub const GROUPS: &[Group] = &[
                 takes: Takes::Table,
                 unset: "none",
                 example: "{ OpenAI-Project = \"proj_1\" }",
+                seen: Seen::ThatItIsSet,
+                change: Change::Always(WHERE_WORDS_GO),
             },
             Offered {
                 key: "deployment.identify",
@@ -469,6 +547,8 @@ pub const GROUPS: &[Group] = &[
                 takes: Takes::YesNo,
                 unset: "no",
                 example: "yes",
+                seen: Seen::Value,
+                change: Change::Always(WHERE_WORDS_GO),
             },
             Offered {
                 key: "deployment.request",
@@ -477,6 +557,8 @@ pub const GROUPS: &[Group] = &[
                 takes: Takes::Table,
                 unset: "none: the server's own",
                 example: "{ temperature = 0.6 }",
+                seen: Seen::ThatItIsSet,
+                change: Change::Always(WHERE_WORDS_GO),
             },
             Offered {
                 key: "deployment.local_network",
@@ -485,6 +567,8 @@ pub const GROUPS: &[Group] = &[
                 takes: Takes::YesNo,
                 unset: "no",
                 example: "yes",
+                seen: Seen::Value,
+                change: Change::Always(WHERE_WORDS_GO),
             },
             Offered {
                 key: "deployment.slots",
@@ -495,6 +579,8 @@ pub const GROUPS: &[Group] = &[
                 },
                 unset: "1 for a server on this machine or its network, else no limit of its own",
                 example: "2",
+                seen: Seen::Value,
+                change: Change::Always(YES),
             },
             Offered {
                 key: "deployment.context_limit",
@@ -502,6 +588,12 @@ pub const GROUPS: &[Group] = &[
                 takes: TOKENS,
                 unset: "its model's",
                 example: "128000",
+                seen: Seen::Value,
+                change: Change::Amount {
+                    less: YES,
+                    more: SAID_OF_A_MODEL,
+                    unset: Unset::Unknown,
+                },
             },
             Offered {
                 key: "deployment.tools",
@@ -509,6 +601,8 @@ pub const GROUPS: &[Group] = &[
                 takes: Takes::YesNo,
                 unset: "as its model",
                 example: "yes",
+                seen: Seen::Value,
+                change: Change::Always(SAID_OF_A_MODEL),
             },
             Offered {
                 key: "deployment.structured_output",
@@ -517,6 +611,8 @@ pub const GROUPS: &[Group] = &[
                 takes: Takes::YesNo,
                 unset: "as its model",
                 example: "yes",
+                seen: Seen::Value,
+                change: Change::Always(SAID_OF_A_MODEL),
             },
             Offered {
                 key: "deployment.reasoning",
@@ -524,6 +620,8 @@ pub const GROUPS: &[Group] = &[
                 takes: Takes::SomeOf(levels),
                 unset: "as its model",
                 example: "OFF LOW MEDIUM HIGH",
+                seen: Seen::Value,
+                change: Change::Always(SAID_OF_A_MODEL),
             },
             Offered {
                 key: "deployment.region",
@@ -531,6 +629,8 @@ pub const GROUPS: &[Group] = &[
                 takes: Takes::Text,
                 unset: "none",
                 example: "us-east-1",
+                seen: Seen::Value,
+                change: Change::Always(Whose::Said("it changes no request that is sent")),
             },
             Offered {
                 key: "deployment.service_tier",
@@ -538,6 +638,8 @@ pub const GROUPS: &[Group] = &[
                 takes: Takes::Text,
                 unset: "none",
                 example: "standard",
+                seen: Seen::Value,
+                change: Change::Always(Whose::Said("it changes no request that is sent")),
             },
             Offered {
                 key: "credential.environment",
@@ -545,6 +647,8 @@ pub const GROUPS: &[Group] = &[
                 takes: Takes::Text,
                 unset: "none",
                 example: "WORK_API_KEY",
+                seen: Seen::Value,
+                change: Change::Always(WHERE_WORDS_GO),
             },
         ],
     },
@@ -557,6 +661,12 @@ pub const GROUPS: &[Group] = &[
                 takes: TOKENS,
                 unset: "required",
                 example: "200000",
+                seen: Seen::Value,
+                change: Change::Amount {
+                    less: YES,
+                    more: SAID_OF_A_MODEL,
+                    unset: Unset::Unknown,
+                },
             },
             Offered {
                 key: "model.output_limit",
@@ -564,6 +674,12 @@ pub const GROUPS: &[Group] = &[
                 takes: TOKENS,
                 unset: "required",
                 example: "64000",
+                seen: Seen::Value,
+                change: Change::Amount {
+                    less: YES,
+                    more: SAID_OF_A_MODEL,
+                    unset: Unset::Unknown,
+                },
             },
             Offered {
                 key: "model.modalities",
@@ -571,6 +687,8 @@ pub const GROUPS: &[Group] = &[
                 takes: Takes::SomeOf(modalities),
                 unset: "TEXT",
                 example: "TEXT IMAGE",
+                seen: Seen::Value,
+                change: Change::Always(SAID_OF_A_MODEL),
             },
             Offered {
                 key: "model.tools",
@@ -578,6 +696,8 @@ pub const GROUPS: &[Group] = &[
                 takes: Takes::YesNo,
                 unset: "not said: a probe finds out",
                 example: "yes",
+                seen: Seen::Value,
+                change: Change::Always(SAID_OF_A_MODEL),
             },
             Offered {
                 key: "model.structured_output",
@@ -585,6 +705,8 @@ pub const GROUPS: &[Group] = &[
                 takes: Takes::YesNo,
                 unset: "not said: a probe finds out",
                 example: "yes",
+                seen: Seen::Value,
+                change: Change::Always(SAID_OF_A_MODEL),
             },
             Offered {
                 key: "model.reasoning",
@@ -592,6 +714,8 @@ pub const GROUPS: &[Group] = &[
                 takes: Takes::SomeOf(levels),
                 unset: "not said: a probe finds out",
                 example: "OFF LOW MEDIUM HIGH",
+                seen: Seen::Value,
+                change: Change::Always(SAID_OF_A_MODEL),
             },
             Offered {
                 key: "model.image_long_edge",
@@ -603,6 +727,8 @@ pub const GROUPS: &[Group] = &[
                 },
                 unset: "scaled only where its provider would refuse the image",
                 example: "1568",
+                seen: Seen::Value,
+                change: Change::Always(YES),
             },
             Offered {
                 key: "model.quality",
@@ -611,6 +737,8 @@ pub const GROUPS: &[Group] = &[
                 takes: Takes::Numbers(workloads),
                 unset: "100 for all of it",
                 example: "AGENT_FOREGROUND=90 VERIFICATION=80",
+                seen: Seen::Value,
+                change: Change::Always(YES),
             },
             Offered {
                 key: "model.lifecycle",
@@ -619,6 +747,8 @@ pub const GROUPS: &[Group] = &[
                 takes: Takes::OneOf(lifecycles),
                 unset: "ACTIVE",
                 example: "DEPRECATED",
+                seen: Seen::Value,
+                change: Change::Always(YES),
             },
             Offered {
                 key: "model.family",
@@ -626,6 +756,8 @@ pub const GROUPS: &[Group] = &[
                 takes: Takes::Text,
                 unset: "required",
                 example: "claude",
+                seen: Seen::Value,
+                change: Change::Always(YES),
             },
             Offered {
                 key: "model.version",
@@ -633,6 +765,8 @@ pub const GROUPS: &[Group] = &[
                 takes: Takes::Text,
                 unset: "required",
                 example: "sonnet-5.5",
+                seen: Seen::Value,
+                change: Change::Always(YES),
             },
             Offered {
                 key: "model.after_refusal",
@@ -641,6 +775,11 @@ pub const GROUPS: &[Group] = &[
                 takes: Takes::Text,
                 unset: "none: the turn ends, saying why",
                 example: "sonnet",
+                seen: Seen::Value,
+                change: Change::Set {
+                    away: Whose::Said("a turn whose model declines ends there"),
+                    to: WHERE_WORDS_GO,
+                },
             },
             Offered {
                 key: "model.provider_agnostic_name",
@@ -648,6 +787,8 @@ pub const GROUPS: &[Group] = &[
                 takes: Takes::Text,
                 unset: "none",
                 example: "qwen3-coder-30b",
+                seen: Seen::Value,
+                change: Change::Always(YES),
             },
         ],
     },
@@ -661,6 +802,8 @@ pub const GROUPS: &[Group] = &[
                 takes: Takes::OneOf(presets),
                 unset: "balanced",
                 example: "cheap",
+                seen: Seen::Value,
+                change: Change::Always(YES),
             },
             Offered {
                 key: "routing.cost_weight",
@@ -668,6 +811,8 @@ pub const GROUPS: &[Group] = &[
                 takes: PERCENT,
                 unset: "the preset's: 20 for balanced",
                 example: "40",
+                seen: Seen::Value,
+                change: Change::Always(YES),
             },
             Offered {
                 key: "routing.latency_weight",
@@ -675,6 +820,8 @@ pub const GROUPS: &[Group] = &[
                 takes: PERCENT,
                 unset: "the preset's: 0 for balanced",
                 example: "30",
+                seen: Seen::Value,
+                change: Change::Always(YES),
             },
             Offered {
                 key: "routing.local_first_margin",
@@ -683,6 +830,8 @@ pub const GROUPS: &[Group] = &[
                 takes: PERCENT,
                 unset: "the preset's: 0 for balanced",
                 example: "25",
+                seen: Seen::Value,
+                change: Change::Always(YES),
             },
             Offered {
                 key: "routing.minimum_quality",
@@ -691,6 +840,8 @@ pub const GROUPS: &[Group] = &[
                 takes: Takes::Numbers(workloads),
                 unset: "none",
                 example: "AGENT_FOREGROUND=80",
+                seen: Seen::Value,
+                change: Change::Always(YES),
             },
         ],
     },
@@ -703,6 +854,11 @@ pub const GROUPS: &[Group] = &[
             takes: Takes::SomeOf(capabilities),
             unset: "every one the built-in tools use",
             example: "filesystem.read process.exec",
+            seen: Seen::Value,
+            change: Change::Items {
+                fewer: YES,
+                more: GIVES_MORE,
+            },
         }],
     },
     Group {
@@ -714,6 +870,10 @@ pub const GROUPS: &[Group] = &[
                 takes: Takes::OneOf(level_words),
                 unset: "medium",
                 example: "high",
+                seen: Seen::Value,
+                change: Change::Always(Whose::Said(
+                    "it costs more or less, and takes longer or less long, by which models answer",
+                )),
             },
             Offered {
                 key: "turn.max_model_calls",
@@ -721,6 +881,8 @@ pub const GROUPS: &[Group] = &[
                 takes: CALLS,
                 unset: "no limit",
                 example: "200",
+                seen: Seen::Value,
+                change: LIMIT,
             },
             Offered {
                 key: "turn.max_tool_calls",
@@ -728,6 +890,8 @@ pub const GROUPS: &[Group] = &[
                 takes: CALLS,
                 unset: "no limit",
                 example: "800",
+                seen: Seen::Value,
+                change: LIMIT,
             },
             Offered {
                 key: "turn.max_running_minutes",
@@ -735,6 +899,8 @@ pub const GROUPS: &[Group] = &[
                 takes: RUNNING,
                 unset: "no limit",
                 example: "120",
+                seen: Seen::Value,
+                change: LIMIT,
             },
             Offered {
                 key: "turn.max_waiting_minutes",
@@ -743,6 +909,8 @@ pub const GROUPS: &[Group] = &[
                 takes: WAITING,
                 unset: "as long as the provider says, and 15 minutes where it does not",
                 example: "60",
+                seen: Seen::Value,
+                change: LIMIT,
             },
             Offered {
                 key: "turn.max_cost",
@@ -751,6 +919,8 @@ pub const GROUPS: &[Group] = &[
                 takes: Takes::Dollars,
                 unset: "no limit",
                 example: "2.5",
+                seen: Seen::Value,
+                change: LIMIT,
             },
             Offered {
                 key: "turn.max_output_tokens",
@@ -759,6 +929,8 @@ pub const GROUPS: &[Group] = &[
                 takes: TOKENS_WRITTEN,
                 unset: "no limit",
                 example: "200000",
+                seen: Seen::Value,
+                change: LIMIT,
             },
             Offered {
                 key: "turn.max_iterations_without_progress",
@@ -766,6 +938,8 @@ pub const GROUPS: &[Group] = &[
                 takes: NO_PROGRESS,
                 unset: "8",
                 example: "12",
+                seen: Seen::Value,
+                change: LIMIT,
             },
         ],
     },
@@ -778,6 +952,8 @@ pub const GROUPS: &[Group] = &[
                 takes: CALLS,
                 unset: "16",
                 example: "40",
+                seen: Seen::Value,
+                change: LIMIT,
             },
             Offered {
                 key: "turn.unattended.max_tool_calls",
@@ -785,6 +961,8 @@ pub const GROUPS: &[Group] = &[
                 takes: CALLS,
                 unset: "64",
                 example: "200",
+                seen: Seen::Value,
+                change: LIMIT,
             },
             Offered {
                 key: "turn.unattended.max_running_minutes",
@@ -792,6 +970,8 @@ pub const GROUPS: &[Group] = &[
                 takes: RUNNING,
                 unset: "60",
                 example: "90",
+                seen: Seen::Value,
+                change: LIMIT,
             },
             Offered {
                 key: "turn.unattended.max_cost",
@@ -799,6 +979,8 @@ pub const GROUPS: &[Group] = &[
                 takes: Takes::Dollars,
                 unset: "no limit",
                 example: "1.5",
+                seen: Seen::Value,
+                change: LIMIT,
             },
             Offered {
                 key: "turn.unattended.max_output_tokens",
@@ -806,6 +988,8 @@ pub const GROUPS: &[Group] = &[
                 takes: TOKENS_WRITTEN,
                 unset: "no limit",
                 example: "100000",
+                seen: Seen::Value,
+                change: LIMIT,
             },
             Offered {
                 key: "turn.unattended.max_iterations_without_progress",
@@ -813,6 +997,8 @@ pub const GROUPS: &[Group] = &[
                 takes: NO_PROGRESS,
                 unset: "8",
                 example: "12",
+                seen: Seen::Value,
+                change: LIMIT,
             },
         ],
     },
@@ -825,6 +1011,11 @@ pub const GROUPS: &[Group] = &[
                 takes: Takes::List,
                 unset: "none",
                 example: "~/.rustup ~/.cargo",
+                seen: Seen::Value,
+                change: Change::Items {
+                    fewer: YES,
+                    more: GIVES_MORE,
+                },
             },
             Offered {
                 key: "sandbox.path",
@@ -832,6 +1023,11 @@ pub const GROUPS: &[Group] = &[
                 takes: Takes::List,
                 unset: "none",
                 example: "~/.cargo/bin",
+                seen: Seen::Value,
+                change: Change::Items {
+                    fewer: YES,
+                    more: GIVES_MORE,
+                },
             },
             Offered {
                 key: "sandbox.cache",
@@ -840,6 +1036,11 @@ pub const GROUPS: &[Group] = &[
                 takes: Takes::YesNo,
                 unset: "no",
                 example: "yes",
+                seen: Seen::Value,
+                change: Change::Switch {
+                    on: GIVES_MORE,
+                    off: YES,
+                },
             },
             Offered {
                 key: "sandbox.cache_environment",
@@ -848,6 +1049,8 @@ pub const GROUPS: &[Group] = &[
                 takes: Takes::Pairs,
                 unset: "six build tools'",
                 example: "CARGO_HOME=cargo UV_CACHE_DIR=uv",
+                seen: Seen::Value,
+                change: Change::Always(WHAT_COMMANDS_GET),
             },
         ],
     },
@@ -859,6 +1062,11 @@ pub const GROUPS: &[Group] = &[
             takes: Takes::Checks,
             unset: "none",
             example: "[{ folder = \"/home/me/src/project\", checks = [\"cargo test\"] }]",
+            seen: Seen::ThatItIsSet,
+            change: Change::Items {
+                fewer: LESS_CHECKED,
+                more: YES,
+            },
         }],
     },
     Group {
@@ -870,6 +1078,8 @@ pub const GROUPS: &[Group] = &[
                 takes: Takes::Embedding,
                 unset: "nothing: memory is searched by its words",
                 example: "local",
+                seen: Seen::ThatItIsSet,
+                change: Change::Always(WHERE_WORDS_GO),
             },
             Offered {
                 key: "memory.curator",
@@ -877,6 +1087,8 @@ pub const GROUPS: &[Group] = &[
                 takes: Takes::Text,
                 unset: "none: rules curate alone",
                 example: "compatible",
+                seen: Seen::Value,
+                change: Change::Always(WHERE_WORDS_GO),
             },
             Offered {
                 key: "memory.idle_consolidation_minutes",
@@ -887,6 +1099,8 @@ pub const GROUPS: &[Group] = &[
                 },
                 unset: "30",
                 example: "60",
+                seen: Seen::Value,
+                change: Change::Always(Whose::Said("a model that does it costs what its calls do")),
             },
         ],
     },
@@ -899,6 +1113,8 @@ pub const GROUPS: &[Group] = &[
                 takes: Takes::Theme,
                 unset: "default",
                 example: "nord",
+                seen: Seen::Value,
+                change: Change::Always(YES),
             },
             Offered {
                 key: "shell.folder_themes",
@@ -906,6 +1122,8 @@ pub const GROUPS: &[Group] = &[
                 takes: Takes::Pairs,
                 unset: "none",
                 example: "~/work/site=light",
+                seen: Seen::ThatItIsSet,
+                change: Change::Always(YES),
             },
             Offered {
                 key: "shell.color_depth",
@@ -913,6 +1131,8 @@ pub const GROUPS: &[Group] = &[
                 takes: Takes::OneOf(color_depths),
                 unset: "auto",
                 example: "truecolor",
+                seen: Seen::Value,
+                change: Change::Always(YES),
             },
             Offered {
                 key: "shell.color",
@@ -920,6 +1140,8 @@ pub const GROUPS: &[Group] = &[
                 takes: Takes::YesNo,
                 unset: "yes",
                 example: "no",
+                seen: Seen::Value,
+                change: Change::Always(YES),
             },
             Offered {
                 key: "shell.mouse",
@@ -927,6 +1149,8 @@ pub const GROUPS: &[Group] = &[
                 takes: Takes::YesNo,
                 unset: "yes",
                 example: "no",
+                seen: Seen::Value,
+                change: Change::Always(YES),
             },
             Offered {
                 key: "shell.title",
@@ -934,6 +1158,8 @@ pub const GROUPS: &[Group] = &[
                 takes: Takes::YesNo,
                 unset: "yes",
                 example: "no",
+                seen: Seen::Value,
+                change: Change::Always(YES),
             },
             Offered {
                 key: "shell.banner",
@@ -941,6 +1167,8 @@ pub const GROUPS: &[Group] = &[
                 takes: Takes::YesNo,
                 unset: "yes",
                 example: "no",
+                seen: Seen::Value,
+                change: Change::Always(YES),
             },
             Offered {
                 key: "shell.animate",
@@ -948,6 +1176,8 @@ pub const GROUPS: &[Group] = &[
                 takes: Takes::YesNo,
                 unset: "yes",
                 example: "no",
+                seen: Seen::Value,
+                change: Change::Always(YES),
             },
             Offered {
                 key: "shell.thinking",
@@ -955,6 +1185,10 @@ pub const GROUPS: &[Group] = &[
                 takes: Takes::YesNo,
                 unset: "yes",
                 example: "no",
+                seen: Seen::Value,
+                change: Change::Always(Whose::Said(
+                    "you see more or less of what a model does as it works",
+                )),
             },
             Offered {
                 key: "shell.open",
@@ -962,6 +1196,8 @@ pub const GROUPS: &[Group] = &[
                 takes: Takes::Program,
                 unset: "$VISUAL, or $EDITOR",
                 example: "nvim +{line} {path}",
+                seen: Seen::ThatItIsSet,
+                change: Change::Always(PROGRAM_RUNS),
             },
             Offered {
                 key: "shell.open_wait",
@@ -969,6 +1205,8 @@ pub const GROUPS: &[Group] = &[
                 takes: Takes::YesNo,
                 unset: "yes",
                 example: "no",
+                seen: Seen::Value,
+                change: Change::Always(YES),
             },
             Offered {
                 key: "shell.history",
@@ -979,6 +1217,12 @@ pub const GROUPS: &[Group] = &[
                 },
                 unset: "1000",
                 example: "5000",
+                seen: Seen::Value,
+                change: Change::Amount {
+                    less: Whose::Said("older prompts are gone"),
+                    more: YES,
+                    unset: Unset::Unknown,
+                },
             },
             Offered {
                 key: "shell.print_on_exit",
@@ -986,6 +1230,10 @@ pub const GROUPS: &[Group] = &[
                 takes: Takes::YesNo,
                 unset: "no",
                 example: "yes",
+                seen: Seen::Value,
+                change: Change::Always(Whose::Said(
+                    "what you and your agent said stays in your terminal",
+                )),
             },
         ],
     },
@@ -998,6 +1246,11 @@ pub const GROUPS: &[Group] = &[
                 takes: Takes::YesNo,
                 unset: "no",
                 example: "yes",
+                seen: Seen::Value,
+                change: Change::Switch {
+                    on: YES,
+                    off: Whose::Said("you do not hear that something waits for you"),
+                },
             },
             Offered {
                 key: "notify.command",
@@ -1006,6 +1259,11 @@ pub const GROUPS: &[Group] = &[
                 takes: Takes::Program,
                 unset: "none",
                 example: "notify-send --app-name=oath",
+                seen: Seen::ThatItIsSet,
+                change: Change::Set {
+                    away: Whose::Said("you are not told that something waits for you"),
+                    to: PROGRAM_RUNS,
+                },
             },
         ],
     },
@@ -1020,6 +1278,12 @@ pub const GROUPS: &[Group] = &[
                 takes: Takes::OneOf(who_searches),
                 unset: "model",
                 example: "tavily",
+                seen: Seen::Value,
+                change: Change::Word {
+                    word: "off",
+                    to: Whose::Said("your agents look nothing up on the web"),
+                    other: WHERE_WORDS_GO,
+                },
             },
             Offered {
                 key: "search.credential",
@@ -1027,6 +1291,8 @@ pub const GROUPS: &[Group] = &[
                 takes: Takes::Text,
                 unset: "the one named for the service",
                 example: "tavily",
+                seen: Seen::Value,
+                change: Change::Always(WHERE_WORDS_GO),
             },
             Offered {
                 key: "search.address",
@@ -1034,6 +1300,8 @@ pub const GROUPS: &[Group] = &[
                 takes: Takes::Text,
                 unset: "none",
                 example: "http://127.0.0.1:8080",
+                seen: Seen::ThatItIsSet,
+                change: Change::Always(WHERE_WORDS_GO),
             },
             Offered {
                 key: "search.local_network",
@@ -1041,6 +1309,8 @@ pub const GROUPS: &[Group] = &[
                 takes: Takes::YesNo,
                 unset: "no",
                 example: "yes",
+                seen: Seen::Value,
+                change: Change::Always(WHERE_WORDS_GO),
             },
             Offered {
                 key: "search.searches",
@@ -1051,6 +1321,8 @@ pub const GROUPS: &[Group] = &[
                 },
                 unset: "3",
                 example: "10",
+                seen: Seen::Value,
+                change: LIMIT,
             },
             Offered {
                 key: "search.country",
@@ -1059,6 +1331,8 @@ pub const GROUPS: &[Group] = &[
                 takes: Takes::Text,
                 unset: "not said",
                 example: "DE",
+                seen: Seen::Value,
+                change: Change::Always(Whose::Said("it is told to whoever searches")),
             },
             Offered {
                 key: "search.region",
@@ -1066,6 +1340,8 @@ pub const GROUPS: &[Group] = &[
                 takes: Takes::Text,
                 unset: "not said",
                 example: "Bavaria",
+                seen: Seen::Value,
+                change: Change::Always(Whose::Said("it is told to whoever searches")),
             },
             Offered {
                 key: "search.city",
@@ -1073,6 +1349,8 @@ pub const GROUPS: &[Group] = &[
                 takes: Takes::Text,
                 unset: "not said",
                 example: "Munich",
+                seen: Seen::Value,
+                change: Change::Always(Whose::Said("it is told to whoever searches")),
             },
             Offered {
                 key: "search.timezone",
@@ -1080,6 +1358,8 @@ pub const GROUPS: &[Group] = &[
                 takes: Takes::Text,
                 unset: "not said",
                 example: "Europe/Berlin",
+                seen: Seen::Value,
+                change: Change::Always(Whose::Said("it is told to whoever searches")),
             },
         ],
     },
@@ -1092,6 +1372,11 @@ pub const GROUPS: &[Group] = &[
                 takes: Takes::YesNo,
                 unset: "yes",
                 example: "no",
+                seen: Seen::Value,
+                change: Change::Switch {
+                    on: Whose::Said("it takes some of your disk"),
+                    off: LESS_TO_UNDO,
+                },
             },
             Offered {
                 key: "undo.keep_turns",
@@ -1102,6 +1387,12 @@ pub const GROUPS: &[Group] = &[
                 },
                 unset: "50",
                 example: "100",
+                seen: Seen::Value,
+                change: Change::Amount {
+                    less: LESS_TO_UNDO,
+                    more: Whose::Said("it takes more of your disk"),
+                    unset: Unset::Unknown,
+                },
             },
             Offered {
                 key: "undo.keep_days",
@@ -1112,6 +1403,12 @@ pub const GROUPS: &[Group] = &[
                 },
                 unset: "30",
                 example: "14",
+                seen: Seen::Value,
+                change: Change::Amount {
+                    less: LESS_TO_UNDO,
+                    more: Whose::Said("it takes more of your disk"),
+                    unset: Unset::Unknown,
+                },
             },
             Offered {
                 key: "undo.keep_bytes",
@@ -1119,6 +1416,11 @@ pub const GROUPS: &[Group] = &[
                 takes: Takes::Size,
                 unset: "2GiB",
                 example: "5GiB",
+                seen: Seen::Value,
+                change: Change::Room {
+                    less: LESS_TO_UNDO,
+                    more: Whose::Said("it takes more of your disk"),
+                },
             },
             Offered {
                 key: "undo.keep_present_bytes",
@@ -1126,6 +1428,11 @@ pub const GROUPS: &[Group] = &[
                 takes: Takes::Size,
                 unset: "4GiB",
                 example: "8GiB",
+                seen: Seen::Value,
+                change: Change::Room {
+                    less: LESS_TO_UNDO,
+                    more: Whose::Said("it takes more of your disk"),
+                },
             },
             Offered {
                 key: "undo.include",
@@ -1133,6 +1440,11 @@ pub const GROUPS: &[Group] = &[
                 takes: Takes::List,
                 unset: "none",
                 example: "data/**",
+                seen: Seen::Value,
+                change: Change::Items {
+                    fewer: LESS_TO_UNDO,
+                    more: Whose::Said("it takes more of your disk"),
+                },
             },
             Offered {
                 key: "undo.exclude",
@@ -1140,6 +1452,11 @@ pub const GROUPS: &[Group] = &[
                 takes: Takes::List,
                 unset: "none",
                 example: "**/*.iso",
+                seen: Seen::Value,
+                change: Change::Items {
+                    fewer: Whose::Said("it takes more of your disk"),
+                    more: LESS_TO_UNDO,
+                },
             },
         ],
     },
@@ -1153,6 +1470,8 @@ pub const GROUPS: &[Group] = &[
                 takes: Takes::Text,
                 unset: "the first found of Chromium, Chrome, Brave, Edge and Vivaldi",
                 example: "/usr/bin/chromium",
+                seen: Seen::Value,
+                change: Change::Always(PROGRAM_RUNS),
             },
             Offered {
                 key: "browser.max",
@@ -1163,6 +1482,12 @@ pub const GROUPS: &[Group] = &[
                 },
                 unset: "6",
                 example: "2",
+                seen: Seen::Value,
+                change: Change::FromNone {
+                    begins: GIVES_MORE,
+                    ends: Whose::Said("your agents have no browser"),
+                    between: YES,
+                },
             },
             Offered {
                 key: "browser.idle_minutes",
@@ -1173,6 +1498,12 @@ pub const GROUPS: &[Group] = &[
                 },
                 unset: "30",
                 example: "120",
+                seen: Seen::Value,
+                change: Change::Amount {
+                    less: YES,
+                    more: GIVES_MORE,
+                    unset: Unset::Unknown,
+                },
             },
             Offered {
                 key: "browser.loads",
@@ -1181,6 +1512,11 @@ pub const GROUPS: &[Group] = &[
                 takes: Takes::YesNo,
                 unset: "yes",
                 example: "no",
+                seen: Seen::Value,
+                change: Change::Switch {
+                    on: GIVES_MORE,
+                    off: Whose::Said("most sites do not work without what they load from others"),
+                },
             },
         ],
     },
@@ -1196,6 +1532,8 @@ pub const GROUPS: &[Group] = &[
                 },
                 unset: "30",
                 example: "60",
+                seen: Seen::Value,
+                change: Change::Always(YES),
             },
             Offered {
                 key: "python.max_kernels",
@@ -1206,6 +1544,8 @@ pub const GROUPS: &[Group] = &[
                 },
                 unset: "4",
                 example: "8",
+                seen: Seen::Value,
+                change: Change::Always(YES),
             },
         ],
     },
@@ -1217,6 +1557,8 @@ pub const GROUPS: &[Group] = &[
             takes: Takes::List,
             unset: "none",
             example: "CLAUDE.md",
+            seen: Seen::Value,
+            change: Change::Always(WHO_IS_FOLLOWED),
         }],
     },
 ];
@@ -1230,6 +1572,8 @@ pub const PROGRAM: &[Offered] = &[
         takes: Takes::Text,
         unset: "nothing",
         example: "large changes across a project",
+        seen: Seen::Value,
+        change: Change::Always(WHERE_WORDS_GO),
     },
     Offered {
         key: "model",
@@ -1237,6 +1581,8 @@ pub const PROGRAM: &[Offered] = &[
         takes: Takes::Text,
         unset: "your main agent chooses",
         example: "gemini-4-neon-high",
+        seen: Seen::Value,
+        change: Change::Always(WHERE_WORDS_GO),
     },
     Offered {
         key: "max_running",
@@ -1244,6 +1590,12 @@ pub const PROGRAM: &[Offered] = &[
         takes: Takes::Whole { from: 1, to: 8 },
         unset: "2",
         example: "4",
+        seen: Seen::Value,
+        change: Change::Amount {
+            less: YES,
+            more: AT_ONCE_MORE,
+            unset: Unset::Unknown,
+        },
     },
     Offered {
         key: "wall_time_minutes",
@@ -1254,6 +1606,12 @@ pub const PROGRAM: &[Offered] = &[
         },
         unset: "30",
         example: "90",
+        seen: Seen::Value,
+        change: Change::Amount {
+            less: YES,
+            more: GIVES_MORE,
+            unset: Unset::Unknown,
+        },
     },
     Offered {
         key: "keep_days",
@@ -1261,6 +1619,12 @@ pub const PROGRAM: &[Offered] = &[
         takes: Takes::Whole { from: 1, to: 365 },
         unset: "30",
         example: "7",
+        seen: Seen::Value,
+        change: Change::Amount {
+            less: YES,
+            more: GIVES_MORE,
+            unset: Unset::Unknown,
+        },
     },
     Offered {
         key: "plan_share",
@@ -1268,6 +1632,8 @@ pub const PROGRAM: &[Offered] = &[
         takes: Takes::Whole { from: 1, to: 100 },
         unset: "no limit",
         example: "25",
+        seen: Seen::Value,
+        change: LIMIT,
     },
     Offered {
         key: "past_plan_tokens",
@@ -1279,6 +1645,12 @@ pub const PROGRAM: &[Offered] = &[
         },
         unset: "it never pays past your plan",
         example: "500,000",
+        seen: Seen::Value,
+        change: Change::Amount {
+            less: YES,
+            more: SPENDS_MORE,
+            unset: Unset::Least,
+        },
     },
     Offered {
         key: "task_tokens",
@@ -1289,6 +1661,8 @@ pub const PROGRAM: &[Offered] = &[
         },
         unset: "no limit",
         example: "2,000,000",
+        seen: Seen::Value,
+        change: LIMIT,
     },
     Offered {
         key: "task_cost",
@@ -1296,6 +1670,8 @@ pub const PROGRAM: &[Offered] = &[
         takes: Takes::Text,
         unset: "no limit",
         example: "2.50 USD",
+        seen: Seen::Value,
+        change: LIMIT,
     },
     Offered {
         key: "data",
@@ -1303,6 +1679,8 @@ pub const PROGRAM: &[Offered] = &[
         takes: Takes::OneOf(private_alone),
         unset: "not private",
         example: "private",
+        seen: Seen::Value,
+        change: Change::Always(WHERE_WORDS_GO),
     },
     Offered {
         key: "executable",
@@ -1310,6 +1688,8 @@ pub const PROGRAM: &[Offered] = &[
         takes: Takes::Text,
         unset: "where its installer puts it",
         example: "/opt/antigravity/agy",
+        seen: Seen::Value,
+        change: Change::Always(PROGRAM_RUNS),
     },
     Offered {
         key: "network",
@@ -1317,6 +1697,8 @@ pub const PROGRAM: &[Offered] = &[
         takes: Takes::List,
         unset: "none, so it reaches only where a key of `env` is good",
         example: "api.example.com:443",
+        seen: Seen::Value,
+        change: Change::Always(GIVES_MORE),
     },
     Offered {
         key: "local_network",
@@ -1325,6 +1707,8 @@ pub const PROGRAM: &[Offered] = &[
         takes: Takes::List,
         unset: "none",
         example: "gpu.local:11434",
+        seen: Seen::ThatItIsSet,
+        change: Change::Always(GIVES_MORE),
     },
     Offered {
         key: "conversations",
@@ -1333,6 +1717,8 @@ pub const PROGRAM: &[Offered] = &[
         takes: Takes::Text,
         unset: "none, so a stopped task starts over",
         example: ".example/sessions",
+        seen: Seen::ThatItIsSet,
+        change: Change::Always(GIVES_MORE),
     },
     Offered {
         key: "own_files",
@@ -1340,6 +1726,8 @@ pub const PROGRAM: &[Offered] = &[
         takes: Takes::List,
         unset: "none",
         example: ".example/config.toml",
+        seen: Seen::Value,
+        change: Change::Always(WHERE_WORDS_GO),
     },
     Offered {
         key: "project_files",
@@ -1348,6 +1736,8 @@ pub const PROGRAM: &[Offered] = &[
         takes: Takes::List,
         unset: "none, so it is shown them all but AGENTS.md",
         example: ".example, EXAMPLE.md",
+        seen: Seen::Value,
+        change: Change::Always(WHERE_WORDS_GO),
     },
     Offered {
         key: "env",
@@ -1356,6 +1746,8 @@ pub const PROGRAM: &[Offered] = &[
         takes: Takes::Pairs,
         unset: "none",
         example: "EXAMPLE_API_KEY=example",
+        seen: Seen::ThatItIsSet,
+        change: Change::Always(WHERE_WORDS_GO),
     },
     Offered {
         key: "sign_in.command",
@@ -1363,6 +1755,8 @@ pub const PROGRAM: &[Offered] = &[
         takes: Takes::Program,
         unset: "it says itself",
         example: "login",
+        seen: Seen::ThatItIsSet,
+        change: Change::Always(PROGRAM_RUNS),
     },
     Offered {
         key: "sign_in.method",
@@ -1370,6 +1764,8 @@ pub const PROGRAM: &[Offered] = &[
         takes: Takes::Text,
         unset: "you are asked as you sign in",
         example: "api-key",
+        seen: Seen::ThatItIsSet,
+        change: Change::Always(WHERE_WORDS_GO),
     },
     Offered {
         key: "sign_in.check",
@@ -1377,6 +1773,8 @@ pub const PROGRAM: &[Offered] = &[
         takes: Takes::Program,
         unset: "it is asked to open a conversation",
         example: "login status",
+        seen: Seen::ThatItIsSet,
+        change: Change::Always(PROGRAM_RUNS),
     },
     Offered {
         key: "sign_in.sign_out",
@@ -1384,6 +1782,8 @@ pub const PROGRAM: &[Offered] = &[
         takes: Takes::Program,
         unset: "nothing: its sign-in is only forgotten here",
         example: "logout",
+        seen: Seen::ThatItIsSet,
+        change: Change::Always(PROGRAM_RUNS),
     },
     Offered {
         key: "sign_in.files",
@@ -1391,6 +1791,8 @@ pub const PROGRAM: &[Offered] = &[
         takes: Takes::List,
         unset: "whatever it leaves as it signs in",
         example: ".example/auth.json",
+        seen: Seen::ThatItIsSet,
+        change: Change::Always(WHERE_WORDS_GO),
     },
     Offered {
         key: "sign_in.keyring",
@@ -1398,6 +1800,8 @@ pub const PROGRAM: &[Offered] = &[
         takes: Takes::YesNo,
         unset: "no",
         example: "yes",
+        seen: Seen::ThatItIsSet,
+        change: Change::Always(WHERE_WORDS_GO),
     },
     Offered {
         key: "sign_in.network",
@@ -1405,6 +1809,8 @@ pub const PROGRAM: &[Offered] = &[
         takes: Takes::List,
         unset: "none",
         example: "login.example.com:443",
+        seen: Seen::ThatItIsSet,
+        change: Change::Always(WHERE_WORDS_GO),
     },
 ];
 
@@ -1833,5 +2239,219 @@ mod tests {
             assert!(Preset::from_name(&preset).is_some(), "{preset}");
         }
         assert_eq!(toolchain::DEFAULT_CACHE_ENVIRONMENT.len(), 6);
+    }
+
+    // Each setting at each way it is changed: to more, to less, to none and to off. An agent's
+    // proposal is applied on a yes by nothing but what is said here.
+    #[test]
+    fn whose_each_change_is_at_every_way_it_is_made() {
+        /// What is expected of one, by a letter: a yes, a yes that says something, or by hand.
+        fn whose(key: &str, was: &str, would: &str) -> char {
+            let setting = named(key)
+                .or_else(|| PROGRAM.iter().find(|setting| setting.key == key))
+                .unwrap_or_else(|| panic!("no setting {key}"));
+            let value = |text: &str| {
+                (!text.is_empty()).then(|| {
+                    let table: toml::Table = toml::from_str(&format!("v = {text}")).unwrap();
+                    table["v"].clone()
+                })
+            };
+            // Four hundred gibibytes free.
+            match setting
+                .change
+                .of(value(was).as_ref(), value(would).as_ref(), Some(400 << 30))
+            {
+                Whose::Yes => 'y',
+                Whose::Said(_) => 's',
+                Whose::Hand(_) => 'h',
+            }
+        }
+        // The same whichever way it goes.
+        let mut tried = BTreeSet::new();
+        for (whichever, keys) in [
+            (
+                'y',
+                "shell.theme shell.folder_themes shell.color_depth shell.color shell.mouse \
+                 shell.title shell.banner shell.animate shell.open_wait python.idle_minutes \
+                 python.max_kernels deployment.connection deployment.slots \
+                 model.provider_agnostic_name model.image_long_edge model.quality \
+                 model.lifecycle model.family model.version routing.preset routing.cost_weight \
+                 routing.latency_weight routing.local_first_margin routing.minimum_quality",
+            ),
+            (
+                's',
+                "shell.thinking shell.print_on_exit turn.reasoning deployment.region \
+                 deployment.service_tier deployment.thinking_shown deployment.reasoning_mode \
+                 deployment.prompt_cache memory.idle_consolidation_minutes search.country \
+                 search.region search.city search.timezone",
+            ),
+            (
+                'h',
+                "shell.open browser.executable sandbox.cache_environment search.credential \
+                 search.address search.local_network memory.embedding memory.curator \
+                 instructions.compatible credential.environment deployment.pricing \
+                 deployment.workloads deployment.policy_tags deployment.inference_geo \
+                 deployment.identify deployment.local_network deployment.headers \
+                 deployment.request deployment.tools deployment.structured_output \
+                 deployment.reasoning model.modalities model.tools model.structured_output \
+                 model.reasoning description model data own_files project_files executable \
+                 network conversations local_network env sign_in.command sign_in.check \
+                 sign_in.sign_out sign_in.method sign_in.files sign_in.keyring sign_in.network",
+            ),
+        ] {
+            for key in keys.split_whitespace() {
+                for (was, would) in [
+                    ("", "\"a\""),
+                    ("\"a\"", ""),
+                    ("1", "2"),
+                    ("2", "0"),
+                    ("true", "false"),
+                    ("[\"a\"]", "[]"),
+                    ("{ a = 1 }", "{ b = 1 }"),
+                ] {
+                    assert_eq!(whose(key, was, would), whichever, "{key} {was} to {would}");
+                }
+                tried.insert(key);
+            }
+        }
+        // And each that depends on which way.
+        for (key, ways) in [
+            ("shell.history", "1000>2000 y, 1000>10 s, 1000>0 s, 0>5 y"),
+            ("notify.bell", "false>true y, true>false s"),
+            (
+                "notify.command",
+                "[\"a\"]> s, [\"a\"]>[] s, >[\"a\"] h, [\"a\"]>[\"b\"] h",
+            ),
+            ("browser.max", "0>1 h, 0>6 h, 6>0 s, 6>2 y, 2>6 y"),
+            ("browser.idle_minutes", "30>5 y, 30>60 h"),
+            ("browser.loads", "true>false s, false>true h"),
+            (
+                "grants.default",
+                "[\"a\",\"b\"]>[\"a\"] y, [\"a\"]>[] y, []>[\"a\"] h",
+            ),
+            (
+                "sandbox.toolchains",
+                "[\"/a\"]> y, >[\"/a\"] h, [\"/a\"]>[\"/b\"] h",
+            ),
+            ("sandbox.path", "[\"/a\"]>[] y, []>[\"/a\"] h"),
+            ("sandbox.cache", "true>false y, false>true h"),
+            (
+                "verify.required",
+                ">[{f=1}] y, [{f=1}]>[{f=1},{f=2}] y, [{f=1}]> h, [{f=1}]>[{f=2}] h",
+            ),
+            ("undo.enabled", "false>true s, true>false h"),
+            ("undo.keep_turns", "50>60 s, 50>10 h"),
+            ("undo.keep_days", "30>60 s, 30>1 h"),
+            (
+                "undo.keep_bytes",
+                "\"2GiB\">\"3GiB\" s, \"2GiB\">\"99GiB\" h, \"2GiB\">\"1GiB\" h",
+            ),
+            (
+                "undo.keep_present_bytes",
+                "\"4GiB\">\"5GiB\" s, \"4GiB\">\"99GiB\" h, \"4GiB\">\"1GiB\" h",
+            ),
+            ("undo.include", "[]>[\"a\"] s, [\"a\"]>[] h"),
+            ("undo.exclude", "[\"a\"]>[] s, []>[\"a\"] h"),
+            (
+                "search.by",
+                "\"model\">\"off\" s, \"off\">\"model\" h, \"model\">\"exa\" h, \"exa\"> h",
+            ),
+            ("search.searches", "3>1 y, 3>5 h"),
+            (
+                "deployment.verbosity",
+                "\"high\">\"low\" y, \"low\">\"high\" s, \"high\">\"loud\" s",
+            ),
+            (
+                "deployment.speed",
+                "\"fast\">\"standard\" y, \"fast\"> y, >\"fast\" h, \"fast\">\"ultrafast\" h",
+            ),
+            ("deployment.timeout_seconds", "600>900 s, 600>60 h, >60 h"),
+            ("deployment.first_event_seconds", "60>90 s, 60>10 h"),
+            ("deployment.stall_seconds", "300>600 s, 300>10 h"),
+            ("deployment.context_limit", "9>8 y, 8>9 h, >9 h"),
+            ("model.context_limit", "9>8 y, 8>9 h"),
+            ("model.output_limit", "9>8 y, 8>9 h"),
+            ("model.after_refusal", "\"a\"> s, >\"a\" h, \"a\">\"b\" h"),
+            ("max_running", "2>1 y, 2>4 h"),
+            ("wall_time_minutes", "30>10 y, 30>60 h"),
+            ("keep_days", "30>1 y, 30>60 h"),
+            ("plan_share", ">10 y, 10>5 y, 5>10 h, 5> h"),
+            ("past_plan_tokens", ">10 h, 10>5 y, 5>10 h, 5> y"),
+            ("task_tokens", ">10 y, 10>5 y, 5>10 h, 5> h"),
+            (
+                "task_cost",
+                ">\"5.00 USD\" y, \"5.00 USD\">\"2.00 USD\" y, \"2 USD\">\"5 USD\" h",
+            ),
+        ] {
+            assert!(tried.insert(key), "{key} twice");
+            for way in ways.split(", ") {
+                let (way, expected) = way.rsplit_once(' ').unwrap();
+                let (was, would) = way.split_once('>').unwrap();
+                assert_eq!(whose(key, was, would).to_string(), expected, "{key} {way}");
+            }
+        }
+        // A limit is set or lowered on a yes, and raised or lifted by hand.
+        for of in ["turn.", "turn.unattended."] {
+            for limit in [
+                "max_model_calls",
+                "max_tool_calls",
+                "max_running_minutes",
+                "max_cost",
+                "max_output_tokens",
+                "max_iterations_without_progress",
+                "max_waiting_minutes",
+            ] {
+                let Some(setting) = named(&format!("{of}{limit}")) else {
+                    assert_eq!((of, limit), ("turn.unattended.", "max_waiting_minutes"));
+                    continue;
+                };
+                for (was, would, expected) in [
+                    ("", "2", 'y'),
+                    ("5", "2", 'y'),
+                    ("2", "5", 'h'),
+                    ("2", "", 'h'),
+                ] {
+                    assert_eq!(whose(setting.key, was, would), expected, "{}", setting.key);
+                }
+                assert!(tried.insert(setting.key));
+            }
+        }
+        for setting in GROUPS
+            .iter()
+            .flat_map(|group| group.settings)
+            .chain(PROGRAM)
+        {
+            assert!(tried.contains(setting.key), "{} is not tried", setting.key);
+        }
+    }
+
+    // A setting whose value is a program is never one a yes sets, whatever its row says; and what
+    // its arguments are is shown to no model.
+    #[test]
+    fn no_setting_that_names_a_program_is_set_on_a_yes_or_shown_with_its_arguments() {
+        let program = toml::Value::Array(vec!["/bin/a".into(), "--key=x".into()]);
+        let mut found = 0;
+        for setting in GROUPS
+            .iter()
+            .flat_map(|group| group.settings)
+            .chain(PROGRAM)
+        {
+            if !matches!(setting.takes, Takes::Program) {
+                continue;
+            }
+            found += 1;
+            assert_eq!(setting.seen, Seen::ThatItIsSet, "{}", setting.key);
+            for was in [None, Some(toml::Value::Array(vec!["/bin/b".into()]))] {
+                assert!(
+                    matches!(
+                        setting.change.of(was.as_ref(), Some(&program), None),
+                        Whose::Hand(_)
+                    ),
+                    "{}",
+                    setting.key
+                );
+            }
+        }
+        assert!(found >= 5, "{found}");
     }
 }

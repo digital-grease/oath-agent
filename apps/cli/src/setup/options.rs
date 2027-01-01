@@ -10,174 +10,27 @@
 
 use std::collections::BTreeSet;
 
-use oath_core::process::shell_words;
 use oath_runtime::effective::ValueSource;
-use oath_runtime::first_run::{self, ProviderKind};
-use oath_runtime::options::{self, ELSEWHERE, GROUPS, Group, Offered, Place, Takes, grouped};
-use toml_edit::{Array, InlineTable, Item, Table, TableLike, Value};
+use oath_runtime::first_run;
+use oath_runtime::options::{self, ELSEWHERE, GROUPS, Group, Offered, Place, Takes};
+use toml_edit::{Array, InlineTable, Item, Value};
 
-use super::{Asker, File, Files, Which};
+use oath_runtime::person_files::{
+    self, DEFAULT, File, Files, Subject, Which, held, located, set, shown, whole,
+};
+
+use super::Asker;
 use crate::CliError;
 
-/// What a person answers to go back to a setting's default.
-pub(super) const DEFAULT: &str = "-";
-
-/// What a person answers for a list with nothing in it, which is a value and
-/// not the default.
-const NONE: &str = "none";
-
-/// The deployment being set up, whose settings are offered beside the
-/// machine's.
-#[derive(Debug, Clone, Copy)]
-pub(super) struct Subject<'a> {
-    /// Its name, and its binding's.
-    pub(super) deployment: &'a str,
-    /// Its model's configured name.
-    pub(super) model: &'a str,
-    /// Whether its binding is an API key's.
-    pub(super) key: bool,
-    /// Whether it is on a ChatGPT plan, which is asked as its account and paid by no token.
-    pub(super) plan: bool,
-    /// Whose wire it speaks: a compatible server alone may be said to be on this
-    /// host's network, and what a provider is asked to keep and to show is each
-    /// one's own.
-    pub(super) provider: ProviderKind,
-}
-
-/// Where `setting` is: its file, and its path there; none where it is a
-/// deployment's and there is none being set up, or not one this kind of
-/// deployment has.
-fn located(setting: &Offered, subject: Option<Subject<'_>>) -> Option<(Which, Vec<String>)> {
-    let (place, key) = setting.place();
-    let entry =
-        |section: &str, name: &str| vec![section.to_owned(), name.to_owned(), key.to_owned()];
-    Some(match place {
-        Place::Deployment => {
-            let subject = subject.filter(|s| match key {
-                "headers" | "identify" | "pricing" if s.plan => false,
-                "local_network" | "request" => s.provider == ProviderKind::OpenaiCompatible,
-                "prompt_cache" | "identify" => {
-                    matches!(s.provider, ProviderKind::Anthropic | ProviderKind::Openai)
-                }
-                "thinking_shown" | "speed" => s.provider != ProviderKind::OpenaiCompatible,
-                "inference_geo" => s.provider == ProviderKind::Anthropic,
-                "verbosity" | "reasoning_mode" | "connection" => s.provider == ProviderKind::Openai,
-                _ => true,
-            })?;
-            (Which::Models, entry("deployments", subject.deployment))
-        }
-        Place::Model => (Which::Models, entry("models", subject?.model)),
-        Place::Routing => (Which::Models, vec!["routing".to_owned(), key.to_owned()]),
-        Place::Credential => {
-            let subject = subject.filter(|subject| subject.key)?;
-            (Which::Credentials, entry("credentials", subject.deployment))
-        }
-        Place::Config => (Which::Config, key.split('.').map(str::to_owned).collect()),
-    })
-}
-
-/// Put `value` at `path` under `root`, making the tables on the way, or take
-/// what is there out; the comment beside a value it replaces is kept.
-pub(super) fn put(root: &mut Table, path: &[String], value: Option<Item>) {
-    let Some((last, tables)) = path.split_last() else {
-        return;
-    };
-    let mut at: &mut dyn TableLike = root;
-    for name in tables {
-        if at.get(name).is_none() {
-            if value.is_none() {
-                return;
-            }
-            let mut table = Table::new();
-            table.set_implicit(true);
-            table.decor_mut().set_prefix("\n");
-            at.insert(name, Item::Table(table));
-        }
-        match at.get_mut(name).and_then(Item::as_table_like_mut) {
-            Some(next) => at = next,
-            None => return,
-        }
-    }
-    let Some(mut value) = value else {
-        at.remove(last);
-        return;
-    };
-    if let (Some(old), Some(new)) = (at.get(last).and_then(Item::as_value), value.as_value_mut()) {
-        *new.decor_mut() = old.decor().clone();
-    }
-    at.insert(last, value);
-}
-
-/// The value at `path` of `file` as it stands.
-fn held(file: &File, path: &[String]) -> Option<toml::Value> {
-    held_in(&file.text(), path)
-}
-
-/// The value at `path` of a file that says `text`.
-pub(super) fn held_in(text: &str, path: &[String]) -> Option<toml::Value> {
-    let mut at = toml::Value::Table(toml::from_str(text).ok()?);
-    for name in path {
-        at = at.as_table_mut()?.remove(name)?;
-    }
-    Some(at)
-}
-
-/// Set `setting` to `value`, or back to its default, once the host's reader
-/// takes the file it is in as it would then be; else why it does not, the file
-/// left as it was.
-fn set(
-    files: &mut Files,
-    subject: Option<Subject<'_>>,
-    setting: &Offered,
-    value: Option<Item>,
-) -> Result<(), String> {
-    let Some((which, path)) = located(setting, subject) else {
-        return Err(match setting.place().0 {
-            Place::Credential if subject.is_some() => {
-                "is an API key's, and this deployment has none".to_owned()
-            }
-            _ if subject.is_some_and(|s| s.plan)
-                && matches!(
-                    setting.key,
-                    "deployment.headers" | "deployment.identify" | "deployment.pricing"
-                ) =>
-            {
-                "is no plan's: a ChatGPT plan is asked as its account, and is not paid by the \
-                 token"
-                    .to_owned()
-            }
-            _ if matches!(
-                setting.key,
-                "deployment.local_network" | "deployment.request"
-            ) && subject.is_some() =>
-            {
-                "is a compatible server's alone".to_owned()
-            }
-            _ if subject.is_some() => match setting.key {
-                "deployment.inference_geo" => "is Anthropic's alone",
-                "deployment.verbosity" | "deployment.reasoning_mode" | "deployment.connection" => {
-                    "is OpenAI's alone"
-                }
-                "deployment.speed" | "deployment.thinking_shown" => {
-                    "is Anthropic's, OpenAI's and Google's: a compatible server has none"
-                }
-                _ => {
-                    "is Anthropic's and OpenAI's alone: Google and a compatible server keep what \
-                     they keep"
-                }
-            }
-            .to_owned(),
-            _ => "is a deployment's: set it as you set one up".to_owned(),
-        });
-    };
-    let file = files.file_mut(which)?;
-    let before = file.doc.clone();
-    put(file.doc.as_table_mut(), &path, value);
-    if let Some(why) = files.refusal(which) {
-        files.file_mut(which)?.doc = before;
-        return Err(why);
-    }
-    Ok(())
+/// `answer` as `setting` takes it, a theme's name held to the themes there are.
+pub(super) fn read(setting: &Offered, answer: &str) -> Result<Item, String> {
+    let themes: Option<Vec<String>> = matches!(setting.takes, Takes::Theme).then(|| {
+        let catalog = crate::theme::catalog();
+        (catalog.entries().iter())
+            .map(|entry| entry.name.clone())
+            .collect()
+    });
+    person_files::read(setting, answer, themes.as_deref())
 }
 
 /// Every `--set`, in order, and then what they say together.
@@ -496,117 +349,6 @@ fn checks(
     Ok(Ok(Item::Value(entries.into())))
 }
 
-/// A whole number, its thousands grouped or not.
-fn whole(answer: &str, from: u64, to: u64) -> Result<i64, String> {
-    answer
-        .replace([',', '_'], "")
-        .parse::<i64>()
-        .ok()
-        .filter(|n| u64::try_from(*n).is_ok_and(|n| (from..=to).contains(&n)))
-        .ok_or_else(|| Takes::Whole { from, to }.in_words() + " is needed")
-}
-
-/// `answer` as `setting` takes it: as a person types it, or, for one that is a
-/// list or a table, as the file would hold it.
-pub(super) fn read(setting: &Offered, answer: &str) -> Result<Item, String> {
-    let needed = || format!("{} is needed", setting.takes.in_words());
-    let as_written = || {
-        answer
-            .parse::<Value>()
-            .map_err(|_| "is not a list or a table as the file would hold it".to_owned())
-    };
-    let words = || shell_words(answer).ok_or_else(|| "a quote is left open".to_owned());
-    let listed = |words: Vec<String>| Value::from(words.into_iter().collect::<Array>());
-    let written = answer.starts_with(['[', '{']);
-    let value = match setting.takes {
-        Takes::YesNo => match answer.to_ascii_lowercase().as_str() {
-            "y" | "yes" | "on" | "true" => true.into(),
-            "n" | "no" | "off" | "false" => false.into(),
-            _ => return Err(needed()),
-        },
-        Takes::Whole { from, to } => whole(answer, from, to)?.into(),
-        Takes::Size | Takes::Text => answer.into(),
-        Takes::Dollars => {
-            let plain = answer.trim_start_matches('$').replace(',', "");
-            plain
-                .parse::<f64>()
-                .ok()
-                .filter(|n| n.is_finite() && *n > 0.0)
-                .ok_or_else(needed)?
-                .into()
-        }
-        Takes::Theme => {
-            let catalog = crate::theme::catalog();
-            if !catalog.entries().iter().any(|entry| entry.name == answer) {
-                return Err(format!(
-                    "there is no theme `{answer}`: `oath theme list` lists them"
-                ));
-            }
-            answer.into()
-        }
-        Takes::OneOf(names) => names()
-            .into_iter()
-            .find(|name| name.eq_ignore_ascii_case(answer))
-            .ok_or_else(needed)?
-            .into(),
-        Takes::SomeOf(_) | Takes::List | Takes::Program if written => as_written()?,
-        Takes::SomeOf(_) | Takes::List if answer == NONE => Value::from(Array::new()),
-        Takes::SomeOf(names) => {
-            let known = names();
-            let mut some = Vec::new();
-            for word in answer.split([' ', ',']).filter(|word| !word.is_empty()) {
-                let name = known
-                    .iter()
-                    .find(|name| name.eq_ignore_ascii_case(word))
-                    .ok_or_else(needed)?;
-                if !some.contains(name) {
-                    some.push(name.clone());
-                }
-            }
-            listed(some)
-        }
-        Takes::List | Takes::Program => listed(words()?),
-        Takes::Pairs | Takes::Numbers(_) | Takes::Embedding | Takes::Checks if written => {
-            as_written()?
-        }
-        Takes::Table => as_written()?,
-        Takes::Pairs | Takes::Numbers(_) => {
-            let mut table = InlineTable::new();
-            for word in words()? {
-                let (name, value) = word.split_once('=').ok_or_else(needed)?;
-                let value = match setting.takes {
-                    Takes::Numbers(names) => {
-                        let name_known = names().iter().any(|known| known == name);
-                        value
-                            .parse::<Value>()
-                            .ok()
-                            .filter(|v| {
-                                name_known && (v.is_integer() || v.is_float() || v.is_datetime())
-                            })
-                            .ok_or_else(needed)?
-                    }
-                    _ => value.into(),
-                };
-                table.insert(name, value);
-            }
-            table.into()
-        }
-        Takes::Embedding if answer == "local" => {
-            let mut source = InlineTable::new();
-            source.insert("local", true.into());
-            source.into()
-        }
-        Takes::Embedding => {
-            return Err(
-                "is `local`, or { endpoint = ..., model = ..., dimensions = ... } for a server"
-                    .to_owned(),
-            );
-        }
-        Takes::Checks => return Err("is a list, [{ folder = ..., checks = [...] }]".to_owned()),
-    };
-    Ok(Item::Value(value))
-}
-
 /// What `setting` holds now, as a person would type it, and whose it is.
 fn now(files: &Files, subject: Option<Subject<'_>>, setting: &Offered) -> String {
     if setting.place().0 != Place::Config {
@@ -643,77 +385,6 @@ fn now(files: &Files, subject: Option<Subject<'_>>, setting: &Offered) -> String
     }
 }
 
-/// `value` as a person would type it.
-pub(super) fn shown(takes: Takes, value: &toml::Value) -> String {
-    use toml::Value as V;
-    match value {
-        V::Boolean(true) => "yes".to_owned(),
-        V::Boolean(false) => "no".to_owned(),
-        V::Integer(n) => match (takes, u64::try_from(*n)) {
-            (Takes::Size, Ok(bytes)) => size(bytes),
-            (_, Ok(n)) => grouped(n),
-            _ => n.to_string(),
-        },
-        V::String(text) => text.clone(),
-        V::Array(items) if items.is_empty() => NONE.to_owned(),
-        V::Array(items) if matches!(takes, Takes::Checks) => items
-            .iter()
-            .map(|entry| {
-                let folder = entry.get("folder").and_then(V::as_str).unwrap_or("");
-                let checks: Vec<&str> = entry
-                    .get("checks")
-                    .and_then(V::as_array)
-                    .into_iter()
-                    .flatten()
-                    .filter_map(V::as_str)
-                    .collect();
-                format!("in {folder}, {}", checks.join("; "))
-            })
-            .collect::<Vec<_>>()
-            .join("; "),
-        V::Array(items) => items
-            .iter()
-            .map(|item| item.as_str().map_or_else(|| item.to_string(), quoted))
-            .collect::<Vec<_>>()
-            .join(" "),
-        V::Table(_) if matches!(takes, Takes::Table) => value.to_string(),
-        V::Table(entries) if entries.get("local") == Some(&V::Boolean(true)) => "local".to_owned(),
-        V::Table(entries) => entries
-            .iter()
-            .map(|(name, value)| {
-                let value = value.as_str().map_or_else(|| value.to_string(), quoted);
-                format!("{name}={value}")
-            })
-            .collect::<Vec<_>>()
-            .join(" "),
-        other => other.to_string(),
-    }
-}
-
-/// `bytes` in the largest binary unit that holds it whole.
-fn size(bytes: u64) -> String {
-    [(40, "TiB"), (30, "GiB"), (20, "MiB"), (10, "KiB")]
-        .into_iter()
-        .find(|(shift, _)| bytes > 0 && bytes.trailing_zeros() >= *shift)
-        .map_or_else(
-            || format!("{bytes}B"),
-            |(shift, unit)| format!("{}{unit}", bytes >> shift),
-        )
-}
-
-/// `word` as one word [`shell_words`] reads back.
-fn quoted(word: &str) -> String {
-    let plain = !word.is_empty()
-        && !word
-            .chars()
-            .any(|c| c.is_whitespace() || matches!(c, '\'' | '"' | '\\'));
-    if plain {
-        word.to_owned()
-    } else {
-        format!("'{}'", word.replace('\'', "'\\''"))
-    }
-}
-
 /// What setup does not ask, and where each is set up.
 fn elsewhere(files: &Files) {
     println!();
@@ -728,6 +399,8 @@ fn elsewhere(files: &Files) {
 
 #[cfg(test)]
 mod tests {
+    use oath_runtime::first_run::ProviderKind;
+
     use super::*;
 
     const MODELS: &str = "schema_version = 1\n\

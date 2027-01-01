@@ -62,7 +62,9 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
-toml = { workspace = true }
+toml = { workspace = true, features = ["display"] }
+# A person's own files changed with everything else in them left as they wrote it.
+toml_edit = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]

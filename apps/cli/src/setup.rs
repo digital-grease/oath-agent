@@ -58,11 +58,12 @@ use std::path::{Path, PathBuf};
 use clap::ValueEnum;
 
 use oath_runtime::first_run::{
-    self, CONFIG_FILE, CREDENTIALS_FILE, Draft, FoundIn, KeptKey, Listed, MODELS_FILE,
-    ProviderKind, Secret, discovery,
+    self, CREDENTIALS_FILE, Draft, FoundIn, KeptKey, Listed, MODELS_FILE, ProviderKind, Secret,
+    discovery,
 };
 
 use oath_runtime::options::grouped;
+use oath_runtime::person_files::{self, File, Files, Subject, Which, difference, set_entry};
 
 use crate::CliError;
 
@@ -692,16 +693,30 @@ fn resolved_path(path: &Path) -> PathBuf {
     }
 }
 
+/// The person's files, read before anything is asked.
+fn read_files() -> Result<Files, CliError> {
+    Files::read(person_directory()?).map_err(CliError::Usage)
+}
+
 /// A file's text, `None` when absent; one that cannot be read is refused.
 fn existing(path: &Path) -> Result<Option<String>, CliError> {
-    match std::fs::read_to_string(path) {
-        Ok(text) => Ok(Some(text)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(CliError::Usage(format!(
-            "{} cannot be read, and is not written over: {e}",
-            path.display()
-        ))),
+    person_files::existing(path).map_err(CliError::Usage)
+}
+
+/// Write `text` to `path` whole, or not at all.
+fn write_whole(path: &Path, text: &str) -> Result<(), CliError> {
+    person_files::write_whole(path, text).map_err(|e| CliError::Io {
+        what: format!("writing {}", path.display()),
+        source: e,
+    })
+}
+
+/// Put `plan`'s model, deployment and binding in `files`.
+fn draft(files: &mut Files, plan: &Plan) {
+    if plan.has_binding() {
+        draft_binding(plan, &mut files.credentials);
     }
+    draft_deployment(plan, &mut files.models);
 }
 
 /// Everything one run of the flow decided.
@@ -786,7 +801,7 @@ pub(crate) fn setup(cli: &crate::Cli, args: &SetupArgs) -> Result<(), CliError> 
     }
     // Where it would write, and what is there, are judged before anything is
     // asked.
-    let mut files = Files::read(person_directory()?)?;
+    let mut files = read_files()?;
     let asker = Asker::for_answers(&args.answers);
     let kind = if args.settings {
         None
@@ -907,8 +922,8 @@ fn ask_what_for(files: &mut Files, plan: &Plan, answers: &Answers) -> Result<(),
 }
 
 /// The deployment `plan` sets up, for its settings.
-fn subject(plan: &Plan) -> options::Subject<'_> {
-    options::Subject {
+fn subject(plan: &Plan) -> Subject<'_> {
+    Subject {
         deployment: &plan.deployment,
         model: &plan.draft.name,
         key: plan.key.is_some() || plan.shared.is_some(),
@@ -919,7 +934,7 @@ fn subject(plan: &Plan) -> options::Subject<'_> {
 
 /// `oath model add`.
 pub(crate) fn add(args: &AddArgs) -> Result<(), CliError> {
-    let mut files = Files::read(person_directory()?)?;
+    let mut files = read_files()?;
     let flow = Flow::Add {
         credential: args.credential.as_deref(),
     };
@@ -956,7 +971,7 @@ fn settle(
     answers: &Answers,
     everything: bool,
 ) -> Result<(), CliError> {
-    files.draft(plan);
+    draft(files, plan);
     if !everything {
         ask_what_for(files, plan, answers)?;
     }
@@ -2055,180 +2070,6 @@ fn limits_note(
     )
 }
 
-/// Which of the person's files.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Which {
-    Models,
-    Credentials,
-    Config,
-}
-
-/// What a file that is not there yet begins as.
-const EMPTY: &str = "schema_version = 1\n";
-
-/// One of the person's files as this run would leave it.
-#[derive(Debug, Clone)]
-struct File {
-    path: PathBuf,
-    /// Its text as it was read; none where it is not there.
-    before: Option<String>,
-    doc: toml_edit::DocumentMut,
-    /// The entries of the same name the plan's replace.
-    replaces: Vec<String>,
-}
-
-impl File {
-    fn of(path: PathBuf, before: Option<String>) -> Result<Self, CliError> {
-        let doc = document(before.as_deref(), &path)?;
-        Ok(Self {
-            path,
-            before,
-            doc,
-            replaces: Vec::new(),
-        })
-    }
-
-    /// The file at `path`, refused where `check`, the host's own reader, does
-    /// not take what is there: one that does not parse is never written over.
-    fn read(
-        path: PathBuf,
-        check: impl Fn(&Path, &str) -> Result<(), String>,
-    ) -> Result<Self, CliError> {
-        let before = existing(&path)?;
-        if let Some(text) = &before {
-            check(&path, text).map_err(|why| {
-                CliError::Usage(format!(
-                    "{} does not parse, so it is not written over: {why}",
-                    path.display()
-                ))
-            })?;
-        }
-        Self::of(path, before)
-    }
-
-    fn text(&self) -> String {
-        self.doc.to_string()
-    }
-
-    fn changed(&self) -> bool {
-        self.before.as_deref().unwrap_or(EMPTY) != self.text()
-    }
-}
-
-/// The person's three files, read before anything is asked.
-#[derive(Debug, Clone)]
-struct Files {
-    dir: PathBuf,
-    /// The system's configuration directory.
-    system: Option<PathBuf>,
-    models: File,
-    credentials: File,
-    /// Why not, where the host sets it aside: a provider is set up all the
-    /// same, and none of its settings are offered.
-    config: Result<File, String>,
-}
-
-impl Files {
-    fn read(dir: PathBuf) -> Result<Self, CliError> {
-        let system = oath_runtime::extensions::ExtensionDirectories::host().system;
-        let models = File::read(dir.join(MODELS_FILE), |path, text| {
-            first_run::check_models(system.as_deref(), path, text)
-        })?;
-        let credentials = File::read(dir.join(CREDENTIALS_FILE), first_run::check_credentials)?;
-        let config = File::read(dir.join(CONFIG_FILE), first_run::check_config)
-            .map_err(|why| why.to_string());
-        Ok(Self {
-            dir,
-            system,
-            models,
-            credentials,
-            config,
-        })
-    }
-
-    /// Files of these texts in `dir`, with no system beneath them.
-    #[cfg(test)]
-    fn of(
-        dir: &Path,
-        models: Option<&str>,
-        credentials: Option<&str>,
-        config: Option<&str>,
-    ) -> Self {
-        let file = |name: &str, text: Option<&str>| {
-            File::of(dir.join(name), text.map(str::to_owned)).unwrap()
-        };
-        Self {
-            dir: dir.to_owned(),
-            system: None,
-            models: file(MODELS_FILE, models),
-            credentials: file(CREDENTIALS_FILE, credentials),
-            config: Ok(file(CONFIG_FILE, config)),
-        }
-    }
-
-    fn directory(&self) -> &Path {
-        &self.dir
-    }
-
-    fn file(&self, which: Which) -> Result<&File, String> {
-        match which {
-            Which::Models => Ok(&self.models),
-            Which::Credentials => Ok(&self.credentials),
-            Which::Config => self.config.as_ref().map_err(Clone::clone),
-        }
-    }
-
-    fn file_mut(&mut self, which: Which) -> Result<&mut File, String> {
-        match which {
-            Which::Models => Ok(&mut self.models),
-            Which::Credentials => Ok(&mut self.credentials),
-            Which::Config => self.config.as_mut().map_err(|why| why.clone()),
-        }
-    }
-
-    /// The files that changed, in the order they are written: a binding before
-    /// the deployment that names it.
-    fn changes(&self) -> Vec<(Which, &File)> {
-        [Which::Credentials, Which::Models, Which::Config]
-            .into_iter()
-            .filter_map(|which| Some((which, self.file(which).ok()?)))
-            .filter(|(_, file)| file.changed())
-            .collect()
-    }
-
-    fn any_changed(&self) -> bool {
-        !self.changes().is_empty()
-    }
-
-    /// Why the host would not read `which` as it stands, in its words.
-    fn refusal(&self, which: Which) -> Option<String> {
-        let file = self.file(which).ok()?;
-        match which {
-            Which::Models => first_run::models_refusal(self.system.as_deref(), &file.text()),
-            Which::Credentials => first_run::check_credentials(&file.path, &file.text()).err(),
-            Which::Config => first_run::config_refusal(&file.text()),
-        }
-    }
-
-    /// Why the deployment that curates memory, if the files name one, could
-    /// not.
-    fn curator_refusal(&self) -> Option<String> {
-        first_run::curator_refusal(
-            self.system.as_deref(),
-            &self.models.text(),
-            &self.config.as_ref().ok()?.text(),
-        )
-    }
-
-    /// Put `plan`'s model, deployment and binding in them.
-    fn draft(&mut self, plan: &Plan) {
-        if plan.has_binding() {
-            draft_binding(plan, &mut self.credentials);
-        }
-        draft_deployment(plan, &mut self.models);
-    }
-}
-
 /// Show and, once the person says so, make the changes: `plan`'s key, then
 /// `credentials.toml`, `models.toml` and `config.toml`, the key kept even
 /// where no file changes. Whether to go on: `false` only when the person said
@@ -2350,66 +2191,6 @@ fn keep_shared(deployment: &str, shared: &Shared) -> Result<(), CliError> {
         );
     }
     Ok(())
-}
-
-/// A person's file, opened for editing, a new one starting at schema 1.
-fn document(before: Option<&str>, path: &Path) -> Result<toml_edit::DocumentMut, CliError> {
-    let text = before.unwrap_or(EMPTY);
-    text.parse::<toml_edit::DocumentMut>().map_err(|e| {
-        CliError::Usage(format!(
-            "{} does not parse, so it is not written over: {e}",
-            path.display()
-        ))
-    })
-}
-
-/// The table `section.name` of `file`, set to `entry` with what the one there
-/// has of `kept`, the settings a person may have added to it, that `entry`
-/// does not say; the entry named among those replaced when it held anything
-/// else.
-fn set_entry(
-    file: &mut File,
-    section: &str,
-    name: &str,
-    mut entry: toml_edit::Table,
-    kept: &[&str],
-) {
-    let top = file.doc.entry(section).or_insert_with(|| {
-        let mut table = toml_edit::Table::new();
-        table.set_implicit(true);
-        toml_edit::Item::Table(table)
-    });
-    let Some(top) = top.as_table_mut() else {
-        return;
-    };
-    if let Some(old) = top.get(name).and_then(toml_edit::Item::as_table_like) {
-        for key in kept {
-            if let Some(value) = old.get(key)
-                && !entry.contains_key(key)
-            {
-                entry.insert(key, value.clone());
-            }
-        }
-        let values = |table: &dyn toml_edit::TableLike| {
-            table
-                .iter()
-                .map(|(k, v)| (k.to_owned(), v.to_string().trim().to_owned()))
-                .collect::<std::collections::BTreeMap<_, _>>()
-        };
-        if values(old) == values(&entry) {
-            return;
-        }
-        file.replaces
-            .push(format!("[{section}.{}]", discovery::key(name)));
-    }
-    if let Some(decor) = top
-        .get(name)
-        .and_then(toml_edit::Item::as_table)
-        .map(|t| t.decor().clone())
-    {
-        *entry.decor_mut() = decor;
-    }
-    top.insert(name, toml_edit::Item::Table(entry));
 }
 
 /// The settings of a `[deployments.<name>]` that are the deployment's own,
@@ -2613,104 +2394,6 @@ fn draft_binding(plan: &Plan, file: &mut File) {
         }
     }
     set_entry(file, "credentials", &plan.deployment, binding, kept);
-}
-
-/// The most cells [`difference`]'s line-by-line comparison fills; past it,
-/// the lines between what the two texts share at their start and end are
-/// shown removed and added whole. **Provisional**: a person's two files are
-/// a few hundred lines, and four million cells are a few megabytes, held
-/// for a moment.
-const MAX_COMPARED: usize = 4_000_000;
-
-/// The lines that differ between `before` and `after`, `-` and `+` each,
-/// in order: a line both keep is never shown, so an entry added between
-/// two the file has is shown added, and the entry after it unchanged.
-/// `oath model add` writes every second deployment into a file setup
-/// wrote, and with only the shared start and end left out, setup's own
-/// deployment was shown removed and added again.
-fn difference(before: &str, after: &str) -> Vec<String> {
-    let old: Vec<&str> = before.lines().collect();
-    let new: Vec<&str> = after.lines().collect();
-    let start = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
-    let end = old[start..]
-        .iter()
-        .rev()
-        .zip(new[start..].iter().rev())
-        .take_while(|(a, b)| a == b)
-        .count();
-    let (old, new) = (&old[start..old.len() - end], &new[start..new.len() - end]);
-    let mut out = Vec::new();
-    if old.len().saturating_mul(new.len()) > MAX_COMPARED {
-        out.extend(old.iter().map(|line| format!("- {line}")));
-        out.extend(new.iter().map(|line| format!("+ {line}")));
-        return out;
-    }
-    // `longest[i * width + j]`: how many lines `old[i..]` and `new[j..]`
-    // keep in common, in order.
-    let width = new.len() + 1;
-    let mut longest = vec![0_usize; (old.len() + 1) * width];
-    for i in (0..old.len()).rev() {
-        for j in (0..new.len()).rev() {
-            longest[i * width + j] = if old[i] == new[j] {
-                longest[(i + 1) * width + j + 1] + 1
-            } else {
-                longest[(i + 1) * width + j].max(longest[i * width + j + 1])
-            };
-        }
-    }
-    let (mut i, mut j) = (0, 0);
-    while i < old.len() || j < new.len() {
-        if i < old.len() && j < new.len() && old[i] == new[j] {
-            i += 1;
-            j += 1;
-        } else if i < old.len()
-            && (j == new.len() || longest[(i + 1) * width + j] >= longest[i * width + j + 1])
-        {
-            out.push(format!("- {}", old[i]));
-            i += 1;
-        } else {
-            out.push(format!("+ {}", new[j]));
-            j += 1;
-        }
-    }
-    out
-}
-
-/// Write `text` to `path` whole: a `0600` temporary beside it, synced and
-/// renamed, in a directory made `0700` where it is absent.
-fn write_whole(path: &Path, text: &str) -> Result<(), CliError> {
-    use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
-    let failed = |e: std::io::Error| CliError::Io {
-        what: format!("writing {}", path.display()),
-        source: e,
-    };
-    let dir = path
-        .parent()
-        .ok_or_else(|| CliError::Usage(format!("{} has no folder", path.display())))?;
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)
-        .map_err(failed)?;
-    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
-    let temporary = dir.join(format!(".{name}.{}.partial", std::process::id()));
-    let _ = std::fs::remove_file(&temporary);
-    let written = std::fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .mode(0o600)
-        .open(&temporary)
-        .and_then(|mut file| {
-            file.write_all(text.as_bytes())?;
-            file.sync_all()
-        })
-        .and_then(|()| std::fs::rename(&temporary, path))
-        .and_then(|()| std::fs::File::open(dir)?.sync_all());
-    if let Err(e) = written {
-        let _ = std::fs::remove_file(&temporary);
-        return Err(failed(e));
-    }
-    Ok(())
 }
 
 /// Probe the new deployment, show what it found and the text it answered.
@@ -3043,7 +2726,7 @@ mod tests {
         let drafted = |plan: &Plan, before: Option<&str>| {
             let folder = std::path::Path::new("/home/someone/.config/oath");
             let mut files = Files::of(folder, before, None, None);
-            files.draft(plan);
+            draft(&mut files, plan);
             files.models.text()
         };
         let text = drafted(&plan(None, None), None);
