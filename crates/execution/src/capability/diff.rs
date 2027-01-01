@@ -46,10 +46,15 @@ pub struct Diff {
 }
 
 /// Diff two texts.
+///
+/// Empty exactly where they are the same to the byte. A last line that nothing ends says so in the
+/// line after it, as such a diff has it; and where the lines changed do not all end alike, a
+/// carriage return that ends one is written with it, so that a change of ending is not shown as a
+/// line changed into itself.
 #[must_use]
 pub fn unified(path: &str, before: &str, after: &str) -> Diff {
-    let old: Vec<&str> = before.lines().collect();
-    let new: Vec<&str> = after.lines().collect();
+    let old: Vec<&str> = before.split_inclusive('\n').collect();
+    let new: Vec<&str> = after.split_inclusive('\n').collect();
 
     let prefix = old
         .iter()
@@ -98,17 +103,23 @@ pub fn unified(path: &str, before: &str, after: &str) -> Diff {
         prefix + 1,
         new_mid.len()
     );
+    let returns = |line: &&&str| line.ends_with("\r\n");
+    let changed = || old_mid.iter().chain(new_mid);
+    let mixed = changed().any(|line| returns(&line)) && !changed().all(|line| returns(&line));
     for op in &ops {
-        match op {
-            Op::Keep(line) => {
-                let _ = writeln!(text, " {line}");
-            }
-            Op::Remove(line) => {
-                let _ = writeln!(text, "-{line}");
-            }
-            Op::Add(line) => {
-                let _ = writeln!(text, "+{line}");
-            }
+        let (sign, line) = match op {
+            Op::Keep(line) => (' ', line),
+            Op::Remove(line) => ('-', line),
+            Op::Add(line) => ('+', line),
+        };
+        let words = line.strip_suffix('\n').unwrap_or(line);
+        let words = match words.strip_suffix('\r') {
+            Some(words) if !mixed && line.ends_with('\n') => words,
+            _ => words,
+        };
+        let _ = writeln!(text, "{sign}{words}");
+        if !line.ends_with('\n') {
+            let _ = writeln!(text, "{UNENDED}");
         }
     }
 
@@ -118,6 +129,9 @@ pub fn unified(path: &str, before: &str, after: &str) -> Diff {
         coarse,
     }
 }
+
+/// What is said after a last line that nothing ends.
+const UNENDED: &str = "\\ No newline at end of file";
 
 /// `path` with each control character escaped, for a header line.
 fn header_path(path: &str) -> String {
@@ -209,6 +223,26 @@ mod tests {
         let diff = unified("src/lib.rs", "a\nb\nc\n", "a\nb\nc\n");
         assert!(diff.text.is_empty());
         assert!(diff.changed_ranges.is_empty());
+    }
+
+    // Two texts that differ in what ends a line and in nothing else differ, and the difference says
+    // how: nothing is left out of it that would be written.
+    #[test]
+    fn a_change_of_what_ends_a_line_is_a_change() {
+        assert_eq!(
+            unified("f", "a\nb", "a\nb\n").text,
+            "--- a/f\n+++ b/f\n@@ -2,1 +2,1 @@\n-b\n\\ No newline at end of file\n+b\n"
+        );
+        assert_eq!(
+            unified("f", "a\nb\n", "a\nc").text,
+            "--- a/f\n+++ b/f\n@@ -2,1 +2,1 @@\n-b\n+c\n\\ No newline at end of file\n"
+        );
+        let returned = unified("f", "a\nb\n", "a\r\nb\n");
+        assert!(returned.text.ends_with("-a\n+a\r\n"), "{:?}", returned.text);
+        assert_eq!(returned.changed_ranges, [LineRange { first: 1, last: 1 }]);
+        // Where every line changed ends so, nothing of it is news.
+        let all = unified("f", "a\r\nb\r\n", "a\r\nB\r\n");
+        assert!(all.text.ends_with("-b\n+B\n"), "{:?}", all.text);
     }
 
     #[test]

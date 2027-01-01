@@ -3691,6 +3691,31 @@ pub struct PreparedCall {
 }
 
 impl PreparedCall {
+    /// This call, held to what its person was shown as they were last asked about it, as `db` has the
+    /// questions: a file that is another by now is not the one they said yes of. What they were shown before
+    /// that they have since seen anew. Every call is made so before it runs.
+    ///
+    /// # Errors
+    ///
+    /// The store's: a call whose questions cannot be read does not run.
+    pub(crate) fn held_to_what_was_asked(
+        mut self,
+        db: &oath_store::Database,
+    ) -> oath_store::StoreResult<Self> {
+        if matches!(self.request, PreparedRequest::Patch(_)) {
+            let asked = oath_store::repository::approval::list_for_operation(
+                &db.reader()?,
+                self.operation_id,
+            )?;
+            let last = (asked.into_iter())
+                .filter(|one| one.change.is_some())
+                .max_by_key(|one| (one.created_at, one.id))
+                .and_then(|one| one.change);
+            self.authorization = self.authorization.as_asked(last);
+        }
+        Ok(self)
+    }
+
     /// The capabilities decided for the call and the grants that allowed them, in the same order:
     /// what its record names.
     #[must_use]
@@ -4044,6 +4069,20 @@ struct WaitRequest {
 #[serde(deny_unknown_fields)]
 struct PublishRequest {
     changeset_id: oath_core::ids::ChangeSetId,
+}
+
+impl ToolCatalog {
+    /// What `call` would change of a file, for the question its person is asked about it: nothing for a call
+    /// that is no patch.
+    pub(crate) fn change_asked(
+        &self,
+        call: &ToolCall,
+    ) -> Option<oath_core::capability::AskedChange> {
+        let request = (call.name == "patch")
+            .then(|| parse::<PatchRequest>(&call.arguments).ok())
+            .flatten()?;
+        self.filesystem.change_asked(&request)
+    }
 }
 
 /// What a `changeset.publish` call publishes, as an agent's act, for the

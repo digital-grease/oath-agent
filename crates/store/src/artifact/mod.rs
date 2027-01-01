@@ -37,7 +37,7 @@ pub use walk::{
 /// artifacts a session may read through `artifact.read` and `artifact.search`,
 /// and those a handle in its kernel's save may name. Its history is its
 /// lineage: a fork's includes what its ancestors' events referenced up to its
-/// cut, and nothing.
+/// cut, and nothing. What an event keeps for its person alone is none of them.
 ///
 /// # Errors
 ///
@@ -57,6 +57,7 @@ pub fn referenced_in_session(
             "SELECT EXISTS (
                  SELECT 1 FROM event_artifact_refs r JOIN events e ON e.global_seq = r.event_global_seq
                  WHERE r.artifact_id = ?1 AND e.session_id = ?2
+                   AND r.role <> 'FOR_ITS_PERSON'
                    AND (?3 IS NULL OR e.global_seq <= ?3)
              )",
             rusqlite::params![
@@ -88,6 +89,7 @@ pub fn referenced_in_task(
         "SELECT EXISTS (
              SELECT 1 FROM event_artifact_refs r JOIN events e ON e.global_seq = r.event_global_seq
              WHERE r.artifact_id = ?1 AND e.task_id = ?2
+               AND r.role <> 'FOR_ITS_PERSON'
          )",
         rusqlite::params![artifact_id.to_string(), task_id.to_string()],
         |row| row.get(0),

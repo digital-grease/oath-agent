@@ -2794,6 +2794,7 @@ impl Daemon {
                     &self.db,
                     self.events.as_ref(),
                     &self.artifacts,
+                    self.runtime.state_dir(),
                     connection.principal,
                     inspection,
                 )?,
@@ -3921,6 +3922,16 @@ fn frame_for(
             }
             Err(error) => {
                 tracing::warn!(%error, "a question's reach could not be read for its frame");
+            }
+        }
+    }
+    // How full its window was, for a client that shows it as each call ends.
+    if let DomainEvent::InferenceInvocationCompleted(completed) = &envelope.payload {
+        match oath_runtime::usage::window_of(db, completed.invocation_id) {
+            Ok(Some(limit)) => oath_protocol::join_window(&envelope.payload, &mut data, limit),
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(%error, "a call's window could not be read for its frame");
             }
         }
     }

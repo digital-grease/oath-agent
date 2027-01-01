@@ -116,6 +116,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod change_words;
 pub mod client;
 pub mod client_commands;
 pub mod command;
@@ -149,5 +150,6 @@ pub use event_body::join_arguments as join_approval_arguments;
 pub use event_body::join_program;
 pub use event_body::join_reach as join_approval_reach;
 pub use event_body::transient_body;
+pub use event_body::{join_window, window_of};
 pub use event_name::public_name;
 pub use transport::{Endpoint, TransportError};

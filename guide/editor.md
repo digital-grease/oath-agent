@@ -99,8 +99,11 @@ CodeCompanion.nvim, and any other ACP client, can run the same command,
   one of its own. An editor that sends no second prompt until the first has ended
   keeps it itself; `oath session say` from a terminal reaches the turn meanwhile.
 - **Answering.** What the agent's work needs your permission for is put to you
-  in the editor, with "once", "for the task" or "no". A standing answer is given
-  in the shell or with `oath approval resolve`.
+  in the editor, under the call's own name, with what it would do: the change to a
+  file as a difference, before it is made, a command whole, or everything else it
+  sends. You answer "once", "for this task", "for this session" or "deny", each
+  that lasts saying what it holds for. A standing answer is given in the shell or
+  with `oath approval resolve`.
 - **What only you can say.** Some editors answer a permission question by
   themselves, when set to. So what holds from then on, or says what is so, is a
   form instead, which no editor fills in for you: whether to trust the folder,
@@ -175,9 +178,11 @@ CodeCompanion.nvim, and any other ACP client, can run the same command,
   ([Files](files.md#a-file-of-yours)). One that looks like it holds a secret is
   asked about first, and one with a password has it asked for on a page of this
   computer's, which your editor opens in your browser if it can.
-- **Usage.** ACP has no place for a turn's tokens and cost, so the editor
-  does not show them: `oath session show <session>` and the shell's status
-  bar do.
+- **Usage.** As each of the agent's calls to its model ends, your editor is told
+  how full the model's window is, and what the session has cost with every agent's
+  work in it, where every price is known: on a plan, or with a model that has no
+  price, it is told no cost rather than part of one. `oath session show <session>`
+  says it all.
 
 ## Fresh
 

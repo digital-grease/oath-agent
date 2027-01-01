@@ -140,6 +140,37 @@ pub fn join_reach(
     }
 }
 
+/// `body`, a model call's end's, with how full its window was, `context`, where that is known: what
+/// it was sent against `context_limit`, which the caller reads from the store by its manifest.
+pub fn join_window(event: &DomainEvent, body: &mut Value, context_limit: u64) {
+    if let DomainEvent::InferenceInvocationCompleted(completed) = event
+        && let Some(fill) = window_of(completed, context_limit)
+    {
+        body["context"] = json!({
+            "input_tokens": fill.input_tokens,
+            "context_limit": fill.context_limit,
+        });
+    }
+}
+
+/// How full a window of `context_limit` a call left; none for one that sent nothing, or of no known
+/// window.
+#[must_use]
+pub fn window_of(
+    completed: &oath_core::event::InferenceInvocationCompleted,
+    context_limit: u64,
+) -> Option<crate::dto::ContextFillSummary> {
+    let usage = &completed.usage;
+    let counts = usage.contributed(Some(completed.finish_reason)) && context_limit > 0;
+    counts.then(|| crate::dto::ContextFillSummary {
+        input_tokens: usage
+            .input_tokens
+            .saturating_add(usage.cached_input_tokens.unwrap_or(0))
+            .saturating_add(usage.cache_write_tokens.unwrap_or(0)),
+        context_limit,
+    })
+}
+
 /// `body`, a frame's, with whose work it is about, where it is an agent
 /// program's: `program`, its configured name, and `program_task_id`, so a client
 /// shows what a program does, its calls among it, under its own name. The

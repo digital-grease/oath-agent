@@ -1971,6 +1971,65 @@ pub enum ApprovalStatus {
     Cancelled,
 }
 
+/// What a call would change of a file, worked out as its person is asked about it and nothing of it done:
+/// what they are shown, and what the call is held to once they allow it. A file that is another by then is
+/// not the one they said yes of.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct AskedChange {
+    /// The file, where it is in the folder.
+    pub path: String,
+    /// The path the call names, where a link leads from that to the file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub named: Option<String>,
+    /// Where the file is moved to, where it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moved_to: Option<String>,
+    /// Whether it is a file that was not there.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub creates: bool,
+    /// Whether the file is taken away.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deletes: bool,
+    /// What the file was then. Absent where that could not be told, and no file is then the same.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub was: Option<FileWas>,
+    /// The difference, unified, kept as an artifact. Absent where the content stays as it is, where it holds
+    /// what looks like a secret, and where the change would not be made.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_artifact_id: Option<crate::ids::ArtifactId>,
+    /// Whether the file holds what looks like a secret, of which no content is kept or shown before its person
+    /// allows its read.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub secret: bool,
+    /// Whether the difference could not be kept to be shown.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unkept: bool,
+    /// Why the change would not be made, the folder being as it was, in words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused: Option<String>,
+}
+
+/// What a file was as its person was asked about a change of it ([`AskedChange`]). Closed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(tag = "kind", rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum FileWas {
+    /// Not there.
+    Absent,
+    /// One of this content.
+    Content {
+        /// Its digest, as a read of it gives it.
+        digest: String,
+    },
+    /// One of this status, for a file whose content is a secret: its identity, its size and its times, which
+    /// say nothing of what it holds.
+    Status {
+        /// They, in one word.
+        stamp: String,
+    },
+}
+
 /// A request to escalate authority.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
@@ -2027,6 +2086,10 @@ pub struct ApprovalRequest {
     /// request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub taint: Option<crate::task::TaintKind>,
+    /// What its call would change of a file, for a question about a patch. Absent for every other request, and
+    /// on one raised before the field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change: Option<Box<AskedChange>>,
 }
 
 impl ApprovalRequest {

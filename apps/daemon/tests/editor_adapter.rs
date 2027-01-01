@@ -341,6 +341,13 @@ async fn a_stored_calls_question_names_its_artifact_and_is_read_whole() {
     assert_eq!(sends.size, arguments.len() as u64);
     assert_eq!(sends.omitted, 0);
     assert_eq!(sends.artifact_id, Some(*artifact_id));
+    // And what it would do, before it does it.
+    let change = inspected.change.expect("what it would change");
+    assert_eq!(change.path, "big.txt");
+    assert!(change.creates && !change.deletes);
+    assert!(change.diff.contains("+++ b/big.txt"), "{}", change.diff);
+    assert_eq!(sends.tool.as_deref(), Some("patch"));
+    assert!(!folder.join("big.txt").exists());
 
     // Another principal's question is answered as one the host does not
     // hold, by the function the socket and the command line share.
@@ -364,6 +371,7 @@ async fn a_stored_calls_question_names_its_artifact_and_is_read_whole() {
         &db,
         &ledger,
         &artifacts,
+        Some(&harness.data_dir()),
         oath_core::ids::PrincipalId::generate(),
         waiting.approval_id,
     );
@@ -380,6 +388,7 @@ async fn a_stored_calls_question_names_its_artifact_and_is_read_whole() {
         &db,
         &ledger,
         &artifacts,
+        Some(&harness.data_dir()),
         oath_core::principal::LOCAL_USER,
         waiting.approval_id,
     )

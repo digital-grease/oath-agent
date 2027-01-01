@@ -2562,6 +2562,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                         &db,
                         &events,
                         &artifacts,
+                        Some(&data_dir),
                         oath_core::principal::LOCAL_USER,
                         approval_id,
                     )
@@ -4554,6 +4555,9 @@ fn print_approval_whole(inspected: &oath_protocol::command::ApprovalInspectResul
     if !inspected.pending {
         println!("          answered or ended: it no longer waits");
     }
+    for line in oath_tui::render::change_lines(inspected.change.as_ref()) {
+        println!("{line}");
+    }
     match &inspected.sends {
         None => println!("  sends nothing: it stalls no call"),
         Some(sends) => {
@@ -4808,6 +4812,24 @@ fn print_snapshot(snapshot: &oath_protocol::dto::SessionSnapshot) {
             None => ", cost not reported".to_owned(),
         }
     );
+    if snapshot.usage.cut_short > 0 {
+        println!(
+            "          and perhaps more: {} call(s) were cut short, and may have been billed beyond \
+             what they told",
+            snapshot.usage.cut_short
+        );
+    }
+    if let Some(before) = &snapshot.usage_before {
+        println!(
+            "          before an undo or a redo: {} in / {} out over {} invocation(s){}",
+            before.sent_tokens(),
+            before.output_tokens,
+            before.invocations,
+            before
+                .cost_micros
+                .map_or_else(String::new, |cost| format!(", {cost} micro-units"))
+        );
+    }
     println!("cursor    {}", snapshot.cursor);
 }
 
@@ -6028,6 +6050,7 @@ fn inspect(cli: &Cli, remote: &Option<Endpoint>, request: Request) -> Result<Res
                 &db,
                 &events,
                 &artifacts,
+                Some(&data_dir),
                 Some(oath_core::principal::LOCAL_USER),
                 request,
             )

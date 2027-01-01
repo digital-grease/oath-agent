@@ -19,6 +19,7 @@ use serde_json::Value;
 const REFERENCING: &[&str] = &[
     "agent.message.sent",
     "agent.result.recorded",
+    "approval.requested",
     "changeset.created",
     // A verdict's evidence, its runs' output.
     "changeset.verified",

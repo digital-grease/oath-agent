@@ -372,6 +372,7 @@ fn samples() -> Vec<DomainEvent> {
             expires_at: None,
             extension_id: None,
             taint: None,
+            change: None,
         }),
         DomainEvent::ApprovalGranted(oath_core::event::ApprovalGranted {
             approval_id: oath_core::ids::ApprovalRequestId::generate(),
@@ -1307,6 +1308,7 @@ fn a_question_asked_for_a_taint_says_so_and_no_other_does() {
         expires_at: None,
         extension_id: None,
         taint: Some(oath_core::task::TaintKind::PrivateData),
+        change: None,
     };
     let body = oath_protocol::event_body(&DomainEvent::ApprovalRequested(requested.clone()))
         .expect("exposed");

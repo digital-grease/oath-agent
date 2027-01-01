@@ -39,6 +39,18 @@ pub fn of_turn(db: &oath_store::Database, turn_id: TurnId) -> oath_store::StoreR
     })))
 }
 
+/// The window the call `invocation_id` was compiled for, by its manifest; `None` where it has none.
+///
+/// # Errors
+///
+/// The store's.
+pub fn window_of(
+    db: &oath_store::Database,
+    invocation_id: oath_core::ids::InvocationId,
+) -> oath_store::StoreResult<Option<u64>> {
+    oath_store::repository::inference::window_of(&db.reader()?, invocation_id)
+}
+
 /// What the turn `turn_id` used, read from `db`, or `None`, logged, where
 /// it cannot be read: a turn's end is never lost to how much it used.
 #[must_use]

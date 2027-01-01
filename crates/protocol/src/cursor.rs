@@ -56,6 +56,13 @@ impl EventCursor {
         Self(seq.get())
     }
 
+    /// Whether this is before `other` in the history of one session. For what is built with this crate, as the
+    /// editor's adapter is, so that the order stays this crate's to say: the wire form says nothing of it.
+    #[must_use]
+    pub const fn is_before(self, other: Self) -> bool {
+        self.0 < other.0
+    }
+
     /// The ledger position this cursor refers to, if any.
     ///
     /// `None` for [`EventCursor::BEGINNING`], which refers to no event.

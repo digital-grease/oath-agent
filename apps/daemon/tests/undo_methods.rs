@@ -263,6 +263,14 @@ async fn a_preview_writes_nothing_and_a_restore_is_made_only_at_the_digest_shown
         panic!()
     };
     assert_eq!(attached.snapshot.continued_in, Some(fork));
+    // What the undone turn used is said where the conversation goes on, apart from that session's own, and
+    // once however often it was undone and brought back.
+    let (used, before) = (attached.snapshot.usage, attached.snapshot.usage_before);
+    assert!(
+        used.invocations > 0 && before.is_none(),
+        "{used:?} {before:?}"
+    );
+    assert_eq!(usage(&client, fork).await, (0, Some(used.invocations)));
     let after = listing(&client, original).await;
     assert_eq!(after.continued_in, Some(fork));
     assert_eq!(after.turns[0].undone_by, Some(outcome.restore_id));
@@ -315,8 +323,25 @@ async fn a_preview_writes_nothing_and_a_restore_is_made_only_at_the_digest_shown
         panic!()
     };
     assert_eq!(attached.snapshot.session.status, SessionState::Active);
+    assert_eq!(usage(&client, original).await, (used.invocations, Some(0)));
     assert_eq!(listing(&client, fork).await.continued_in, Some(original));
     harness.stop().await;
+}
+
+/// How many model calls `session` made, and how many were made before it by those it goes on from.
+async fn usage(client: &Client, session: SessionId) -> (u64, Option<u64>) {
+    let attach = Request::SessionAttach(SessionAttachParams {
+        session_id: session,
+        cursor: None,
+    });
+    let Response::SessionAttach(attached) = client.call(attach).await.unwrap() else {
+        panic!("not attached")
+    };
+    let before = attached.snapshot.usage_before;
+    (
+        attached.snapshot.usage.invocations,
+        before.map(|before| before.invocations),
+    )
 }
 
 /// A host of its own over `dir`, taking restore points, driven by

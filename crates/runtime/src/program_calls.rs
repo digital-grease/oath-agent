@@ -1129,7 +1129,7 @@ impl Inner {
         }
         let mut prepared = loop {
             let prepared = match parts.catalog.prepare(operation_id, &context, call) {
-                Ok(prepared) => prepared,
+                Ok(prepared) => prepared.held_to_what_was_asked(&parts.db)?,
                 Err(refused) if !refused.to_find.is_empty() => {
                     parts.catalog.find(&refused.to_find).await;
                     continue;

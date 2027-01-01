@@ -4689,7 +4689,8 @@ impl<'a> TurnRunner<'a> {
                 call,
                 matches!(origin, CallOrigin::HostJoin),
             ) {
-                Ok(prepared) => prepared,
+                Ok(prepared) => (prepared.held_to_what_was_asked(self.writer.database()))
+                    .map_err(|error| StopReason::Host(error.into()))?,
                 Err(refused) if !refused.to_find.is_empty() => {
                     self.catalog.find(&refused.to_find).await;
                     continue;

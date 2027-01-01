@@ -409,6 +409,11 @@ pub enum ArtifactRole {
     /// it while that invocation is retained, because a validation nobody can
     /// reproduce is a validation nobody can audit.
     InferenceOutputSchema,
+    /// What the referencing record keeps for its person: what they were shown as they were asked,
+    /// or what undoes what they did. The record keeps it from collection, and no agent is told of
+    /// it or may read it by that record's naming it, since it may hold what the agent's own
+    /// authority does not cover.
+    ForItsPerson,
 }
 
 /// A typed reference from a durable record to an artifact.
@@ -426,6 +431,12 @@ impl ArtifactRef {
     #[must_use]
     pub const fn new(artifact_id: ArtifactId, role: ArtifactRole) -> Self {
         Self { artifact_id, role }
+    }
+
+    /// Whether an agent of the record's session may be told of it and read it.
+    #[must_use]
+    pub const fn is_for_agents(&self) -> bool {
+        !matches!(self.role, ArtifactRole::ForItsPerson)
     }
 }
 

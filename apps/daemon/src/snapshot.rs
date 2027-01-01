@@ -130,6 +130,13 @@ pub fn build(
         .as_ref()
         .map(oath_protocol::dto::HeldTask::from_domain);
 
+    // As it was at the cursor, so that what a client counts of the calls after it is the rest.
+    let (usage, context) = usage_for(db, events, session_id, session.root_agent_id, Some(cursor))?;
+    let mut before = None;
+    for earlier in oath_store::repository::restore::goes_on_from(&reader, session_id)? {
+        let (used, _) = usage_for(db, events, earlier, None, None)?;
+        before.get_or_insert_with(UsageSummary::default).add(&used);
+    }
     Ok(SessionSnapshot {
         // The folder it works in, which an editor reopening it is shown.
         session: summary,
@@ -138,7 +145,7 @@ pub fn build(
         agents,
         current_turn_id,
         turn_allocation: turn_allocation(db, events, &session, current_turn_id)?,
-        usage: usage_for(events, session_id)?,
+        usage,
         pending_approvals: oath_store::repository::approval::list_pending_for_session(
             &reader, session_id,
         )?
@@ -207,6 +214,8 @@ pub fn build(
         // Read with the runtime's instruction names: filled by the caller.
         untrusted_instructions: Vec::new(),
         editor_servers: Vec::new(),
+        usage_before: before,
+        context,
         held_back_tools: Vec::new(),
         // For a session a restore archived, the session that continues it,
         // read from the restore journals through the line, absent past a
@@ -634,8 +643,17 @@ fn turn_allocation(
     }))
 }
 
-fn usage_for(events: &dyn EventStore, session_id: SessionId) -> DaemonResult<UsageSummary> {
+/// What every agent of the session used, and how full `root`'s window was at its last call, as far as
+/// `until`, where that is given.
+fn usage_for(
+    db: &Database,
+    events: &dyn EventStore,
+    session_id: SessionId,
+    root: Option<oath_core::ids::AgentId>,
+    until: Option<EventCursor>,
+) -> DaemonResult<(UsageSummary, Option<oath_protocol::dto::ContextFillSummary>)> {
     let mut usage = UsageSummary::default();
+    let mut last_call = None;
     let mut after: Option<GlobalSeq> = None;
     loop {
         let mut query = EventQuery::for_session(session_id).limit(BATCH);
@@ -647,15 +665,48 @@ fn usage_for(events: &dyn EventStore, session_id: SessionId) -> DaemonResult<Usa
         let count = batch.len();
         after = Some(last.global_seq);
         for envelope in batch {
+            if until.is_some_and(|until| {
+                until.is_before(EventCursor::from_global_seq(envelope.global_seq))
+            }) {
+                break;
+            }
             if let DomainEvent::InferenceInvocationCompleted(completed) = &envelope.payload {
+                usage.cut_short += u64::from(may_have_cost_more(completed));
                 add_completed(&mut usage, completed);
+                let sent = completed.usage.contributed(Some(completed.finish_reason));
+                if sent && envelope.agent_id == root {
+                    last_call = Some(completed.clone());
+                }
             }
         }
         if count < BATCH as usize {
             break;
         }
     }
-    Ok(usage)
+    let context = match last_call {
+        Some(completed) => oath_runtime::usage::window_of(db, completed.invocation_id)
+            .map_err(DaemonError::Store)?
+            .and_then(|limit| oath_protocol::window_of(&completed, limit)),
+        None => None,
+    };
+    Ok((usage, context))
+}
+
+/// Whether a call may have been billed more than its usage says: one cut short, as its record has it, or, of
+/// those recorded before that was kept, one that ended with no answer and no word from its provider that it
+/// would not give one.
+fn may_have_cost_more(completed: &oath_core::event::InferenceInvocationCompleted) -> bool {
+    use oath_core::inference::{Billing, RetryReason as Why};
+    match completed.billing {
+        Some(billing) => billing == Billing::AtMost,
+        None => {
+            !(completed.usage).contributed(Some(completed.finish_reason))
+                && matches!(
+                    completed.error_class,
+                    None | Some(Why::Network | Why::Timeout | Why::Cancelled | Why::Unknown)
+                )
+        }
+    }
 }
 
 /// One completed invocation's usage added to a session's total; nothing for
@@ -750,7 +801,7 @@ pub fn task_summary(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use oath_core::inference::{FinishReason, Usage};
+    use oath_core::inference::{Billing, FinishReason, RetryReason, Usage};
 
     fn completed(
         usage: Usage,
@@ -821,5 +872,37 @@ mod tests {
             (127, 9_800, 9_800, 2)
         );
         assert_eq!(usage.sent_tokens(), 19_727);
+    }
+
+    // A session's cost is told as the whole of it only where every call's is known: one cut short may have cost
+    // more, also one of before that was kept with it, and one its provider refused cost nothing.
+    #[test]
+    fn a_call_cut_short_may_have_cost_more_whenever_it_was_recorded() {
+        use FinishReason::{Cancelled, Error, Stop};
+        for (billing, finish, class, written, may) in [
+            (Some(Billing::AtMost), Cancelled, None, 0, true),
+            (Some(Billing::Reported), Cancelled, None, 7, false),
+            (Some(Billing::NotSent), Cancelled, None, 0, false),
+            (None, Cancelled, None, 0, true),
+            (None, Error, Some(RetryReason::Timeout), 0, true),
+            (None, Error, Some(RetryReason::RateLimit), 0, false),
+            (None, Stop, None, 7, false),
+            (None, Stop, None, 0, false),
+        ] {
+            let usage = Usage {
+                output_tokens: written,
+                ..Usage::default()
+            };
+            let call = oath_core::event::InferenceInvocationCompleted {
+                billing,
+                error_class: class,
+                ..completed(usage, finish)
+            };
+            assert_eq!(
+                may_have_cost_more(&call),
+                may,
+                "{billing:?} {finish:?} {class:?}"
+            );
+        }
     }
 }

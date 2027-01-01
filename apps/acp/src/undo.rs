@@ -321,7 +321,7 @@ fn differences(plan: &RestorePlan, cwd: &Path) -> Vec<ToolCallContent> {
     let mut content = plan
         .diff
         .as_deref()
-        .map(|diff| crate::translate::diffs(&reveal_keeping_lines(diff), cwd))
+        .map(|diff| crate::translate::diffs(&reveal_keeping_lines(diff), cwd, false))
         .unwrap_or_default();
     if plan.diff_omitted > 0 {
         content.push(ToolCallContent::text(format!(

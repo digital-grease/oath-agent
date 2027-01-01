@@ -25,7 +25,7 @@
 //! be discarded freely — losing one costs a context recompilation, never session
 //! state — so nothing here reads it back to reconstruct anything.
 
-use rusqlite::{Connection, Transaction, params};
+use rusqlite::{Connection, OptionalExtension as _, Transaction, params};
 
 use oath_core::Timestamp;
 use oath_core::context::{ContextDemand, ContextManifest};
@@ -759,6 +759,26 @@ pub fn list_invocations_for_turn(
         out.push((invocation_from_row(row)?, limit));
     }
     Ok(out)
+}
+
+/// The window the context manifest of `invocation_id` named; `None` for one that is not stored, or has
+/// none.
+///
+/// # Errors
+///
+/// As [`list_invocations_for_turn`].
+pub fn window_of(connection: &Connection, invocation_id: InvocationId) -> StoreResult<Option<u64>> {
+    connection
+        .query_row(
+            "SELECT m.context_limit FROM inference_invocations i
+             JOIN context_manifests m ON m.id = i.context_manifest_id
+             WHERE i.id = ?1",
+            [invocation_id.to_string()],
+            |row| Ok(column::<i64>(row, 0)),
+        )
+        .optional()?
+        .map(|limit| u64_from_sql(MANIFEST_TABLE, "context_limit", limit?))
+        .transpose()
 }
 
 fn invocation_from_row(row: &rusqlite::Row<'_>) -> StoreResult<InferenceInvocation> {

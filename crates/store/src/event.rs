@@ -26,7 +26,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use tokio::sync::broadcast;
 
 use oath_core::Timestamp;
-use oath_core::artifact::{ArtifactRef, ArtifactRole};
+use oath_core::artifact::ArtifactRef;
 use oath_core::event::{
     DomainEvent, EventEnvelope, EventType, GlobalSeq, NewEvent, SchemaVersion, StreamKind,
     StreamRef, StreamSeq, UpcasterRegistry,
@@ -1621,7 +1621,10 @@ impl EventWriter {
         let mut refs = event.artifact_refs.clone();
         for artifact_id in event.payload.referenced_artifacts() {
             if !refs.iter().any(|r| r.artifact_id == artifact_id) {
-                refs.push(ArtifactRef::new(artifact_id, ArtifactRole::FullReport));
+                refs.push(ArtifactRef::new(
+                    artifact_id,
+                    event.payload.role_of_its_artifacts(),
+                ));
             }
         }
         for reference in &refs {

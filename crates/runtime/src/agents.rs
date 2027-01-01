@@ -3530,7 +3530,7 @@ impl AgentHost {
         // What it produced, its notes' words excepted.
         let mut artifacts: Vec<ArtifactId> = Vec::new();
         for event in mine.iter().filter(|e| !of_a_note(e)) {
-            for reference in &event.artifact_refs {
+            for reference in event.artifact_refs.iter().filter(|r| r.is_for_agents()) {
                 if !artifacts.contains(&reference.artifact_id) {
                     artifacts.push(reference.artifact_id);
                 }
@@ -4018,7 +4018,8 @@ pub(crate) fn resolves_in_ledger(
             !note
                 && all
                     .iter()
-                    .any(|e| e.artifact_refs.iter().any(|r| r.artifact_id == artifact_id))
+                    .flat_map(|e| &e.artifact_refs)
+                    .any(|r| r.is_for_agents() && r.artifact_id == artifact_id)
         }
         _ => false,
     }

@@ -386,6 +386,16 @@ pub(crate) enum SessionUpdate {
         #[serde(skip_serializing_if = "Option::is_none")]
         description: Option<String>,
     },
+    /// How full the window of the session's agent is, and what the session has cost.
+    UsageUpdate {
+        /// The tokens its last call was sent.
+        used: u64,
+        /// How many its window holds.
+        size: u64,
+        /// What every agent of the session's has cost, where every price is known.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cost: Option<Cost>,
+    },
     /// The commands the person may run in the session: the MCP prompts the
     /// host's integrations offer, each `/mcp.<integration>.<prompt>`.
     AvailableCommandsUpdate {
@@ -393,6 +403,15 @@ pub(crate) enum SessionUpdate {
         #[serde(rename = "availableCommands")]
         available_commands: Vec<AvailableCommand>,
     },
+}
+
+/// What a session has cost.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub(crate) struct Cost {
+    /// How much.
+    pub(crate) amount: f64,
+    /// Of what.
+    pub(crate) currency: &'static str,
 }
 
 /// A command the person may run, as ACP offers one: the editor shows it as
@@ -458,8 +477,8 @@ pub(crate) enum ContentBlock {
     },
 }
 
-/// A file's own bytes, as ACP carries them.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+/// A file's own bytes, as ACP carries them: its text, or its bytes in base64.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub(crate) struct EmbeddedBlob {
     /// Where it is, its name last.
     pub(crate) uri: String,
@@ -467,7 +486,11 @@ pub(crate) struct EmbeddedBlob {
     #[serde(rename = "mimeType", skip_serializing_if = "Option::is_none")]
     pub(crate) mime_type: Option<String>,
     /// Its bytes, standard base64.
-    pub(crate) blob: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) blob: Option<String>,
+    /// Its text, for one that is text.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) text: Option<String>,
 }
 
 impl ContentBlock {
@@ -477,7 +500,7 @@ impl ContentBlock {
 }
 
 /// What kind of thing a tool call does, for its icon.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum ToolKind {
     /// Reads.
@@ -486,6 +509,10 @@ pub(crate) enum ToolKind {
     Edit,
     /// Searches.
     Search,
+    /// Takes a file away.
+    Delete,
+    /// Moves a file, or calls it something else.
+    Move,
     /// Runs something.
     Execute,
     /// Brings something from outside.
@@ -493,14 +520,16 @@ pub(crate) enum ToolKind {
     /// Thinks aloud, or notes.
     Think,
     /// Anything else.
+    #[default]
     Other,
 }
 
 /// Where a tool call is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum ToolCallStatus {
     /// Not running yet: waiting to start, or for a person's answer.
+    #[default]
     Pending,
     /// Running.
     InProgress,
@@ -511,13 +540,16 @@ pub(crate) enum ToolCallStatus {
 }
 
 /// A tool call, as first reported.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ToolCall {
     /// The operation it is, by its identity.
     pub(crate) tool_call_id: String,
     /// What a person is shown.
     pub(crate) title: String,
+    /// The tool's own name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) name: Option<String>,
     /// What kind of thing it does.
     pub(crate) kind: ToolKind,
     /// Where it is.
@@ -542,6 +574,12 @@ pub(crate) struct ToolCallUpdate {
     /// What it produced, in place of anything shown before.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) content: Option<Vec<ToolCallContent>>,
+    /// The files it concerns, in place of those said before.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) locations: Option<Vec<ToolCallLocation>>,
+    /// What it answered, as the model is given it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) raw_output: Option<Value>,
 }
 
 /// What a tool call produced.
@@ -604,10 +642,19 @@ pub(crate) struct PermissionToolCall {
     pub(crate) tool_call_id: String,
     /// What a person is shown.
     pub(crate) title: String,
+    /// What kind of thing it does.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) kind: Option<ToolKind>,
     /// Waiting for the answer.
     pub(crate) status: ToolCallStatus,
-    /// What is asked, and why.
+    /// What is asked, and why, and what the call does.
     pub(crate) content: Vec<ToolCallContent>,
+    /// The files it concerns.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) locations: Vec<ToolCallLocation>,
+    /// Its arguments, as the model gave them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) raw_input: Option<Value>,
 }
 
 /// One answer a person may give.
@@ -623,7 +670,7 @@ pub(crate) struct PermissionOption {
 }
 
 /// What kind of answer an option is.
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum PermissionOptionKind {
     /// Yes, this once.
@@ -643,6 +690,7 @@ mod tests {
         let call = SessionUpdate::ToolCall(ToolCall {
             tool_call_id: "op_1".into(),
             title: "Read src/main.rs".into(),
+            name: Some("inspect.file".to_owned()),
             kind: ToolKind::Read,
             status: ToolCallStatus::Pending,
             locations: vec![ToolCallLocation {
@@ -657,6 +705,7 @@ mod tests {
                 "sessionUpdate": "tool_call",
                 "toolCallId": "op_1",
                 "title": "Read src/main.rs",
+                "name": "inspect.file",
                 "kind": "read",
                 "status": "pending",
                 "locations": [{ "path": "/p/src/main.rs" }],

@@ -403,6 +403,12 @@ pub trait SessionRuntime: Send + Sync + std::fmt::Debug {
         cancellation: Cancellation,
     ) -> RuntimeResult<Option<TurnOutcome>>;
 
+    /// Where the host keeps what it makes, its agents' own copies of a folder among it; none for a
+    /// runtime that keeps nothing on disk.
+    fn state_dir(&self) -> Option<&std::path::Path> {
+        None
+    }
+
     /// Take the MCP servers `session_id`'s editor offers, as `by`, the
     /// session's person, in place of any it offered before: each recorded for
     /// the session, taking part once a person enables it at its digest, its
@@ -6646,6 +6652,10 @@ impl SessionRuntime for InProcessSessionRuntime {
 
     fn extensions(&self) -> Option<&crate::extensions::ExtensionHost> {
         self.extensions.as_ref()
+    }
+
+    fn state_dir(&self) -> Option<&std::path::Path> {
+        self.config.state_dir.as_deref()
     }
 
     fn offer_editor_servers(

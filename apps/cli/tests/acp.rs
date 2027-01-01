@@ -488,10 +488,10 @@ const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+
 
 // What an execution displays is shown in its tool call as it is made, a PNG as
 // an image of exactly the bytes displayed, and HTML, which can carry script, as
-// a link to its artifact naming no active media type and its text form, never
+// its text, whole, naming no active media type and its text form, never
 // as an image; the call's completion keeps both before its outcome.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_editor_sees_an_image_display_as_an_image_and_html_as_a_link() {
+async fn an_editor_sees_an_image_display_as_an_image_and_html_as_its_text() {
     let code = format!(
         "import base64\n\
          from IPython.display import Image, HTML, display\n\
@@ -534,18 +534,25 @@ async fn an_editor_sees_an_image_display_as_an_image_and_html_as_a_link() {
         .expect("the PNG shown as an image");
     assert_eq!(image["mimeType"], "image/png");
     assert_eq!(image["data"], PNG);
-    let link = blocks
+    let html = blocks
         .iter()
-        .find(|b| b["type"] == "resource_link")
-        .expect("the HTML shown as a link");
+        .find(|b| b["type"] == "resource")
+        .expect("the HTML shown whole");
+    let html = &html["resource"];
     assert!(
-        link["uri"]
+        html["uri"]
             .as_str()
             .unwrap()
             .starts_with("artifact://artifact_")
     );
-    assert!(link.get("mimeType").is_none(), "{link}");
-    assert!(link["name"].as_str().unwrap().contains("text/html"));
+    assert!(html.get("mimeType").is_none(), "{html}");
+    assert_eq!(html["text"], "<script>alert(1)</script><b>bold</b>");
+    assert!(
+        blocks
+            .iter()
+            .any(|b| b["text"].as_str().is_some_and(|t| t.contains("text/html"))),
+        "and what it is: {blocks:?}"
+    );
     assert!(
         blocks.iter().filter(|b| b["type"] == "image").count() == 1,
         "nothing but the PNG is an image: {blocks:?}"
@@ -737,7 +744,28 @@ async fn an_editor_answers_a_question_and_sees_the_patch_as_a_diff() {
         .iter()
         .map(|option| option["optionId"].as_str().unwrap())
         .collect();
-    assert_eq!(options, ["allow-once", "allow-task", "deny"]);
+    assert_eq!(
+        options,
+        ["allow-once", "allow-task", "allow-session", "deny"]
+    );
+    let named = asked["params"]["options"][2]["name"].as_str().unwrap();
+    assert!(
+        named.starts_with("Allow for this session: "),
+        "how far it reaches: {named}"
+    );
+    // As the same call, and what it would do before it does it.
+    let call = &asked["params"]["toolCall"];
+    let notes = folder.join("notes.txt");
+    assert_eq!(call["title"], "Edit notes.txt");
+    assert_eq!(call["kind"], "edit");
+    assert_eq!(call["locations"][0]["path"], notes.to_str().unwrap());
+    assert_eq!(call["rawInput"]["path"], "notes.txt");
+    let words = call["content"][0]["content"]["text"].as_str().unwrap();
+    assert!(words.contains("Allow `filesystem.write` on"), "{words}");
+    let change =
+        json!({ "type": "diff", "path": notes, "oldText": "hello\n", "newText": "goodbye\n" });
+    assert_eq!(call["content"][1], change);
+    assert_eq!(std::fs::read_to_string(&notes).unwrap(), "hello\n");
     let tool_call = asked["params"]["toolCall"]["toolCallId"].clone();
     editor
         .send(json!({ "jsonrpc": "2.0", "id": asked["id"],
@@ -757,6 +785,7 @@ async fn an_editor_answers_a_question_and_sees_the_patch_as_a_diff() {
         .expect("the tool call was shown");
     assert_eq!(call["params"]["update"]["kind"], "edit");
     assert_eq!(call["params"]["update"]["title"], "Edit notes.txt");
+    assert_eq!(call["params"]["update"]["name"], "patch");
     let completed = updates(&seen, "tool_call_update")
         .find(|u| u["params"]["update"]["status"] == "completed")
         .expect("the tool call completed");
@@ -769,10 +798,24 @@ async fn an_editor_answers_a_question_and_sees_the_patch_as_a_diff() {
     assert_eq!(diff["path"], folder.join("notes.txt").to_str().unwrap());
     assert_eq!(diff["oldText"], "hello\n");
     assert_eq!(diff["newText"], "goodbye\n");
+    let completed = &completed["params"]["update"];
+    assert_eq!(completed["locations"][0]["line"], 1, "where it changed it");
+    let said = completed["rawOutput"].as_str().unwrap();
+    assert!(said.starts_with("patched notes.txt"), "{completed}");
     assert_eq!(
         std::fs::read_to_string(folder.join("notes.txt")).unwrap(),
         "goodbye\n"
     );
+    // How full its agent's window is, told once for each call that changed it.
+    let usage: Vec<&Value> = updates(&seen, "usage_update")
+        .map(|u| &u["params"]["update"])
+        .collect();
+    assert!(!usage.is_empty());
+    for (at, one) in usage.iter().enumerate() {
+        assert!(one["used"].as_u64().unwrap() > 0, "{one}");
+        assert!(one["size"].as_u64() > one["used"].as_u64(), "{one}");
+        assert!(at == 0 || usage[at - 1] != *one, "said again: {one}");
+    }
 
     // Answered once, through the adapter, which the record names.
     let (person, mut events) = host.person().await;
@@ -891,7 +934,7 @@ async fn an_answer_that_does_not_settle_a_question_puts_it_to_the_editor_again()
     let tool_call = asked["params"]["toolCall"]["toolCallId"].clone();
     editor
         .send(json!({ "jsonrpc": "2.0", "id": asked["id"],
-                      "result": { "outcome": { "outcome": "selected", "optionId": "allow-session" } } }))
+                      "result": { "outcome": { "outcome": "selected", "optionId": "allow-always" } } }))
         .await;
 
     let again = editor

@@ -188,7 +188,10 @@ async fn an_editor_is_put_a_question_from_python_and_its_answer_runs_the_call_on
         .iter()
         .map(|option| option["optionId"].as_str().unwrap())
         .collect();
-    assert_eq!(options, ["allow-once", "allow-task", "deny"]);
+    assert_eq!(
+        options,
+        ["allow-once", "allow-task", "allow-session", "deny"]
+    );
     let put = asked["params"]["toolCall"].to_string();
     assert!(
         put.contains("filesystem.write") && put.contains("from Python"),

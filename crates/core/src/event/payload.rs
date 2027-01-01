@@ -2575,6 +2575,10 @@ pub struct ApprovalRequested {
     /// and on one raised before the field existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub taint: Option<crate::task::TaintKind>,
+    /// What its call would change of a file, for a question about a patch. Absent for every other request, and
+    /// on one raised before the field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change: Option<Box<crate::capability::AskedChange>>,
 }
 
 impl From<&ApprovalRequest> for ApprovalRequested {
@@ -2592,6 +2596,7 @@ impl From<&ApprovalRequest> for ApprovalRequested {
             expires_at: request.expires_at,
             extension_id: request.extension_id,
             taint: request.taint,
+            change: request.change.clone(),
         }
     }
 }
@@ -5689,6 +5694,18 @@ impl DomainEvent {
         }
     }
 
+    /// Why this payload names the artifacts it does, for one whose writer did not say.
+    #[must_use]
+    pub const fn role_of_its_artifacts(&self) -> crate::artifact::ArtifactRole {
+        match self {
+            Self::ApprovalRequested(_)
+            | Self::SettingProposed(_)
+            | Self::SettingBegun(_)
+            | Self::SettingApplied(_) => crate::artifact::ArtifactRole::ForItsPerson,
+            _ => crate::artifact::ArtifactRole::FullReport,
+        }
+    }
+
     /// The artifacts this payload's content lives in, if any.
     ///
     /// Used to check that an event's declared `artifact_refs` cover everything
@@ -5725,6 +5742,13 @@ impl DomainEvent {
             }
             Self::TaskDeliverableProduced(e) => return vec![e.deliverable_ref],
             Self::SettingProposed(e) => return vec![e.change_ref],
+            Self::ApprovalRequested(e) => {
+                let change = e.change.as_ref();
+                return change
+                    .and_then(|change| change.diff_artifact_id)
+                    .into_iter()
+                    .collect();
+            }
             Self::SettingApplied(e) => return vec![e.undo_ref],
             Self::SettingBegun(e) => return vec![e.plan_ref],
             Self::InferenceOutputRejected(e) => return e.raw_value_ref.into_iter().collect(),
@@ -5988,6 +6012,7 @@ mod tests {
                 expires_at: Some(Timestamp::UNIX_EPOCH),
                 extension_id: None,
                 taint: Some(crate::task::TaintKind::PrivateData),
+                change: None,
             }),
             DomainEvent::ApprovalGranted(ApprovalGranted {
                 approval_id: ApprovalRequestId::generate(),

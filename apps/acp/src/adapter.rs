@@ -76,6 +76,16 @@ const ARTIFACT_PAGE: u64 = 2_000;
 /// set is there to read whole.
 const MAX_DIFF_BYTES: usize = 256 * 1024;
 
+/// The most of an artifact given an editor whole, in bytes, where its address is one only this host
+/// opens.
+///
+/// **Provisional.** Past what a person reads in a tool call; beyond it, it is named.
+const MOST_EMBEDDED: usize = 1024 * 1024;
+
+/// The longest arguments read to say what a call does, in bytes. **Provisional**: twice the largest file a
+/// patch may write, which is the most of a call that could have run.
+const MOST_ARGUMENTS: u64 = 16 * 1024 * 1024;
+
 /// The most of a stored message shown, in bytes.
 ///
 /// **Provisional.** A message is stored as an artifact when it is past the
@@ -498,6 +508,7 @@ impl Adapter {
         for notice in notices {
             self.tell(session_id, notice).await;
         }
+        self.show_usage(session_id).await;
         if let Ok(client) = self.host(None).await {
             self.offer_commands(&client, session_id).await;
             self.present_waiting(&client, session_id).await;
@@ -881,6 +892,9 @@ impl Adapter {
         replayed
             .await
             .map_err(|_| RpcError::internal("the connection to the host was lost"))?;
+        if let Some(session) = self.state().sessions.get_mut(&session_id) {
+            session.spent.take(&snapshot);
+        }
         Ok(snapshot)
     }
 
@@ -1811,20 +1825,76 @@ impl Adapter {
     async fn apply(self: &Arc<Self>, client: &Arc<Client>, session_id: SessionId, effect: Effect) {
         match effect {
             Effect::Update(update) => self.update(session_id, update).await,
+            Effect::Called {
+                operation,
+                tool,
+                arguments,
+                whose,
+                otherwise,
+            } => {
+                // Read to say what the call does, and given whole where that is not too long: of a history,
+                // as its results are, no more than it may give back.
+                let room = (self.state().sessions.get(&session_id))
+                    .map_or(0, |session| session.room_for_a_result());
+                let most = MOST_ARGUMENTS.min(room as u64);
+                let read = read_whole(client, arguments, most).await;
+                let size = read.as_ref().map_or(0, Vec::len);
+                let read = read.and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+                let call = match (read, self.state().sessions.get_mut(&session_id)) {
+                    (Some(arguments), Some(session)) => {
+                        session.gives_back(size as u64);
+                        let call = session.describe(operation, &tool, Some(arguments), &whose);
+                        ToolCall {
+                            raw_input: call.raw_input.filter(|_| size <= MOST_EMBEDDED),
+                            ..call
+                        }
+                    }
+                    _ => otherwise,
+                };
+                self.update(session_id, SessionUpdate::ToolCall(call)).await;
+            }
             Effect::Completed {
                 tool_call_id,
                 mut content,
                 artifacts,
+                creates,
+                whole,
+                raw_output,
             } => {
                 let cwd = self
                     .state()
                     .sessions
                     .get(&session_id)
                     .map(|s| s.cwd.clone());
+                let mut changed = Vec::new();
                 if let Some(cwd) = cwd {
                     for artifact in artifacts {
-                        content.extend(self.diff(client, artifact, &cwd).await);
+                        let (diff, lines) = self.diff(client, artifact, &cwd, creates).await;
+                        content.extend(diff);
+                        changed.extend(lines);
                     }
+                }
+                // What is kept apart by an address only this host opens goes with it, where it is not
+                // too long.
+                let room = (self.state().sessions.get(&session_id))
+                    .map_or(0, |session| session.room_for_a_result());
+                if let Some(whole) = whole
+                    && let Some((text, false)) =
+                        read_text(client, whole, MOST_EMBEDDED.min(room)).await
+                {
+                    if let Some(session) = self.state().sessions.get_mut(&session_id) {
+                        session.gives_back(text.len() as u64);
+                    }
+                    content.push(ToolCallContent::Content {
+                        content: ContentBlock::Resource {
+                            resource: crate::wire::EmbeddedBlob {
+                                uri: format!("artifact://{whole}"),
+                                mime_type: Some("text/plain".to_owned()),
+                                text: Some(text),
+                                blob: None,
+                            },
+                        },
+                    });
                 }
                 self.update(
                     session_id,
@@ -1832,6 +1902,8 @@ impl Adapter {
                         tool_call_id,
                         status: Some(ToolCallStatus::Completed),
                         content: Some(content),
+                        locations: (!changed.is_empty()).then_some(changed),
+                        raw_output,
                     }),
                 )
                 .await;
@@ -1890,7 +1962,7 @@ impl Adapter {
                         }
                         None => otherwise,
                     },
-                    translate::Shown::Content(content) => content,
+                    translate::Shown::Content { content, .. } => embedded(client, content).await,
                 };
                 let all = self
                     .state()
@@ -1904,6 +1976,7 @@ impl Adapter {
                             tool_call_id,
                             status: None,
                             content: Some(all),
+                            ..ToolCallUpdate::default()
                         }),
                     )
                     .await;
@@ -1934,7 +2007,8 @@ impl Adapter {
                 let room = {
                     let state = self.state();
                     let session = state.sessions.get(&session_id);
-                    MOST_GIVEN.saturating_sub(session.map_or(0, |session| session.given_back))
+                    session::MOST_GIVEN
+                        .saturating_sub(session.map_or(0, |session| session.given_back))
                 };
                 let (content, size) = given(client, &file, room.min(LARGEST_GIVEN)).await;
                 if let Some(session) = self.state().sessions.get_mut(&session_id) {
@@ -2066,6 +2140,14 @@ impl Adapter {
                 };
                 self.tell(session_id, notice).await;
             }
+        }
+    }
+
+    /// Tell the editor what the session has used, as this knows it.
+    async fn show_usage(&self, session_id: SessionId) {
+        let usage = (self.state().sessions.get_mut(&session_id)).and_then(|s| s.spent.update());
+        if let Some(usage) = usage {
+            self.update(session_id, usage).await;
         }
     }
 
@@ -2325,6 +2407,11 @@ impl Adapter {
             if let Ok(snapshot) = self.snapshot(client, session_id).await {
                 self.tell_of_servers(session_id, &snapshot.editor_servers)
                     .await;
+                // Every call's of a turn that ended, those of another client's among them.
+                if let Some(session) = self.state().sessions.get_mut(&session_id) {
+                    session.spent.take(&snapshot);
+                }
+                self.show_usage(session_id).await;
                 let forms = self.state().forms;
                 let waits = Self::what_waits(client, &snapshot, forms).await;
                 self.put_to_them(client, session_id, waits, true).await;
@@ -2458,7 +2545,9 @@ impl Adapter {
         client: &Client,
         artifact: ArtifactId,
         cwd: &Path,
-    ) -> Vec<ToolCallContent> {
+        creates: bool,
+    ) -> (Vec<ToolCallContent>, Vec<crate::wire::ToolCallLocation>) {
+        let none = (Vec::new(), Vec::new());
         let Ok(Response::ArtifactGet(got)) = client
             .call(Request::ArtifactGet(ArtifactGetParams {
                 artifact_id: artifact,
@@ -2467,17 +2556,23 @@ impl Adapter {
             }))
             .await
         else {
-            return Vec::new();
+            return none;
         };
         if got.artifact.mime_type != "text/x-diff" {
-            return Vec::new();
+            return none;
         }
         match read_text(client, artifact, MAX_DIFF_BYTES).await {
-            Some((text, false)) => translate::diffs(&text, cwd),
-            Some((_, true)) => vec![ToolCallContent::text(format!(
-                "The change is too large to show here; it is artifact {artifact}."
-            ))],
-            None => Vec::new(),
+            Some((text, false)) => (
+                translate::diffs(&text, cwd, creates),
+                translate::changed_lines(&text, cwd),
+            ),
+            Some((_, true)) => (
+                vec![ToolCallContent::text(format!(
+                    "The change is too large to show here; it is artifact {artifact}."
+                ))],
+                Vec::new(),
+            ),
+            None => none,
         }
     }
 
@@ -2539,6 +2634,7 @@ impl Adapter {
             tool_call_id: id,
             status: Some(status),
             content: Some(content),
+            ..ToolCallUpdate::default()
         };
         self.update(session_id, SessionUpdate::ToolCallUpdate(update))
             .await;
@@ -2674,7 +2770,9 @@ impl Adapter {
         let command = format!("oath changeset show {} {}", of.session_id, of.changeset_id);
         let content = match client.call(Request::ChangesetInspect(of)).await {
             Ok(Response::ChangesetInspect(shown)) => {
-                self.diff(client, shown.diff_artifact_id, cwd).await
+                self.diff(client, shown.diff_artifact_id, cwd, false)
+                    .await
+                    .0
             }
             _ => Vec::new(),
         };
@@ -2741,6 +2839,9 @@ impl Adapter {
                         title: format!("Sign in to {}?", ask.name()),
                         status: ToolCallStatus::Pending,
                         content: vec![ToolCallContent::text(ask.text())],
+                        kind: None,
+                        locations: Vec::new(),
+                        raw_input: None,
                     },
                     options: translate::sign_in_options(),
                 }),
@@ -2865,6 +2966,7 @@ impl Adapter {
                 tool_call_id: ask.tool_call_id(),
                 status: Some(content.0),
                 content: Some(content.1),
+                ..ToolCallUpdate::default()
             }),
         )
         .await;
@@ -2891,6 +2993,48 @@ impl Adapter {
             self.update(session_id, session::question_call(&question))
                 .await;
         }
+        // Everything its call does, as the host has it now.
+        let inspects = Request::ApprovalInspect(oath_protocol::command::ApprovalInspectParams {
+            approval_id: question.approval_id,
+        });
+        let inspected = match client.call(inspects).await {
+            Ok(Response::ApprovalInspect(inspected)) => Some(*inspected),
+            _ => None,
+        };
+        let (cwd, call) = {
+            let state = self.state();
+            let session = state.sessions.get(&session_id);
+            let call = session.and_then(|s| s.call(question.operation_id?).cloned());
+            (session.map(|s| s.cwd.clone()).unwrap_or_default(), call)
+        };
+        let mut content = vec![ToolCallContent::text(question.text())];
+        match &inspected {
+            Some(inspected) => content.extend(translate::does(inspected, &cwd)),
+            None => content.push(ToolCallContent::text(format!(
+                "What it would do could not be read here; `oath approval show {}` shows it.",
+                question.approval_id
+            ))),
+        }
+        let options = translate::options(&question.capability, question.tainted, &question.reach);
+        let raw_input = (inspected.as_ref())
+            .and_then(|inspected| serde_json::from_str(&inspected.sends.as_ref()?.text).ok())
+            .map(translate::revealed);
+        // Where the change is, which a link leads to or an agent's own copy of the folder holds.
+        let locations = match inspected
+            .as_ref()
+            .and_then(|inspected| inspected.change.as_ref())
+        {
+            Some(change) => {
+                let at = change.copy.as_deref().map_or(cwd.as_path(), Path::new);
+                (std::iter::once(&change.path).chain(&change.moved_to))
+                    .map(|path| crate::wire::ToolCallLocation {
+                        path: translate::absolute(at, path),
+                        line: None,
+                    })
+                    .collect()
+            }
+            None => (call.as_ref()).map_or_else(Vec::new, |call| call.locations.clone()),
+        };
         let (request, answer) = self
             .peer
             .request(
@@ -2899,11 +3043,18 @@ impl Adapter {
                     session_id: session_id.to_string(),
                     tool_call: PermissionToolCall {
                         tool_call_id: question.tool_call_id(),
-                        title: format!("Allow {} on {}?", question.capability, question.resource),
+                        // The call's own, which this is about; the question is in its content.
+                        title: call.as_ref().map_or_else(
+                            || format!("{} on {}", question.capability, question.resource),
+                            |call| call.title.clone(),
+                        ),
+                        kind: call.as_ref().map(|call| call.kind),
                         status: ToolCallStatus::Pending,
-                        content: vec![ToolCallContent::text(question.text())],
+                        content,
+                        locations,
+                        raw_input,
                     },
-                    options: translate::options(&question.capability, question.tainted),
+                    options,
                 }),
             )
             .await;
@@ -2949,16 +3100,16 @@ impl Adapter {
         answer: Option<Value>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
         Box::pin(async move {
-            let capability = self
+            let question = self
                 .state()
                 .sessions
                 .get_mut(&session_id)
                 .and_then(|session| session.asked.get_mut(&approval_id))
                 .map(|asked| {
                     asked.request = None;
-                    (asked.question.capability.clone(), asked.question.tainted)
+                    asked.question.clone()
                 });
-            let Some((capability, tainted)) = capability else {
+            let Some(question) = question else {
                 return;
             };
             let Some(crate::wire::PermissionOutcome::Selected { option_id }) = answer
@@ -2976,7 +3127,12 @@ impl Adapter {
                     return;
                 }
             };
-            let Some(answer) = translate::answer(&option_id, &capability, tainted) else {
+            let Some(answer) = translate::answer(
+                &option_id,
+                &question.capability,
+                question.tainted,
+                &question.reach,
+            ) else {
                 tracing::warn!(%option_id, "the editor chose an answer it was not offered");
                 self.ask_again(&client, session_id, approval_id).await;
                 return;
@@ -3509,8 +3665,7 @@ impl Adapter {
                 title: title.trim_end_matches('?').to_owned(),
                 kind: ToolKind::Edit,
                 status: ToolCallStatus::Pending,
-                locations: Vec::new(),
-                raw_input: None,
+                ..ToolCall::default()
             }),
         )
         .await;
@@ -3521,6 +3676,9 @@ impl Adapter {
                 title,
                 status: ToolCallStatus::Pending,
                 content: crate::undo::plan_content(&plan, &cwd),
+                kind: None,
+                locations: Vec::new(),
+                raw_input: None,
             },
             options: crate::undo::options(),
         });
@@ -3541,6 +3699,7 @@ impl Adapter {
                     tool_call_id,
                     status: Some(ToolCallStatus::Failed),
                     content: Some(vec![ToolCallContent::text("Nothing was restored.")]),
+                    ..ToolCallUpdate::default()
                 }),
             )
             .await;
@@ -3575,6 +3734,7 @@ impl Adapter {
                 tool_call_id,
                 status: Some(status),
                 content: Some(content),
+                ..ToolCallUpdate::default()
             }),
         )
         .await;
@@ -3640,9 +3800,6 @@ async fn pump(me: Weak<Adapter>, client: Arc<Client>, mut events: EventStream) {
 /// photograph or a long document; one larger is named.
 const LARGEST_GIVEN: u64 = 8 * 1024 * 1024;
 
-/// The most bytes of such files one load gives back, in all: past it they are named. **Provisional**.
-const MOST_GIVEN: u64 = 64 * 1024 * 1024;
-
 /// A file the person gave with a message, as they gave it, and how many bytes that is: a picture and a
 /// recording as such, any other whole. One larger than `most`, or that had a password, which it is
 /// kept without, by its name.
@@ -3681,11 +3838,84 @@ async fn given(client: &Client, file: &session::GivenFile, most: u64) -> (Conten
             resource: crate::wire::EmbeddedBlob {
                 uri: format!("artifact://{}/{name}", file.artifact_id),
                 mime_type: (!mime_type.is_empty()).then_some(mime_type),
-                blob: data,
+                blob: Some(data),
+                text: None,
             },
         }
     };
     (content, size)
+}
+
+/// `content`, each link in it to an artifact in place of the artifact itself, whole: an editor cannot
+/// open an address of this host's. One that is too long, or cannot be read, is named.
+async fn embedded(client: &Client, content: Vec<ToolCallContent>) -> Vec<ToolCallContent> {
+    use base64::Engine as _;
+    let mut out = Vec::with_capacity(content.len());
+    for one in content {
+        let ToolCallContent::Content {
+            content:
+                ContentBlock::ResourceLink {
+                    uri,
+                    name,
+                    mime_type,
+                },
+        } = &one
+        else {
+            out.push(one);
+            continue;
+        };
+        let id = (uri.strip_prefix("artifact://")).and_then(|id| id.parse::<ArtifactId>().ok());
+        let Some(id) = id else {
+            out.push(one);
+            continue;
+        };
+        let Some(bytes) = read_whole(client, id, MOST_EMBEDDED as u64).await else {
+            out.push(ToolCallContent::text(format!(
+                "{name}: it is artifact {id}"
+            )));
+            continue;
+        };
+        let (text, blob) = match String::from_utf8(bytes) {
+            Ok(text) => (Some(text), None),
+            Err(error) => {
+                let bytes = error.into_bytes();
+                (
+                    None,
+                    Some(base64::engine::general_purpose::STANDARD.encode(bytes)),
+                )
+            }
+        };
+        out.push(ToolCallContent::text(name.clone()));
+        out.push(ToolCallContent::Content {
+            content: ContentBlock::Resource {
+                resource: crate::wire::EmbeddedBlob {
+                    uri: uri.clone(),
+                    mime_type: mime_type.clone(),
+                    blob,
+                    text,
+                },
+            },
+        });
+    }
+    out
+}
+
+/// An artifact whole, of at most `most` bytes.
+async fn read_whole(client: &Client, artifact: ArtifactId, most: u64) -> Option<Vec<u8>> {
+    let head = Request::ArtifactGet(ArtifactGetParams {
+        artifact_id: artifact,
+        line_range: None,
+        byte_range: Some(oath_protocol::command::ByteRange {
+            offset: 0,
+            length: 1,
+        }),
+    });
+    match client.call(head).await {
+        Ok(Response::ArtifactGet(got)) => {
+            read_bytes(client, artifact, got.artifact.size, most).await
+        }
+        _ => None,
+    }
 }
 
 /// The `size` bytes of an artifact, read in `artifact.get`'s byte slices;
@@ -3875,8 +4105,7 @@ impl crate::giving::Asks for Asking {
                     title: title.clone(),
                     kind: ToolKind::Read,
                     status: ToolCallStatus::Pending,
-                    locations: Vec::new(),
-                    raw_input: None,
+                    ..ToolCall::default()
                 }),
             )
             .await;
@@ -3892,6 +4121,9 @@ impl crate::giving::Asks for Asking {
                 title,
                 status: ToolCallStatus::Pending,
                 content,
+                kind: None,
+                locations: Vec::new(),
+                raw_input: None,
             },
             options: vec![
                 option(GIVE, "Give it", PermissionOptionKind::AllowOnce),
@@ -3920,6 +4152,7 @@ impl crate::giving::Asks for Asking {
                         ToolCallStatus::Failed
                     }),
                     content: None,
+                    ..ToolCallUpdate::default()
                 }),
             )
             .await;

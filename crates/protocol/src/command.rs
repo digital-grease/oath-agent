@@ -3315,11 +3315,57 @@ pub struct ApprovalInspectResult {
     /// no call.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sends: Option<ApprovalSends>,
+    /// What its call would change of a file, worked out as it was asked about and nothing of it done; absent
+    /// for a call that is no patch, and for a change that could not be kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change: Option<ApprovalChange>,
+}
+
+/// What a question's call would change of a file, worked out as the question was raised and nothing of it
+/// done. The call is held to it: a file that is another once it is allowed is left as it is, and the agent is
+/// told so.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ApprovalChange {
+    /// The file, by its path in its folder, where it is.
+    pub path: String,
+    /// The path the call names, where a link leads from that to the file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub named: Option<String>,
+    /// The folder the file is in, where that is the asking agent's own copy and not the session's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copy: Option<String>,
+    /// Where the file is moved to, where it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moved_to: Option<String>,
+    /// Whether it is a file that is not there yet.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub creates: bool,
+    /// Whether it is taken away.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deletes: bool,
+    /// Whether the file holds what looks like a secret, of which nothing is shown here.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub secret: bool,
+    /// Whether the difference could not be kept to be shown here.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unkept: bool,
+    /// Why the change would not be made, the folder being as it was, in words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused: Option<String>,
+    /// The difference, unified, up to [`ApprovalSends::MAX_BYTES`]; empty where the content stays as it is,
+    /// where it is a secret's, and where the change would not be made.
+    pub diff: String,
+    /// How many of its bytes are left out: zero when it is whole.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub omitted: u64,
 }
 
 /// What a question's call sends, whole up to [`ApprovalSends::MAX_BYTES`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ApprovalSends {
+    /// The tool it is a call of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool: Option<String>,
     /// The arguments, as recorded.
     pub text: String,
     /// How many bytes they are.

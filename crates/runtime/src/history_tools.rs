@@ -266,12 +266,13 @@ impl History {
                         .unwrap_or_default(),
                     body(event, &tools, usize::MAX)
                 );
-                if !event.artifact_refs.is_empty() {
-                    let names: Vec<String> = event
-                        .artifact_refs
-                        .iter()
-                        .map(|r| r.artifact_id.to_string())
-                        .collect();
+                // What it keeps for its person is not the agent's to be told of.
+                let refs: Vec<_> = (event.artifact_refs.iter())
+                    .filter(|r| r.is_for_agents())
+                    .collect();
+                if !refs.is_empty() {
+                    let names: Vec<String> =
+                        refs.iter().map(|r| r.artifact_id.to_string()).collect();
                     text.push_str(&format!(
                         "\nartifacts: {}; read them with artifact.read",
                         names.join(", ")
@@ -280,8 +281,7 @@ impl History {
                 // Its whole body, as the tool shows one event, and the
                 // artifacts holding anything larger.
                 let mut value = summary(event, body(event, &tools, usize::MAX));
-                value["artifacts"] = event
-                    .artifact_refs
+                value["artifacts"] = refs
                     .iter()
                     .map(|r| serde_json::json!(r.artifact_id))
                     .collect();

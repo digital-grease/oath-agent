@@ -16,8 +16,8 @@ use std::sync::Arc;
 
 use common::World;
 use oath_core::capability::{
-    Capability, CapabilityGrant, DelegationPolicy, GrantConstraints, GrantIssuer, GrantLifetime,
-    GrantStatus, GrantSubject, ResourceScope,
+    AskedChange, Capability, CapabilityGrant, DelegationPolicy, FileWas, GrantConstraints,
+    GrantIssuer, GrantLifetime, GrantStatus, GrantSubject, ResourceScope,
 };
 use oath_core::ids::{GrantId, PolicyRuleId};
 use oath_core::time::{Clock, FixedClock, Timestamp};
@@ -213,9 +213,14 @@ fn a_read_grant_does_not_authorize_a_write() {
 
 #[test]
 fn a_write_grant_does_not_authorize_deleting_the_file() {
-    // 30 separates write from delete; a patch that mixes them needs both, and
+    // Write is apart from delete and from rename; a patch that mixes two needs both, and
     // the check happens before any operation runs.
     let f = Fixture::with(&["filesystem.write"]);
+    let gone = patch_of("src/lib.rs", serde_json::json!([{ "op": "DELETE_FILE" }]));
+    let error = runtime()
+        .block_on(f.filesystem().patch(&f.context, &gone))
+        .unwrap_err();
+    assert!(error.is_denial());
     let error = runtime()
         .block_on(f.filesystem().patch(
             &f.context,
@@ -228,7 +233,9 @@ fn a_write_grant_does_not_authorize_deleting_the_file() {
                         last_line: 2,
                         content: "    a + b".into(),
                     },
-                    PatchOperation::DeleteFile,
+                    PatchOperation::Rename {
+                        to: "src/other.rs".into(),
+                    },
                 ],
             },
         ))
@@ -437,6 +444,156 @@ fn a_patch_edits_the_file_and_produces_a_diff_artifact() {
     let diff = String::from_utf8(f.artifacts.get(diff_id).unwrap()).unwrap();
     assert!(diff.contains("-    a - b"));
     assert!(diff.contains("+    a + b"));
+}
+
+/// The patch of `path` by `operations`.
+fn patch_of(path: &str, operations: serde_json::Value) -> PatchRequest {
+    serde_json::from_value(serde_json::json!({ "path": path, "operations": operations })).unwrap()
+}
+
+fn replaces(line: u32, with: &str) -> serde_json::Value {
+    serde_json::json!([
+        { "op": "REPLACE_RANGE", "first_line": line, "last_line": line, "content": with }
+    ])
+}
+
+// What a person is asked about is worked out as it would be done and nothing of it is: the difference the
+// patch then makes, a file made, moved or taken away said to be, the file a link leads to and not the link,
+// and, of what would not be done, why and nothing else.
+#[test]
+fn a_patch_is_worked_out_as_it_would_be_made_before_any_of_it_is() {
+    let f = Fixture::with(&["filesystem.read", "filesystem.write"]);
+    let fs = f.filesystem();
+    let asked = |request: &PatchRequest| fs.change_asked(request).expect("worked out");
+    let diff = |change: &AskedChange| {
+        let kept = f.artifacts.get(change.diff_artifact_id.unwrap()).unwrap();
+        String::from_utf8(kept).unwrap()
+    };
+    let before = f.read_workspace("src/lib.rs");
+    let edit = patch_of("./src//lib.rs", replaces(2, "    a + b"));
+    let change = asked(&edit);
+    assert_eq!(change.path, "src/lib.rs");
+    assert_eq!(
+        (change.named.as_ref(), change.refused.as_ref()),
+        (None, None)
+    );
+    assert!(!change.creates && !change.deletes && change.moved_to.is_none());
+    assert_eq!(f.read_workspace("src/lib.rs"), before, "nothing is done");
+    let plain = asked(&patch_of("src/lib.rs", replaces(2, "    a + b")));
+
+    let made = asked(&patch_of(
+        "new.txt",
+        serde_json::json!([{ "op": "CREATE_FILE", "content": "hi" }]),
+    ));
+    assert!(made.creates && diff(&made).contains("+hi"), "{made:?}");
+    assert_eq!(made.was, Some(FileWas::Absent));
+    let moves = serde_json::json!([{ "op": "RENAME", "to": "src/main.rs" }]);
+    let moved = asked(&patch_of("src/lib.rs", moves));
+    assert_eq!(moved.moved_to.as_deref(), Some("src/main.rs"));
+    assert_eq!(moved.diff_artifact_id, None, "its content stays");
+    let gone = serde_json::json!([{ "op": "DELETE_FILE" }]);
+    std::os::unix::fs::symlink("src/lib.rs", f.root.path().join("link.rs")).unwrap();
+    let gone = asked(&patch_of("link.rs", gone));
+    assert!(
+        gone.deletes && diff(&gone).contains("-    a - b"),
+        "{gone:?}"
+    );
+    assert_eq!(gone.path, "src/lib.rs", "what goes is the file");
+    assert_eq!(gone.named.as_deref(), Some("link.rs"));
+
+    // What would not be done is known for it: refused as the patch itself is, and no file outside read.
+    let mut stale = edit.clone();
+    stale.expected_hash = Some("blake3:0000000000000000".into());
+    std::fs::write(f.root.path().join("other.txt"), "its own\n").unwrap();
+    let outside = f.root.path().parent().unwrap().join("outside.txt");
+    std::fs::write(&outside, "another's\n").unwrap();
+    std::os::unix::fs::symlink(&outside, f.root.path().join("out.txt")).unwrap();
+    std::fs::create_dir_all(f.root.path().join(".oath")).unwrap();
+    std::fs::write(f.root.path().join(".oath/p.toml"), "x\n").unwrap();
+    let onto = serde_json::json!([{ "op": "RENAME", "to": "other.txt" }]);
+    let both = serde_json::json!([{ "op": "RENAME", "to": "b.rs" }, { "op": "DELETE_FILE" }]);
+    for refused in [
+        stale,
+        patch_of("src/lib.rs", onto),
+        patch_of("src/lib.rs", both),
+        patch_of("src/lib.rs", replaces(99, "x")),
+        patch_of("out.txt", replaces(1, "x")),
+        patch_of("../outside.txt", replaces(1, "x")),
+        patch_of(".oath/p.toml", replaces(1, "x")),
+        patch_of("missing.txt", replaces(1, "x")),
+        patch_of("src", replaces(1, "x")),
+    ] {
+        let change = asked(&refused);
+        assert!(change.refused.is_some(), "{refused:?}: {change:?}");
+        assert_eq!(change.diff_artifact_id, None, "{refused:?}");
+        let made = runtime().block_on(fs.patch(&f.context, &refused));
+        assert!(made.is_err(), "{refused:?}");
+    }
+
+    let done = runtime()
+        .block_on(fs.patch(
+            &f.context,
+            &patch_of("src/lib.rs", replaces(2, "    a + b")),
+        ))
+        .unwrap();
+    let made = f.artifacts.get(done.diff_artifact_id.unwrap()).unwrap();
+    assert_eq!(diff(&plain), String::from_utf8(made).unwrap());
+}
+
+// A difference that cannot be kept to be shown is said not to be, and the call is still held to the file as it
+// was: a store that is full is no way past the question.
+#[test]
+fn a_difference_that_cannot_be_kept_is_told_and_the_call_is_still_held() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let f = Fixture::with(&["filesystem.read", "filesystem.write"]);
+    let fs = f.filesystem();
+    let artifacts = f.world.dir.path().join("artifacts");
+    let all = |mode| {
+        let mut left = vec![artifacts.clone()];
+        while let Some(dir) = left.pop() {
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            left.extend(
+                (std::fs::read_dir(&dir).unwrap())
+                    .map(|entry| entry.unwrap().path())
+                    .filter(|path| path.is_dir()),
+            );
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+    };
+    all(0o500);
+    let change = fs.change_asked(&patch_of("src/lib.rs", replaces(2, "    a + b")));
+    all(0o700);
+    let change = change.expect("it is still what it is");
+    assert!(
+        change.unkept && change.diff_artifact_id.is_none(),
+        "{change:?}"
+    );
+    assert!(
+        matches!(change.was, Some(FileWas::Content { .. })),
+        "{change:?}"
+    );
+    assert_eq!(change.path, "src/lib.rs");
+}
+
+// A file that looks like a secret's is asked about with nothing that is in it: neither its text nor a digest
+// of that, in the question or in what is kept with it.
+#[test]
+fn what_is_in_a_secret_file_is_in_no_question_about_it() {
+    let f = Fixture::with(&["filesystem.read", "filesystem.write"]);
+    std::fs::write(f.root.path().join(".env"), "KEY=hunter2\n").unwrap();
+    let fs = f.filesystem();
+    for operations in [
+        replaces(1, "KEY=x"),
+        serde_json::json!([{ "op": "DELETE_FILE" }]),
+    ] {
+        let change = fs.change_asked(&patch_of(".env", operations)).unwrap();
+        assert!(change.secret && change.refused.is_none(), "{change:?}");
+        assert_eq!(change.diff_artifact_id, None);
+        assert!(
+            matches!(change.was, Some(FileWas::Status { .. })),
+            "{change:?}"
+        );
+    }
 }
 
 #[test]
@@ -1344,7 +1501,7 @@ fn a_grant_lifetime_this_build_cannot_enforce_is_refused() {
 fn a_call_needing_two_capabilities_spends_no_one_use_grant_on_the_first_when_the_second_must_be_asked()
  {
     // A patch that both edits and deletes spent its approved one-use edit grant
-    // and then stopped to ask about the delete, so the answer it had already
+    // and then stopped to ask about the rename, so the answer it had already
     // been given authorized nothing.
     use oath_core::capability::{PolicyEffect, PolicyLayer};
     let f = Fixture::with(&[]);
@@ -1355,7 +1512,7 @@ fn a_call_needing_two_capabilities_spends_no_one_use_grant_on_the_first_when_the
         true,
     );
     f.world.rule(
-        "filesystem.delete",
+        "filesystem.rename",
         PolicyLayer::User,
         PolicyEffect::RequireApproval,
         true,
@@ -1376,19 +1533,21 @@ fn a_call_needing_two_capabilities_spends_no_one_use_grant_on_the_first_when_the
                         first_line: 1,
                         last_line: 1,
                     },
-                    PatchOperation::DeleteFile,
+                    PatchOperation::Rename {
+                        to: "src/other.rs".into(),
+                    },
                 ],
             },
         )
         .unwrap_err();
     assert!(
-        matches!(&error, CapabilityError::ApprovalRequired { capability, .. } if capability.to_string() == "filesystem.delete"),
+        matches!(&error, CapabilityError::ApprovalRequired { capability, .. } if capability.to_string() == "filesystem.rename"),
         "{error}"
     );
     assert_eq!(
         f.world.stored_grant(once.id).status,
         GrantStatus::Active,
-        "the one-use grant is still there for the call once the delete is answered"
+        "the one-use grant is still there for the call once the rename is answered"
     );
 }
 

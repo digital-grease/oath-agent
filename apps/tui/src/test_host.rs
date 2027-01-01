@@ -55,6 +55,8 @@ pub(crate) fn snapshot() -> SessionSnapshot {
         unaccepted_instructions: Vec::new(),
         untrusted_instructions: Vec::new(),
         editor_servers: Vec::new(),
+        usage_before: None,
+        context: None,
         held_back_tools: Vec::new(),
         continued_in: None,
         cursor: oath_protocol::cursor::EventCursor::BEGINNING,

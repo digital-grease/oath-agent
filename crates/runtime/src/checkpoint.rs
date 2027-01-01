@@ -109,7 +109,7 @@ pub fn assemble(
     let mut patched: std::collections::HashMap<OperationId, String> =
         std::collections::HashMap::new();
     for event in range {
-        for reference in &event.artifact_refs {
+        for reference in event.artifact_refs.iter().filter(|r| r.is_for_agents()) {
             push_unique(&mut body.artifact_refs, reference.artifact_id);
         }
         match &event.payload {

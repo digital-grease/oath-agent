@@ -31,7 +31,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use oath_core::artifact::ArtifactKind;
-use oath_core::capability::{Capability, ResourceScope};
+use oath_core::capability::{AskedChange, Capability, FileWas, ResourceScope};
 use oath_core::event::DispatchedFile;
 use oath_core::ids::ArtifactId;
 use oath_store::artifact::ArtifactStore;
@@ -352,6 +352,16 @@ pub trait FilesystemCapability: Send + Sync + std::fmt::Debug {
         context: &CapabilityContext,
         request: &PatchRequest,
     ) -> CapabilityResult<Authorization>;
+
+    /// What `request` would change of its file, worked out over the folder as it is by the patch's own steps and
+    /// nothing of it done: what its person is shown as they are asked about it, its difference kept as an
+    /// artifact, and no content of a file that holds what looks like a secret. Host side: it is for the
+    /// person, and what the caller's authority does not cover is not told to the caller. `None` from one
+    /// that cannot say.
+    fn change_asked(&self, request: &PatchRequest) -> Option<AskedChange> {
+        let _ = request;
+        None
+    }
 
     /// Read part or all of a file, under an authorization, which the call
     /// consumes.
@@ -836,9 +846,7 @@ impl LocalFilesystem {
     ) -> CapabilityResult<(String, (u64, u64), u64)> {
         let (file, stat) = Self::opened(resolved, path)?;
         let text = text_of(file, &stat, path)?;
-        #[allow(clippy::useless_conversion)]
-        let links = u64::from(stat.st_nlink);
-        Ok((text, identity(&stat), links))
+        Ok((text, identity(&stat), links(&stat)))
     }
 
     /// The whole of the regular file `resolved` names, at most
@@ -984,34 +992,33 @@ fn split_lines(text: &str) -> Vec<String> {
     text.lines().map(str::to_owned).collect()
 }
 
-/// The line terminator a file already uses.
-///
-/// A patch changes the lines it names. Rewriting every other line's ending as a
-/// side effect is a change nobody asked for, it makes the diff useless, and on a
-/// checkout with `core.autocrlf` it is a whole-file conflict — so the ending is
-/// detected and preserved rather than normalised to `\n`.
-fn line_ending(text: &str) -> &'static str {
-    if text.contains("\r\n") { "\r\n" } else { "\n" }
-}
-
-/// Rejoin lines, always terminating the last one.
-///
-/// A file whose final line lacks a terminator is rewritten with one. That is a
-/// deliberate normalization rather than an oversight: every subsequent line
-/// operation then addresses a stable set of lines, and the alternative is
-/// carrying a "did it end with a newline" flag through every operation for the
-/// sake of preserving a property most tooling removes anyway.
-fn join_lines(lines: &[String], ending: &str) -> String {
-    if lines.is_empty() {
-        return String::new();
+/// What ends `line`, one of a text split after each line feed: nothing for a last line that
+/// nothing ends.
+fn ending(line: &str) -> &'static str {
+    if line.ends_with("\r\n") {
+        "\r\n"
+    } else if line.ends_with('\n') {
+        "\n"
+    } else {
+        ""
     }
-    let mut out = lines.join(ending);
-    out.push_str(ending);
-    out
 }
 
-/// The lines `operations` leave of `before`, the file as read
+/// What ends the lines of `text`: what ends its first, or a line feed where nothing says.
+fn usual_ending(text: &str) -> &'static str {
+    match text.split_inclusive('\n').next().map_or("", ending) {
+        "" => "\n",
+        found => found,
+    }
+}
+
+/// What `operations` leave of `before`, the file as read
 /// (as built 2026-11-16).
+///
+/// A patch changes the lines it names and no other: every line it keeps is kept with what ended
+/// it, a file of mixed endings keeping them and a last line that nothing ends staying so, and a
+/// line it puts ends as the one it takes the place of, or as the one beside it. What it puts last
+/// is ended, unless it takes the place of a last line that was not.
 ///
 /// Every line number names a line of the file as read, the one a patch's
 /// `expected_hash` names and `inspect.file` numbered, whatever the
@@ -1026,11 +1033,7 @@ fn join_lines(lines: &[String], ending: &str) -> String {
 /// given. A file created is given its content whole: `CREATE_FILE` is not
 /// combined with an operation on lines, which has no line of the file as read
 /// to name.
-fn edited(
-    before: &str,
-    operations: &[PatchOperation],
-    path: &str,
-) -> CapabilityResult<Vec<String>> {
+fn edited(before: &str, operations: &[PatchOperation], path: &str) -> CapabilityResult<String> {
     /// One operation on lines, as the run of the file's lines it removes,
     /// `start..end`, empty for an insertion, and the lines it puts there.
     struct Edit {
@@ -1039,6 +1042,8 @@ fn edited(
         start: usize,
         end: usize,
         lines: Vec<String>,
+        /// Whether what it puts there was given with its last line ended.
+        ended: bool,
         /// The lines it names, in the caller's numbers.
         names: String,
     }
@@ -1046,7 +1051,7 @@ fn edited(
         path: path.to_owned(),
         detail,
     };
-    let original = split_lines(before);
+    let original: Vec<&str> = before.split_inclusive('\n').collect();
     let mut created = None;
     let mut edits = Vec::new();
     for (index, operation) in operations.iter().enumerate() {
@@ -1105,6 +1110,7 @@ fn edited(
             lines: content
                 .map(|content| split_lines(content))
                 .unwrap_or_default(),
+            ended: content.is_some_and(|content| content.ends_with('\n')),
             names,
         });
     }
@@ -1115,7 +1121,11 @@ fn edited(
                     .to_owned(),
             ));
         }
-        return Ok(split_lines(content));
+        let mut whole = content.clone();
+        if !whole.is_empty() && !whole.ends_with('\n') {
+            whole.push_str(usual_ending(content));
+        }
+        return Ok(whole);
     }
     // In the file's order: an insertion ahead of what replaces the line it
     // goes before, and otherwise in the order given.
@@ -1143,15 +1153,45 @@ fn edited(
             )));
         }
     }
-    let mut lines = Vec::with_capacity(original.len());
+    let usual = usual_ending(before);
+    // A line that nothing ended, the file's last, is ended once another follows it.
+    let put = |after: &mut String, line: &str, ends: &str| {
+        if !after.is_empty() && !after.ends_with('\n') {
+            after.push_str(usual);
+        }
+        after.push_str(line);
+        after.push_str(ends);
+    };
+    let mut after = String::with_capacity(before.len());
     let mut kept = 0;
     for edit in edits {
-        lines.extend_from_slice(&original[kept..edit.start]);
-        lines.extend(edit.lines);
+        for line in &original[kept..edit.start] {
+            put(&mut after, line, "");
+        }
+        let replaced = &original[edit.start..edit.end];
+        let beside = (replaced.last())
+            .or_else(|| edit.start.checked_sub(1).and_then(|at| original.get(at)))
+            .or_else(|| original.first());
+        let last = edit.lines.len().saturating_sub(1);
+        for (nth, line) in edit.lines.iter().enumerate() {
+            let of = replaced.get(nth).or(beside).map_or("", |line| ending(line));
+            let was_open = nth == last
+                && !edit.ended
+                && edit.end == original.len()
+                && replaced.last().is_some_and(|line| ending(line).is_empty());
+            let ends = match of {
+                _ if was_open => "",
+                "" => usual,
+                of => of,
+            };
+            put(&mut after, line, ends);
+        }
         kept = edit.end;
     }
-    lines.extend_from_slice(&original[kept..]);
-    Ok(lines)
+    for line in &original[kept..] {
+        put(&mut after, line, "");
+    }
+    Ok(after)
 }
 
 /// The lines `first_line..=last_line` name, in a caller's words.
@@ -1223,11 +1263,7 @@ impl FilesystemCapability for LocalFilesystem {
         context: &CapabilityContext,
         request: &PatchRequest,
     ) -> CapabilityResult<Authorization> {
-        if request.operations.is_empty() {
-            return Err(CapabilityError::InvalidArguments {
-                detail: "a patch with no operations changes nothing".to_owned(),
-            });
-        }
+        check_operations(request)?;
         // A path a policy classifies needs `workspace.protected_path_write`
         // naming it, which the host's built-in rule asks the person about.
         // Asked first, as the doubtful one, so a one-use grant for the write is
@@ -1268,6 +1304,25 @@ impl FilesystemCapability for LocalFilesystem {
             Some(protected) => authorized.joined(protected),
             None => Ok(authorized),
         }
+    }
+
+    fn change_asked(&self, request: &PatchRequest) -> Option<AskedChange> {
+        let mut change = AskedChange {
+            path: plain(&request.path),
+            named: None,
+            moved_to: None,
+            creates: false,
+            deletes: false,
+            was: None,
+            diff_artifact_id: None,
+            secret: false,
+            unkept: false,
+            refused: None,
+        };
+        if let Err(why) = self.work_out(request, &mut change) {
+            change.refused = Some(why.to_string());
+        }
+        Some(change)
     }
 
     fn read_to_send(
@@ -1426,47 +1481,14 @@ impl FilesystemCapability for LocalFilesystem {
         request: &PatchRequest,
         mark: &mut dyn DispatchMark,
     ) -> CapabilityResult<PatchOutcome> {
-        if request.operations.is_empty() {
-            return Err(CapabilityError::InvalidArguments {
-                detail: "a patch with no operations changes nothing".to_owned(),
-            });
-        }
+        check_operations(request)?;
         authorization.require(&required_capabilities(&request.operations))?;
 
-        // Write access to source files does not imply `.git` mutation, and
-        // nothing writes a project's `.oath`. Checked after authorization and
-        // before anything is touched, and checked on the destination too — a
-        // rename is a write wherever it lands. Each is checked as named and
-        // again as resolved, so a link inside the root that leads into either
-        // is refused too. Every path is resolved once, through handles, and
-        // every check after is judged from what that one resolution's walk
-        // held.
-        if WorkspaceRoot::is_protected(&request.path) {
-            return Err(CapabilityError::ProtectedPath {
-                path: request.path.clone(),
-            });
-        }
+        // Every path is resolved once, through handles, and every check after
+        // is judged from what that one resolution's walk held.
         let tree = self.tree()?;
-        let mut renamed: Vec<(String, Resolved<'_>)> = Vec::new();
-        for operation in &request.operations {
-            if let PatchOperation::Rename { to } = operation {
-                let resolved = self.resolve(&tree, to)?;
-                if WorkspaceRoot::is_protected(to)
-                    || WorkspaceRoot::is_protected(&resolved.relative())
-                    || resolved.repository_written().is_some()
-                {
-                    return Err(CapabilityError::ProtectedPath { path: to.clone() });
-                }
-                renamed.push((to.clone(), resolved));
-            }
-        }
-        let source = self.resolve(&tree, &request.path)?;
-        if WorkspaceRoot::is_protected(&source.relative()) || source.repository_written().is_some()
-        {
-            return Err(CapabilityError::ProtectedPath {
-                path: request.path.clone(),
-            });
-        }
+        let reached = self.reached(&tree, request)?;
+        let Reached { source, renamed } = &reached;
         // A path classified now, whatever it was when the call was
         // authorized, is written only under `workspace.protected_path_write`,
         // judged from the same resolution.
@@ -1481,31 +1503,43 @@ impl FilesystemCapability for LocalFilesystem {
         if !classified.is_empty() {
             authorization.require(&[crate::protected::protected_path_write()])?;
         }
-        let creating = request
-            .operations
-            .iter()
-            .any(|op| matches!(op, PatchOperation::CreateFile { .. }));
-        let exists = source.exists();
-
-        if creating && exists {
-            return Err(CapabilityError::PatchConflict {
-                path: request.path.clone(),
-                detail: "the file already exists".to_owned(),
-            });
-        }
-        let (before, read) = if exists {
+        let exists = must_be(request, source)?;
+        let (before, read, stamp) = if exists {
             // An existing secret path is patched only under its read, judged
             // from this resolution.
-            self.require_secrets(&authorization, &tree, &request.path, &source)?;
-            let (text, read, links) = self.read_resolved(&source, &request.path)?;
-            (text, Some((read, links)))
-        } else if creating {
-            (String::new(), None)
+            self.require_secrets(&authorization, &tree, &request.path, source)?;
+            let (file, stat) = Self::opened(source, &request.path)?;
+            let text = text_of(file, &stat, &request.path)?;
+            (
+                text,
+                Some((identity(&stat), links(&stat))),
+                Some(stamp(&stat)),
+            )
         } else {
-            return Err(CapabilityError::PathNotFound {
-                path: request.path.clone(),
-            });
+            (String::new(), None, None)
         };
+        let landing = landing(&reached, request)?;
+        // What its person was asked about is what is done, or nothing is.
+        if let Some(asked) = authorization.asked() {
+            let (path, moved_to) = places(&reached, &landing);
+            let is_as_it_was = match &asked.was {
+                None => false,
+                Some(FileWas::Absent) => !exists,
+                Some(FileWas::Content { digest }) => {
+                    exists && content_hash(before.as_bytes()) == *digest
+                }
+                Some(FileWas::Status { stamp: was }) => stamp.as_ref() == Some(was),
+            };
+            if !is_as_it_was || asked.path != path || asked.moved_to != moved_to {
+                return Err(CapabilityError::PatchConflict {
+                    path: request.path.clone(),
+                    detail: "the file is not as it was when the person was asked about this \
+                             change, so nothing of it was done: read it again, and make the \
+                             change to it as it is now"
+                        .to_owned(),
+                });
+            }
+        }
 
         if let Some(expected) = &request.expected_hash {
             let actual = content_hash(before.as_bytes());
@@ -1520,36 +1554,12 @@ impl FilesystemCapability for LocalFilesystem {
 
         // Everything is computed in memory first, so a rejected operation leaves
         // the file exactly as it was rather than half rewritten.
-        let lines = edited(&before, &request.operations, &request.path)?;
-        let mut destination = request.path.clone();
-        let mut target = &source;
-        let mut deleted = false;
-        let mut renames = renamed.iter();
-        for operation in &request.operations {
-            match operation {
-                PatchOperation::DeleteFile => deleted = true,
-                PatchOperation::Rename { to } => {
-                    let (_, resolved) = renames.next().expect("each rename was resolved");
-                    // A rename that lands on an existing file would destroy it,
-                    // which is a write and a delete wearing a rename's authority.
-                    // The design separates the three, and `CreateFile` above
-                    // refuses to clobber for the same reason — this is that guard
-                    // on the other path.
-                    if resolved.exists() {
-                        return Err(CapabilityError::PatchConflict {
-                            path: to.clone(),
-                            detail: "the destination already exists; renaming onto it \
-                                     would destroy content that rename authority does \
-                                     not cover"
-                                .to_owned(),
-                        });
-                    }
-                    destination = to.clone();
-                    target = resolved;
-                }
-                _ => {}
-            }
-        }
+        let after = edited(&before, &request.operations, &request.path)?;
+        let Landing {
+            destination,
+            target,
+            deletes: deleted,
+        } = landing;
 
         let changed = |path: &str| {
             let path = path.to_owned();
@@ -1583,7 +1593,6 @@ impl FilesystemCapability for LocalFilesystem {
             });
         }
 
-        let after = join_lines(&lines, line_ending(&before));
         let after_hash = content_hash(after.as_bytes());
         let moved = target.relative() != source.relative() && exists;
         // What the patch will leave, file by file, so the next host can tell
@@ -1659,6 +1668,246 @@ impl FilesystemCapability for LocalFilesystem {
             workspace_revision,
             revision_not_computed,
         })
+    }
+}
+
+/// The file a patch names and each place it would move it to, as one resolution reached them.
+struct Reached<'t> {
+    source: Resolved<'t>,
+    renamed: Vec<(String, Resolved<'t>)>,
+}
+
+/// Where a patch leaves its file.
+struct Landing<'r, 't> {
+    /// Where its result is, as the patch names that.
+    destination: String,
+    /// The same, as it was reached.
+    target: &'r Resolved<'t>,
+    /// Whether the file is taken away.
+    deletes: bool,
+}
+
+/// The longest path a patch may name, in bytes as a record writes it: the longest the system has
+/// a name for.
+const MOST_PATH: usize = 4096;
+
+/// Refuse a patch that says nothing, or two things at once, or names what can be no file.
+fn check_operations(request: &PatchRequest) -> CapabilityResult<()> {
+    let refused = |detail: &str| {
+        Err(CapabilityError::InvalidArguments {
+            detail: detail.to_owned(),
+        })
+    };
+    if request.operations.is_empty() {
+        return refused("a patch with no operations changes nothing");
+    }
+    // No file has a longer name, and every record of the call and of a question about it repeats
+    // it: measured as those write it.
+    let named = (request.operations.iter())
+        .filter_map(|op| match op {
+            PatchOperation::Rename { to } => Some(to),
+            _ => None,
+        })
+        .chain([&request.path]);
+    for path in named {
+        if serde_json::to_string(path).map_or(usize::MAX, |written| written.len()) > MOST_PATH + 2 {
+            return refused("a path is longer than any file's");
+        }
+    }
+    let deletes = (request.operations.iter()).any(|op| matches!(op, PatchOperation::DeleteFile));
+    if deletes && request.operations.len() > 1 {
+        return refused(
+            "DELETE_FILE stands alone: whatever else the patch does would be to a file that is gone",
+        );
+    }
+    Ok(())
+}
+
+/// Whether the file `request` names, reached as `source`, is there, refused where a patch of it needs the
+/// other.
+fn must_be(request: &PatchRequest, source: &Resolved<'_>) -> CapabilityResult<bool> {
+    let creates =
+        (request.operations.iter()).any(|op| matches!(op, PatchOperation::CreateFile { .. }));
+    match (source.exists(), creates) {
+        (true, true) => Err(CapabilityError::PatchConflict {
+            path: request.path.clone(),
+            detail: "the file already exists".to_owned(),
+        }),
+        (false, false) => Err(CapabilityError::PathNotFound {
+            path: request.path.clone(),
+        }),
+        (exists, _) => Ok(exists),
+    }
+}
+
+/// Where `request` leaves the file it was `reached` by.
+fn landing<'r, 't>(
+    reached: &'r Reached<'t>,
+    request: &PatchRequest,
+) -> CapabilityResult<Landing<'r, 't>> {
+    // A rename that lands on an existing file would destroy it, which is a
+    // write and a delete wearing a rename's authority. The design separates the
+    // three, and `CreateFile` refuses to clobber for the same reason: this is
+    // that guard on the other path.
+    if let Some((to, _)) = reached.renamed.iter().find(|(_, to)| to.exists()) {
+        return Err(CapabilityError::PatchConflict {
+            path: to.clone(),
+            detail: "the destination already exists; renaming onto it would destroy content that \
+                     rename authority does not cover"
+                .to_owned(),
+        });
+    }
+    let (destination, target) = match reached.renamed.last() {
+        Some((to, resolved)) => (to.clone(), resolved),
+        None => (request.path.clone(), &reached.source),
+    };
+    Ok(Landing {
+        destination,
+        target,
+        deletes: matches!(request.operations[..], [PatchOperation::DeleteFile]),
+    })
+}
+
+/// The file a patch changes, where it is, and where it moves it to: for one that is not there yet, where it
+/// is made.
+fn places(reached: &Reached<'_>, landing: &Landing<'_, '_>) -> (String, Option<String>) {
+    let (source, target) = (reached.source.relative(), landing.target.relative());
+    if !reached.source.exists() {
+        return (target, None);
+    }
+    let moved_to = (target != source).then_some(target);
+    (source, moved_to)
+}
+
+/// How many names a file has.
+fn links(stat: &rustix::fs::Stat) -> u64 {
+    #[allow(clippy::useless_conversion)]
+    u64::from(stat.st_nlink)
+}
+
+/// What a file's status says it is, in one word: its identity, its size and when it changed.
+fn stamp(stat: &rustix::fs::Stat) -> String {
+    format!(
+        "{}:{}:{}:{}.{}:{}.{}",
+        stat.st_dev,
+        stat.st_ino,
+        stat.st_size,
+        stat.st_mtime,
+        stat.st_mtime_nsec,
+        stat.st_ctime,
+        stat.st_ctime_nsec
+    )
+}
+
+/// `path` without what names nothing in it: `./src//lib.rs` is `src/lib.rs`.
+fn plain(path: &str) -> String {
+    path.split('/')
+        .filter(|part| !matches!(*part, "" | "."))
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+impl LocalFilesystem {
+    /// Reach every path of `request` in `tree`, refusing one that is protected.
+    ///
+    /// Write access to source files does not imply `.git` mutation, and
+    /// nothing writes a project's `.oath`. Checked on the destination too: a
+    /// rename is a write wherever it lands. Each is checked as named and
+    /// again as resolved, so a link inside the root that leads into either
+    /// is refused too.
+    fn reached<'t>(&self, tree: &'t Tree, request: &PatchRequest) -> CapabilityResult<Reached<'t>> {
+        let one = |path: &str| -> CapabilityResult<Resolved<'t>> {
+            let protected = || CapabilityError::ProtectedPath {
+                path: path.to_owned(),
+            };
+            if WorkspaceRoot::is_protected(path) {
+                return Err(protected());
+            }
+            let resolved = self.resolve(tree, path)?;
+            if WorkspaceRoot::is_protected(&resolved.relative())
+                || resolved.repository_written().is_some()
+            {
+                return Err(protected());
+            }
+            Ok(resolved)
+        };
+        let mut renamed = Vec::new();
+        for operation in &request.operations {
+            if let PatchOperation::Rename { to } = operation {
+                renamed.push((to.clone(), one(to)?));
+            }
+        }
+        Ok(Reached {
+            source: one(&request.path)?,
+            renamed,
+        })
+    }
+
+    /// Work out what `request` would change into `change`, as far as it can be: an error is why it would not
+    /// be made.
+    fn work_out(&self, request: &PatchRequest, change: &mut AskedChange) -> CapabilityResult<()> {
+        check_operations(request)?;
+        let tree = self.tree()?;
+        let reached = self.reached(&tree, request)?;
+        let source = &reached.source;
+        change.path = source.relative();
+        let mut before = Some(String::new());
+        if source.exists() {
+            change.secret = !(self.secrets_reached(&tree, &request.path, source)).is_empty();
+            let (file, stat) = Self::opened(source, &request.path)?;
+            if change.secret {
+                change.was = Some(FileWas::Status {
+                    stamp: stamp(&stat),
+                });
+                before = None;
+            } else {
+                let text = text_of(file, &stat, &request.path)?;
+                change.was = Some(FileWas::Content {
+                    digest: content_hash(text.as_bytes()),
+                });
+                before = Some(text);
+            }
+        } else {
+            change.was = Some(FileWas::Absent);
+        }
+        let exists = must_be(request, source)?;
+        let landing = landing(&reached, request)?;
+        (change.creates, change.deletes) = (!exists, landing.deletes);
+        (change.path, change.moved_to) = places(&reached, &landing);
+        let named = if exists {
+            &request.path
+        } else {
+            &landing.destination
+        };
+        change.named = (plain(named) != change.path).then(|| named.clone());
+        let Some(before) = before else {
+            return Ok(());
+        };
+        if let Some(expected) = &request.expected_hash
+            && content_hash(before.as_bytes()) != *expected
+        {
+            return Err(CapabilityError::StaleRevision {
+                path: request.path.clone(),
+                expected_hash: expected.clone(),
+                current_hash: content_hash(before.as_bytes()),
+            });
+        }
+        let after = if landing.deletes {
+            String::new()
+        } else {
+            edited(&before, &request.operations, &request.path)?
+        };
+        let at = change.moved_to.as_ref().unwrap_or(&change.path);
+        // One that cannot be kept to be shown is still what the call is held to, and its person is
+        // told that it is not shown.
+        match self.store_diff(&diff::unified(at, &before, &after)) {
+            Ok(kept) => change.diff_artifact_id = kept,
+            Err(error) => {
+                tracing::warn!(%error, "what a patch would change could not be kept");
+                change.unkept = true;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -2296,7 +2545,8 @@ mod tests {
             insert(37, "new a\nnew b\n"),
             replace(47, 47, "forty-seven a\nforty-seven b\nforty-seven c\n"),
         ];
-        let lines = edited(&file, &trial, "f").unwrap();
+        let after = edited(&file, &trial, "f").unwrap();
+        let lines: Vec<&str> = after.lines().collect();
         assert_eq!(lines.len(), 54);
         assert_eq!(lines[31], "line 32");
         assert_eq!(lines[32], "thirty-three");
@@ -2309,10 +2559,10 @@ mod tests {
             ["forty-seven a", "forty-seven b", "forty-seven c"]
         );
         assert_eq!(lines[51], "line 48");
-        assert!(!lines.iter().any(|line| line == "line 47"));
+        assert!(!lines.contains(&"line 47"));
         let mut reversed = trial.clone();
         reversed.reverse();
-        assert_eq!(edited(&file, &reversed, "f").unwrap(), lines);
+        assert_eq!(edited(&file, &reversed, "f").unwrap(), after);
     }
 
     // An insertion before the line a range starts at goes before what replaces
@@ -2321,7 +2571,7 @@ mod tests {
     // one each.
     #[test]
     fn an_insertion_beside_a_changed_range_goes_where_its_line_is() {
-        let lines = edited(
+        let after = edited(
             &numbered(5),
             &[
                 insert(4, "after\n"),
@@ -2335,7 +2585,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            lines,
+            after.lines().collect::<Vec<_>>(),
             [
                 "top", "line 1", "first", "second", "middle", "after", "line 4", "line 5", "end"
             ]
@@ -2378,7 +2628,8 @@ mod tests {
         assert_eq!(
             edited(&file, &[replace(3, 4, "x\n"), delete(5, 6)], "f")
                 .unwrap()
-                .len(),
+                .lines()
+                .count(),
             7
         );
     }
@@ -2402,7 +2653,7 @@ mod tests {
         };
         assert_eq!(
             edited("", &[create("one\ntwo\n")], "f").unwrap(),
-            ["one", "two"]
+            "one\ntwo\n"
         );
         for operations in [
             vec![create("one\n"), insert(1, "zero\n")],
@@ -2418,25 +2669,94 @@ mod tests {
         }
     }
 
+    // A patch changes the lines it names and nothing of any other, what ends them included: a line
+    // it keeps is kept to the byte in a file of any endings and of mixed ones, and one it puts ends
+    // as the line it takes the place of, or the one beside it.
     #[test]
-    fn joining_always_terminates_the_last_line() {
-        assert_eq!(
-            join_lines(&["a".to_owned(), "b".to_owned()], "\n"),
-            "a\nb\n"
-        );
-        assert_eq!(join_lines(&[], "\n"), "");
+    fn a_line_no_operation_names_is_kept_to_the_byte() {
+        let create = |content: &str| PatchOperation::CreateFile {
+            content: content.to_owned(),
+        };
+        let mixed = "#!/bin/sh\necho a\r\necho b\n";
+        for (before, operations, after) in [
+            (
+                "alpha\r\nbeta\r\n",
+                vec![replace(2, 2, "BETA\n")],
+                "alpha\r\nBETA\r\n",
+            ),
+            (
+                "alpha\nbeta\n",
+                vec![replace(2, 2, "BETA\r\n")],
+                "alpha\nBETA\n",
+            ),
+            (mixed, vec![replace(1, 1, "#!/bin/sh\n")], mixed),
+            (
+                mixed,
+                vec![replace(2, 2, "echo A\n")],
+                "#!/bin/sh\necho A\r\necho b\n",
+            ),
+            (
+                mixed,
+                vec![insert(3, "x\ny")],
+                "#!/bin/sh\necho a\r\nx\r\ny\r\necho b\n",
+            ),
+            (
+                mixed,
+                vec![insert(1, "x\n")],
+                "x\n#!/bin/sh\necho a\r\necho b\n",
+            ),
+            (
+                mixed,
+                vec![replace(1, 2, "one\ntwo\nthree\n")],
+                "one\ntwo\r\nthree\r\necho b\n",
+            ),
+            // A last line that nothing ends stays so until something follows it or it is ended.
+            ("a\nb", vec![replace(1, 1, "A\n")], "A\nb"),
+            ("a\nb", vec![replace(2, 2, "B")], "a\nB"),
+            ("a\nb", vec![replace(2, 2, "B\n")], "a\nB\n"),
+            ("a\nb", vec![insert(3, "c")], "a\nb\nc\n"),
+            ("a\nb", vec![delete(1, 1)], "b"),
+            ("a\nb", vec![delete(2, 2)], "a\n"),
+            ("a\nb\n", vec![delete(1, 2)], ""),
+            ("", vec![insert(1, "a\nb")], "a\nb\n"),
+            // A file created is as it is given, its last line ended.
+            ("", vec![create("a\r\nb")], "a\r\nb\r\n"),
+            ("", vec![create("a")], "a\n"),
+            ("", vec![create("")], ""),
+        ] {
+            assert_eq!(
+                edited(before, &operations, "f").unwrap(),
+                after,
+                "{before:?} by {operations:?}"
+            );
+        }
     }
 
+    // A path no file could have is refused before anybody is asked about it, and one as long as a
+    // file's may be is not.
     #[test]
-    fn a_files_own_line_ending_survives_a_patch() {
-        // Editing one line must not rewrite every other line's ending. On a
-        // CRLF checkout the normalised version is a whole-file diff.
-        assert_eq!(line_ending("alpha\r\nbeta\r\n"), "\r\n");
-        assert_eq!(line_ending("alpha\nbeta\n"), "\n");
-        assert_eq!(line_ending(""), "\n", "a new file gets the ordinary ending");
-        assert_eq!(
-            join_lines(&["alpha".to_owned(), "BETA".to_owned()], "\r\n"),
-            "alpha\r\nBETA\r\n"
-        );
+    fn a_path_longer_than_any_files_is_refused_before_its_person_is_asked() {
+        let named = |path: String, operations| PatchRequest {
+            path,
+            operations,
+            expected_hash: None,
+        };
+        let renamed = |to: String| vec![PatchOperation::Rename { to }];
+        assert!(check_operations(&named("a".repeat(MOST_PATH), vec![delete(1, 1)])).is_ok());
+        for patch in [
+            named("a".repeat(MOST_PATH + 1), vec![delete(1, 1)]),
+            named("./".repeat(MOST_PATH) + "a", vec![delete(1, 1)]),
+            named("\u{1}".repeat(MOST_PATH / 2), vec![delete(1, 1)]),
+            named("a".to_owned(), renamed("b".repeat(MOST_PATH + 1))),
+        ] {
+            assert!(
+                matches!(
+                    check_operations(&patch),
+                    Err(CapabilityError::InvalidArguments { .. })
+                ),
+                "{} bytes",
+                patch.path.len()
+            );
+        }
     }
 }

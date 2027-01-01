@@ -571,6 +571,7 @@ impl CallLedger<'_> {
                 // than a guess a person might trust.
                 oath_core::capability::ApprovalRisk::Unknown,
                 extension_id,
+                self.catalog.change_asked(call),
             )
             .map_err(|error| match error {
                 oath_execution::ApprovalError::Store(error) => error.into(),

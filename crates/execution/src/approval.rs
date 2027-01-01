@@ -258,12 +258,13 @@ impl ApprovalDesk {
         reason: impl Into<String>,
         risk: ApprovalRisk,
     ) -> Result<ApprovalRequest, ApprovalError> {
-        self.raise_for(request, operation_id, reason, risk, None)
+        self.raise_for(request, operation_id, reason, risk, None, None)
     }
 
     /// As [`Self::raise`], for a call an extension makes or serves: an MCP
     /// tool's or an executable skill's, which the question names, so the
-    /// person sees whose it is.
+    /// person sees whose it is; and with `change`, what the call would change of a file, which they are
+    /// shown and the call is then held to ([`crate::Authorization::as_asked`]).
     ///
     /// # Errors
     ///
@@ -275,6 +276,7 @@ impl ApprovalDesk {
         reason: impl Into<String>,
         risk: ApprovalRisk,
         extension_id: Option<oath_core::ids::ExtensionId>,
+        change: Option<oath_core::capability::AskedChange>,
     ) -> Result<ApprovalRequest, ApprovalError> {
         // A tainted task's open-world send is the built-in taint rule's
         // question: recorded as such, so only an answer to it answers the rule,
@@ -313,6 +315,7 @@ impl ApprovalDesk {
             extension_id,
             resolved_via: None,
             taint: taint.map(|_| oath_core::task::TaintKind::PrivateData),
+            change: change.map(Box::new),
         };
         let mut event = NewEvent::builder(
             StreamRef::task(raised.task_id),

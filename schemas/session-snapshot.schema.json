@@ -203,6 +203,28 @@
         "$ref": "#/$defs/OfferedServerEntry"
       }
     },
+    "usage_before": {
+      "description": "What the sessions used whose conversation this one goes on with after an undo or a redo, the turns that\nwere undone among it: with `usage`, all that the conversation has used. Additive, and absent for every\nother.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/UsageSummary"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "context": {
+      "description": "How full the window of the session's own agent was at its last call, as that call's own frame says\nit. Additive, and absent before its first.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ContextFillSummary"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "continued_in": {
       "description": "For a session a restore archived, the session that continues it:\nan undo's fork, or the original a redo brought back, followed\nthrough every completed restore to the first session none archived.\nAdditive, and absent for every session no restore archived, and when a\nsession on the way was deleted.",
       "anyOf": [
@@ -905,6 +927,12 @@
           "format": "uint64",
           "minimum": 0,
           "default": 0
+        },
+        "cut_short": {
+          "description": "How many calls may have been billed more than is counted here: each sent, and its answer lost or cut\nshort. Where there is one, `cost_micros` may be less than the whole; additive.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
         }
       },
       "required": [
@@ -2691,6 +2719,28 @@
           "type": "boolean"
         }
       }
+    },
+    "ContextFillSummary": {
+      "description": "How full a route's window was.",
+      "type": "object",
+      "properties": {
+        "input_tokens": {
+          "description": "The last call's input tokens.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "context_limit": {
+          "description": "Its route's window.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "input_tokens",
+        "context_limit"
+      ]
     }
   }
 }

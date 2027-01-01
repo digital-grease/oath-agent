@@ -17,8 +17,8 @@ mod thinking;
 mod undo;
 pub use answers::{
     answer_letter, answer_named, answer_word, answerable, approval_whole_lines, budget_lines,
-    model_choices, model_lines, reach_lines, reach_words, reasoning_lines, reasoning_set_lines,
-    reasoning_words, speed_lines, speed_set_lines, status_lines, usage_lines,
+    change_lines, model_choices, model_lines, reach_lines, reach_words, reasoning_lines,
+    reasoning_set_lines, reasoning_words, speed_lines, speed_set_lines, status_lines, usage_lines,
 };
 pub use calls::{
     CallBrief, CallOutcome, OUTCOME_HEAD, SUMMARY_VALUE, call_brief, call_outcome, call_summary,
@@ -1666,6 +1666,8 @@ mod tests {
             unaccepted_instructions: Vec::new(),
             untrusted_instructions: Vec::new(),
             editor_servers: Vec::new(),
+            usage_before: None,
+            context: None,
             held_back_tools: Vec::new(),
             continued_in: None,
             cursor: oath_protocol::cursor::EventCursor::BEGINNING,
@@ -1732,6 +1734,8 @@ mod tests {
         let held = SessionSnapshot {
             pending_sign_ins: Vec::new(),
             editor_servers: Vec::new(),
+            usage_before: None,
+            context: None,
             held_back_tools: vec![oath_protocol::dto::HeldBackTool {
                 integration_id: integration,
                 integration: "tracker".to_owned(),
@@ -1948,6 +1952,8 @@ mod tests {
             unaccepted_instructions: Vec::new(),
             untrusted_instructions: Vec::new(),
             editor_servers: Vec::new(),
+            usage_before: None,
+            context: None,
             held_back_tools: Vec::new(),
             continued_in: None,
             cursor: oath_protocol::cursor::EventCursor::BEGINNING,
@@ -2673,6 +2679,8 @@ mod tests {
             unaccepted_instructions: Vec::new(),
             untrusted_instructions: Vec::new(),
             editor_servers: Vec::new(),
+            usage_before: None,
+            context: None,
             held_back_tools: Vec::new(),
             continued_in: None,
             cursor: oath_protocol::cursor::EventCursor::BEGINNING,

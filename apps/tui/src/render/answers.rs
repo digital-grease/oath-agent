@@ -154,6 +154,7 @@ pub fn approval_whole_lines(
     } else {
         lines.push("          answered or ended: it no longer waits".to_owned());
     }
+    lines.extend(change_lines(inspected.change.as_ref()));
     match &inspected.sends {
         None => lines.push("  sends nothing: it stalls no call".to_owned()),
         Some(sends) => {
@@ -175,6 +176,30 @@ pub fn approval_whole_lines(
     lines
 }
 
+/// What a question's call would change of a file, `change`, as its person reads it before they answer:
+/// what becomes of the file, then the difference, escaped behind the gutter. Nothing for a call that
+/// changes none.
+#[must_use]
+pub fn change_lines(change: Option<&oath_protocol::command::ApprovalChange>) -> Vec<String> {
+    let Some(change) = change else {
+        return Vec::new();
+    };
+    let mut lines: Vec<String> = (oath_protocol::change_words::said(change).iter())
+        .map(|said| format!("  {said}"))
+        .collect();
+    if !change.diff.is_empty() {
+        lines.push("  the difference:".to_owned());
+        lines.extend(super::sends_whole(&change.diff));
+    }
+    if change.omitted > 0 {
+        lines.push(format!(
+            "  … {} more byte(s) of it not shown",
+            change.omitted
+        ));
+    }
+    lines
+}
+
 /// `:usage`'s lines: the session's tokens, cost and calls so far.
 #[must_use]
 pub fn usage_lines(usage: &oath_protocol::dto::UsageSummary) -> Vec<String> {
@@ -189,7 +214,7 @@ pub fn usage_lines(usage: &oath_protocol::dto::UsageSummary) -> Vec<String> {
             format!(", {read} of them read from the provider's cache and {written} written to it")
         }
     };
-    vec![
+    let lines = vec![
         format!("calls      {}", usage.invocations),
         format!("input      {} tokens{cache}", usage.sent_tokens()),
         match usage.thinking_tokens {
@@ -204,12 +229,20 @@ pub fn usage_lines(usage: &oath_protocol::dto::UsageSummary) -> Vec<String> {
             Some(micros) => format!("cost       {micros} micro-units"),
             None => "cost       not priced".to_owned(),
         },
+        match usage.cut_short {
+            0 => String::new(),
+            calls => format!(
+                "           and perhaps more: {calls} call(s) were cut short, and may have been billed \
+                 beyond what they told"
+            ),
+        },
         if usage.provider_reported {
             "as the provider reported them".to_owned()
         } else {
             "some of them the host's estimate".to_owned()
         },
-    ]
+    ];
+    lines.into_iter().filter(|line| !line.is_empty()).collect()
 }
 
 /// `:context`'s lines: the latest context budget, as `oath context budget`
@@ -505,6 +538,37 @@ mod tests {
             lasts: ReachLifetime::of(answer),
             resource: ReachLifetime::of(answer).map(|_| resource.to_owned()),
         }
+    }
+
+    // What a call would do to a file is shown before its answer is given: what becomes of the file, the
+    // difference, and how much of it is not here, with nothing in either that no person can see.
+    #[test]
+    fn what_a_call_would_change_is_shown_with_what_becomes_of_the_file() {
+        use oath_protocol::command::ApprovalChange;
+        assert!(change_lines(None).is_empty());
+        let change = ApprovalChange {
+            path: "a\u{202e}b.txt".to_owned(),
+            creates: true,
+            diff: "@@ -0,0 +1 @@\n+hi\u{1b}[2J\n".to_owned(),
+            omitted: 3,
+            ..ApprovalChange::default()
+        };
+        let lines = change_lines(Some(&change));
+        assert_eq!(
+            lines[0],
+            "  It makes a\\u{202E}b.txt, which is not there yet."
+        );
+        assert!(
+            lines.iter().any(|line| line.contains("+hi\\u{1B}[2J")),
+            "{lines:?}"
+        );
+        assert_eq!(lines.last().unwrap(), "  … 3 more byte(s) of it not shown");
+        let moved = ApprovalChange {
+            path: "a.txt".to_owned(),
+            moved_to: Some("c.txt".to_owned()),
+            ..ApprovalChange::default()
+        };
+        assert_eq!(change_lines(Some(&moved)), ["  It moves a.txt to c.txt."]);
     }
 
     // Each answer's reach is stated before it is chosen, the standing rule's

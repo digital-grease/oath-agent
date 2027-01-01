@@ -141,6 +141,8 @@ impl Place {
 /// the backstop: a keyed reference the walk missed fails the commit.
 pub const KEYED: &[(&str, &str)] = &[
     ("agent_results", "artifact_id"),
+    // The difference a person was shown as they were asked about a change (migration 0064).
+    ("approval_requests", "change_artifact_id"),
     // A verdict's evidence, its command's output (migration 0049), which a
     // publish on it verifies.
     ("changeset_verification_evidence", "stderr_artifact_id"),
@@ -237,6 +239,11 @@ pub const NAMES_NO_ARTIFACT: &[(&str, &str, &str)] = &[
     ("agent_results", "changesets", "change set identities"),
     ("agent_results", "memory_proposals", "proposal identities"),
     ("agent_results", "unresolved", "words"),
+    (
+        "approval_requests",
+        "asked_change",
+        "a file and what becomes of it; its difference is in a column of its own",
+    ),
     (
         "approval_requests",
         "resource_scope",

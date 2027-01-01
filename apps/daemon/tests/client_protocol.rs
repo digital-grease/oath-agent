@@ -1123,8 +1123,21 @@ async fn detaching_stops_the_subscription_and_nothing_else() {
 
     // A turn while attached, so the comparison below is against something.
     prompt(&client, session_id, "while watching").await;
+    let called = common::wait_for(&mut events, |frame| {
+        frame.event.as_str() == "inference.invocation.completed"
+    })
+    .await;
     common::wait_for(&mut events, |frame| {
         frame.event.as_str() == "turn.completed"
+    })
+    .await;
+    // How full its agent's window was, said as each call ends and by the snapshot alike.
+    let filled = called.data["context"].clone();
+    assert!(filled["context_limit"].as_u64() > filled["input_tokens"].as_u64());
+    let now = attach(&client, session_id, None).await.snapshot.context;
+    assert_eq!(serde_json::to_value(now).unwrap(), filled);
+    common::wait_for(&mut events, |frame| {
+        frame.event.as_str() == "session.caught_up"
     })
     .await;
 

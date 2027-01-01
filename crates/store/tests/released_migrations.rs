@@ -82,6 +82,7 @@ const OPERATIONAL: &[(i64, &str, &str)] = &[
     (61, "shown_by_yes", "faaafa19c1e5bdfd9b54f35383ed3d52a04fb7845b9b94aebba7c50f926ebbaf"),
     (62, "setting_proposals", "1317b6791b9fdeb42188112029c3206e6536dd0650f7f1c17f1ac99408c353e1"),
     (63, "editor_servers", "7e4c806d623e24510cd8f418e4535e95cc6feb938ff1ba7f2bb18f45c6c339f6"),
+    (64, "asked_changes", "fcdee09fbbf73b6ab04e5e197d9bafba52ead28f3ef57dc96d2bec530289fc73"),
 ];
 
 /// The evaluation store's migrations: version, name, checksum.

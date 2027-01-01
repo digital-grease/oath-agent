@@ -1332,9 +1332,39 @@ pub struct UsageSummary {
     /// counted within them; additive.
     #[serde(default)]
     pub thinking_tokens: u64,
+    /// How many calls may have been billed more than is counted here: each sent, and its answer lost or cut
+    /// short. Where there is one, `cost_micros` may be less than the whole; additive.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub cut_short: u64,
 }
 
 impl UsageSummary {
+    /// Count what `other` used too.
+    pub fn add(&mut self, other: &Self) {
+        self.input_tokens += other.input_tokens;
+        self.output_tokens += other.output_tokens;
+        self.reasoning_tokens += other.reasoning_tokens;
+        self.thinking_tokens += other.thinking_tokens;
+        self.cached_input_tokens += other.cached_input_tokens;
+        self.cache_write_tokens += other.cache_write_tokens;
+        self.cut_short += other.cut_short;
+        self.cost_micros = match (self.cost_micros, other.cost_micros) {
+            (Some(one), Some(more)) => Some(one + more),
+            (one, more) => one.or(more),
+        };
+        self.priced = match (self.priced, other.priced) {
+            (Some(one), Some(more)) => {
+                let both = oath_core::session::Priced::from(one).and(more.into());
+                Some(both.into())
+            }
+            (one, more) => one.or(more),
+        };
+        self.provider_reported = (self.provider_reported || self.invocations == 0)
+            && (other.provider_reported || other.invocations == 0)
+            && self.invocations + other.invocations > 0;
+        self.invocations += other.invocations;
+    }
+
     /// Every input token sent: fresh, read from a cache and written to one,
     /// as a turn's own usage is said.
     #[must_use]
@@ -1485,6 +1515,15 @@ pub struct SessionSnapshot {
     /// let them run among them. Additive, and absent when none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub editor_servers: Vec<crate::command::OfferedServerEntry>,
+    /// What the sessions used whose conversation this one goes on with after an undo or a redo, the turns that
+    /// were undone among it: with `usage`, all that the conversation has used. Additive, and absent for every
+    /// other.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_before: Option<UsageSummary>,
+    /// How full the window of the session's own agent was at its last call, as that call's own frame says
+    /// it. Additive, and absent before its first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<ContextFillSummary>,
     /// For a session a restore archived, the session that continues it:
     /// an undo's fork, or the original a redo brought back, followed
     /// through every completed restore to the first session none archived.
@@ -2809,6 +2848,7 @@ mod tests {
             extension_id,
             resolved_via: None,
             taint: None,
+            change: None,
         }
     }
 
@@ -3472,6 +3512,8 @@ mod tests {
             unaccepted_instructions: Vec::new(),
             untrusted_instructions: Vec::new(),
             editor_servers: Vec::new(),
+            usage_before: None,
+            context: None,
             held_back_tools: Vec::new(),
             continued_in: None,
             cursor: EventCursor::BEGINNING,
@@ -3513,6 +3555,8 @@ mod tests {
             unaccepted_instructions: Vec::new(),
             untrusted_instructions: Vec::new(),
             editor_servers: Vec::new(),
+            usage_before: None,
+            context: None,
             held_back_tools: Vec::new(),
             continued_in: None,
             cursor: EventCursor::BEGINNING,
@@ -3908,6 +3952,8 @@ mod tests {
             unaccepted_instructions: Vec::new(),
             untrusted_instructions: Vec::new(),
             editor_servers: Vec::new(),
+            usage_before: None,
+            context: None,
             held_back_tools: Vec::new(),
             continued_in: None,
             cursor: EventCursor::BEGINNING,
@@ -3951,6 +3997,8 @@ mod tests {
             unaccepted_instructions: Vec::new(),
             untrusted_instructions: Vec::new(),
             editor_servers: Vec::new(),
+            usage_before: None,
+            context: None,
             held_back_tools: Vec::new(),
             continued_in: None,
             cursor: EventCursor::BEGINNING,

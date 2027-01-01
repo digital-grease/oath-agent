@@ -105,6 +105,9 @@ pub struct Authorization {
     /// build polls deep in its stack.
     #[allow(clippy::box_collection)] // One word where a `Vec` is three.
     secret_paths: Option<Box<Vec<String>>>,
+    /// What its person was last asked about, as they were shown it: a patch is held to it. Boxed as the
+    /// secret paths are.
+    asked: Option<Box<oath_core::capability::AskedChange>>,
 }
 
 impl Authorization {
@@ -154,7 +157,21 @@ impl Authorization {
                 .get_or_insert_with(Box::default)
                 .extend(*other);
         }
+        self.asked = self.asked.or(other.asked);
         Ok(self)
+    }
+
+    /// This authorization, for a call its person was asked about as `asked`: what it does is what they were
+    /// shown, or it does nothing. It only narrows what was authorized.
+    #[must_use]
+    pub fn as_asked(mut self, asked: Option<Box<oath_core::capability::AskedChange>>) -> Self {
+        self.asked = asked;
+        self
+    }
+
+    /// The change its person was asked about.
+    pub(crate) fn asked(&self) -> Option<&oath_core::capability::AskedChange> {
+        self.asked.as_deref()
     }
 
     /// This authorization, its read of the secret path `path` authorized.
@@ -261,6 +278,7 @@ impl CapabilityContext {
                 granted: vec![(capability.clone(), grant_id)],
                 process: None,
                 secret_paths: None,
+                asked: None,
             }),
             AuthorizationDecision::Denied { reason } => Err(CapabilityError::Denied {
                 capability: capability.clone(),
@@ -375,6 +393,7 @@ impl CapabilityContext {
                 .collect(),
             process: None,
             secret_paths: None,
+            asked: None,
         })
     }
 

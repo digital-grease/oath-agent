@@ -780,6 +780,7 @@ fn an_approval_names_the_extension_that_raised_it() {
         extension_id: Some(skill.id),
         resolved_via: None,
         taint: None,
+        change: None,
     };
     commit(
         &h,

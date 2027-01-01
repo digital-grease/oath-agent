@@ -1175,7 +1175,9 @@ async fn a_patch_held_for_an_approval_across_an_acceptance_still_holds_its_write
         "the person's edit, with nothing started that could have written it"
     );
 
-    // The person allows the patch; it runs after the acceptance.
+    // They put it back as it was, which is what the patch was asked about, and
+    // allow that; it runs after the acceptance.
+    lab.write("AGENTS.md", "rules\n");
     let task = session_repo::get(&lab.db.reader().unwrap(), writer)
         .unwrap()
         .unwrap()

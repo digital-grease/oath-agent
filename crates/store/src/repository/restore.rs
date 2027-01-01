@@ -1840,6 +1840,39 @@ pub fn archived_by(
         .transpose()
 }
 
+/// Every session whose conversation `session_id` goes on with by a completed undo or redo, itself not among
+/// them: those each archived as it was made, and theirs in turn.
+///
+/// # Errors
+///
+/// As [`blob`].
+pub fn goes_on_from(connection: &Connection, session_id: SessionId) -> StoreResult<Vec<SessionId>> {
+    let mut statement = connection.prepare(
+        "SELECT e.session_id FROM restore_journals r
+         JOIN events e ON e.type = 'session.archived'
+             AND json_extract(e.payload, '$.restore_id') = r.id
+         WHERE r.status = 'COMPLETED'
+             AND (r.fork_session_id = ?1 OR r.unarchive_session_id = ?1)
+         ORDER BY e.global_seq",
+    )?;
+    let mut found = vec![session_id];
+    let mut next = 0;
+    while let Some(at) = found.get(next).copied() {
+        next += 1;
+        let mut rows = statement.query([at.to_string()])?;
+        while let Some(row) = rows.next()? {
+            let raw: Option<String> = column(row, 0)?;
+            let Some(raw) = raw else { continue };
+            let one = id_from_sql::<SessionId>(JOURNALS, "session_id", &raw)?;
+            if !found.contains(&one) {
+                found.push(one);
+            }
+        }
+    }
+    found.remove(0);
+    Ok(found)
+}
+
 /// The undo whose fork `session_id` is, if it is one: the restore a fork's
 /// first turn is told. A fork is made only by its undo's completion, so the
 /// journal is `COMPLETED` wherever the session exists.

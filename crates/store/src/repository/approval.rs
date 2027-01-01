@@ -19,7 +19,7 @@ use rusqlite::{Connection, Transaction, params};
 
 use oath_core::Timestamp;
 use oath_core::capability::{
-    ApprovalRequest, ApprovalResolution, ApprovalStatus, Capability, ResourceScope,
+    ApprovalRequest, ApprovalResolution, ApprovalStatus, AskedChange, Capability, ResourceScope,
 };
 use oath_core::ids::{AgentId, ApprovalRequestId, ExtensionId, OperationId, PrincipalId, TaskId};
 
@@ -34,7 +34,8 @@ const ENTITY: &str = "approval request";
 
 const COLUMNS: &str = "id, principal_id, requesting_agent_id, task_id, operation_id, capability, \
                        resource_scope, reason, risk, status, created_at, resolved_at, resolution, \
-                       resolved_by, expires_at, extension_id, resolved_via, taint";
+                       resolved_by, expires_at, extension_id, resolved_via, taint, asked_change, \
+                       change_artifact_id";
 
 /// Record a request raised to a principal.
 ///
@@ -48,7 +49,7 @@ pub(crate) fn insert(tx: &Transaction<'_>, request: &ApprovalRequest) -> StoreRe
     let result = tx.execute(
         &format!(
             "INSERT INTO approval_requests ({COLUMNS})
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)"
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)"
         ),
         params![
             request.id.to_string(),
@@ -69,6 +70,19 @@ pub(crate) fn insert(tx: &Transaction<'_>, request: &ApprovalRequest) -> StoreRe
             request.extension_id.map(|id| id.to_string()),
             request.resolved_via,
             request.taint.as_ref().map(enum_to_sql).transpose()?,
+            // The artifact is named in a column of its own, which a collection of them reads.
+            (request.change.as_deref())
+                .map(|change| {
+                    let named_apart = AskedChange {
+                        diff_artifact_id: None,
+                        ..change.clone()
+                    };
+                    json_to_sql(TABLE, "asked_change", &named_apart)
+                })
+                .transpose()?,
+            (request.change.as_ref())
+                .and_then(|change| change.diff_artifact_id)
+                .map(|id| id.to_string()),
         ],
     );
     result
@@ -335,6 +349,19 @@ fn from_row(row: &rusqlite::Row<'_>) -> StoreResult<ApprovalRequest> {
         // migration 0039.
         taint: opt_text(row, 17)?
             .map(|raw| enum_from_sql(TABLE, "taint", &raw))
+            .transpose()?,
+        change: opt_text(row, 18)?
+            .map(|raw| -> StoreResult<_> {
+                let change: AskedChange = json_from_sql(TABLE, "asked_change", &raw)?;
+                Ok(Box::new(AskedChange {
+                    diff_artifact_id: opt_id_from_sql(
+                        TABLE,
+                        "change_artifact_id",
+                        opt_text(row, 19)?,
+                    )?,
+                    ..change
+                }))
+            })
             .transpose()?,
     })
 }

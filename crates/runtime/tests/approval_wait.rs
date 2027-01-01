@@ -91,12 +91,16 @@ impl Lab {
     }
 
     fn require_approval_to_read(&self) {
+        self.require_approval_to("filesystem.read");
+    }
+
+    fn require_approval_to(&self, capability: &str) {
         let rule = PolicyRule {
             id: self.writer.ids().next(),
             scope: PolicyScope::Global,
             effect: PolicyEffect::RequireApproval,
             matcher: PolicyMatcher::Capability {
-                capability: "filesystem.read".parse().unwrap(),
+                capability: capability.parse().unwrap(),
                 resource: ResourceMatch::Any,
             },
             constraints: GrantConstraints::default(),
@@ -735,34 +739,7 @@ impl Lab {
     }
 
     fn require_approval_to_write(&self) {
-        let rule = PolicyRule {
-            id: self.writer.ids().next(),
-            scope: PolicyScope::Global,
-            effect: PolicyEffect::RequireApproval,
-            matcher: PolicyMatcher::Capability {
-                capability: "filesystem.write".parse().unwrap(),
-                resource: ResourceMatch::Any,
-            },
-            constraints: GrantConstraints::default(),
-            source: PolicyLayer::User,
-            priority: 0,
-            trusted: true,
-            approved_by: None,
-            provenance: None,
-            created_at: self.clock.now(),
-            revoked_at: None,
-        };
-        self.writer
-            .commit(
-                NewEvent::builder(
-                    StreamRef::system(),
-                    self.clock.now(),
-                    DomainEvent::PolicyRuleCreated(PolicyRuleCreated::from(&rule)),
-                )
-                .build(),
-                vec![StateMutation::InsertPolicyRule(Box::new(rule))],
-            )
-            .unwrap();
+        self.require_approval_to("filesystem.write");
     }
 }
 
@@ -880,4 +857,149 @@ fn an_answer_given_once_ends_with_a_call_cancelled_before_it_ran() {
 
     let next = block_on(runtime.prompt(session_id, "read it again", Cancellation::new())).unwrap();
     assert_eq!(next.outcome, LoopOutcome::Waiting, "the next read asks");
+}
+
+// What a person is shown of a change they are asked about is theirs: it may hold what the agent may not read,
+// so the agent is not told of it, in its history or anywhere, and cannot read it knowing its name.
+#[test]
+fn what_a_person_is_shown_as_they_are_asked_is_not_the_agents_to_read() {
+    let lab = Lab::new();
+    lab.require_approval_to("filesystem.write");
+    let file = lab.dir.path().join("workspace/notes.txt");
+    std::fs::write(&file, "the harbour opens at nine\n").unwrap();
+    let call = |name: &str, arguments: serde_json::Value| {
+        serde_json::json!({
+            "kind": "RESPOND", "finish_reason": "TOOL_CALL",
+            "items": [{ "kind": "TOOL_CALL", "call_id": "1", "name": name,
+                        "arguments": arguments.to_string() }]
+        })
+    };
+    let empties = serde_json::json!({ "path": "notes.txt", "operations": [
+        { "op": "DELETE", "first_line": 1, "last_line": 1 }
+    ]});
+    let rt = lab.runtime(&[call("patch", empties), text("it said no")]);
+    let session_id = block_on(rt.create_session("change it")).unwrap();
+    block_on(rt.prompt(session_id, "go", Cancellation::new())).unwrap();
+    let asked = lab.questions(session_id).pop().unwrap();
+    let shown = asked
+        .change
+        .and_then(|change| change.diff_artifact_id)
+        .unwrap();
+    let kept = String::from_utf8(lab.artifacts.get(shown).unwrap()).unwrap();
+    assert!(kept.contains("-the harbour opens at nine"), "{kept}");
+    lab.answer(session_id, ApprovalResolution::Denied);
+    block_on(rt.resume(session_id, Cancellation::new())).unwrap();
+
+    let asking = (lab.events().into_iter())
+        .find(|event| matches!(event.payload, DomainEvent::ApprovalRequested(_)))
+        .unwrap();
+    assert!(
+        asking
+            .artifact_refs
+            .iter()
+            .any(|one| one.artifact_id == shown),
+        "its record keeps it"
+    );
+    let rt = lab.runtime(&[
+        call("history.event", serde_json::json!({ "id": asking.id })),
+        call("artifact.read", serde_json::json!({ "artifact_id": shown })),
+        call(
+            "artifact.search",
+            serde_json::json!({ "artifact_id": shown, "query": "harbour" }),
+        ),
+        text("nothing"),
+    ]);
+    block_on(rt.prompt(session_id, "what was in it?", Cancellation::new())).unwrap();
+    let results: Vec<String> = (lab.events().iter())
+        .filter(|event| event.global_seq > asking.global_seq)
+        .filter_map(|event| match &event.payload {
+            DomainEvent::OperationCompleted(done) => Some(format!("{:?}", done.observation)),
+            DomainEvent::OperationFailed(failed) => Some(format!("{failed:?}")),
+            _ => None,
+        })
+        .collect();
+    let all = results.join("\n");
+    assert!(
+        all.contains("approval.requested"),
+        "the event itself is its history: {all}"
+    );
+    assert!(
+        all.contains(&format!("no artifact {shown} in this session")),
+        "{all}"
+    );
+    assert!(!all.contains("harbour"), "{all}");
+    assert!(!all.contains("read them with artifact.read"), "{all}");
+}
+
+// A yes is to the change as it was asked about: the question keeps it, and a file that is another by then,
+// though the patch would fit it, is left as it is, the agent told to look again. One that is as it was is
+// changed, a secret's too, whose question says nothing of what is in it.
+#[test]
+fn a_change_allowed_is_the_change_that_was_asked_about_or_none_is_made() {
+    let asks = |path: &str| {
+        serde_json::json!({
+            "kind": "RESPOND", "finish_reason": "TOOL_CALL",
+            "items": [{ "kind": "TOOL_CALL", "call_id": "1", "name": "patch",
+                        "arguments": serde_json::json!({ "path": path, "operations": [
+                            { "op": "REPLACE_RANGE", "first_line": 2, "last_line": 2, "content": "B" }
+                        ]}).to_string() }]
+        })
+    };
+    // When the file is changed under the question: never, each time it is asked, or as the first of two is.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Changes {
+        Never,
+        EachTime,
+        AtFirst,
+    }
+    for (path, changes) in [
+        ("notes.txt", Changes::EachTime),
+        ("notes.txt", Changes::Never),
+        (".env", Changes::EachTime),
+        (".env", Changes::AtFirst),
+        (".env", Changes::Never),
+    ] {
+        let lab = Lab::new();
+        lab.require_approval_to("filesystem.write");
+        let file = lab.dir.path().join("workspace").join(path);
+        std::fs::write(&file, "a\nb\nc\n").unwrap();
+        let rt = lab.runtime(&[asks(path), text("done")]);
+        let session_id = block_on(rt.create_session("change it")).unwrap();
+        let mut came = block_on(rt.prompt(session_id, "go", Cancellation::new())).unwrap();
+        let mut times = 0;
+        while came.outcome == LoopOutcome::Waiting {
+            times += 1;
+            let asked = lab.questions(session_id).pop().unwrap();
+            let change = asked.change.as_deref().expect("it says what it changes");
+            assert_eq!(
+                (change.path.as_str(), change.secret),
+                (path, path == ".env")
+            );
+            let shown = change
+                .diff_artifact_id
+                .map(|id| lab.artifacts.get(id).unwrap());
+            assert_eq!(shown.is_some(), path != ".env");
+            if changes == Changes::EachTime || (changes == Changes::AtFirst && times == 1) {
+                // Its person puts a line of their own first meanwhile, and says yes of what they were shown.
+                std::fs::write(&file, "mine\na\nb\nc\n").unwrap();
+            }
+            lab.desk()
+                .resolve(asked.id, ApprovalResolution::AllowedOnce, LOCAL_USER)
+                .unwrap();
+            came = block_on(rt.resume(session_id, Cancellation::new())).unwrap();
+        }
+        let now = std::fs::read_to_string(&file).unwrap();
+        match changes {
+            Changes::EachTime => {
+                assert_eq!(now, "mine\na\nb\nc\n", "{path}");
+                assert_eq!(lab.count(session_id, "operation.failed"), 1, "{path}");
+            }
+            // They were asked again since, and said yes of the file as it was by then.
+            Changes::AtFirst => {
+                assert_eq!(times, 2, "{path}");
+                assert_eq!(now, "mine\nB\nb\nc\n", "{path}");
+            }
+            Changes::Never => assert_eq!(now, "a\nB\nc\n", "{path}"),
+        }
+    }
 }

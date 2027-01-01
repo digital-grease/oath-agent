@@ -11,11 +11,11 @@ use std::sync::Arc;
 use oath_core::ids::PrincipalId;
 use oath_core::memory::{EvidenceRef, Memory, RetentionTier, ScopeBinding};
 use oath_protocol::command::{
-    AgentInspectParams, AgentInspectResult, ApprovalSends, ContextBudget, ContextCheckpointView,
-    ContextExclusionView, ContextFragmentView, ContextInspectParams, ContextInspectResult,
-    MemoryCurationView, MemoryDetailView, MemoryEvidenceView, MemoryInspectParams,
-    MemoryInspectResult, MemoryRelationView, MemoryScopeBinding, MemoryView, RecallComponents,
-    RecallExplanation, RecallPenalties, Request, Response,
+    AgentInspectParams, AgentInspectResult, ApprovalChange, ApprovalSends, ContextBudget,
+    ContextCheckpointView, ContextExclusionView, ContextFragmentView, ContextInspectParams,
+    ContextInspectResult, MemoryCurationView, MemoryDetailView, MemoryEvidenceView,
+    MemoryInspectParams, MemoryInspectResult, MemoryRelationView, MemoryScopeBinding, MemoryView,
+    RecallComponents, RecallExplanation, RecallPenalties, Request, Response,
 };
 use oath_protocol::dto::{
     AgentResultSummary, AgentSummary, BudgetSummary, ContextFidelity, ContextFragmentKind,
@@ -39,6 +39,7 @@ pub fn answer_inspect_request(
     db: &Arc<Database>,
     events: &dyn EventStore,
     artifacts: &Arc<dyn ArtifactStore>,
+    state_dir: Option<&std::path::Path>,
     principal: Option<PrincipalId>,
     request: Request,
 ) -> DaemonResult<Response> {
@@ -86,6 +87,7 @@ pub fn answer_inspect_request(
             db,
             events,
             artifacts.as_ref(),
+            state_dir,
             by,
             params.approval_id,
         )?))),
@@ -153,7 +155,8 @@ pub fn instruction(
 /// `approval.inspect`: one of `by`'s questions, as the snapshot shows it, and
 /// what its call sends whole, read from the artifact it is stored in when it
 /// was not recorded inline, up to [`ApprovalSends::MAX_BYTES`], the rest
-/// counted. Answered for the daemon and for `oath approval show` in process
+/// counted, and what a patch would change, over the folder the agent that asks works in, a child's
+/// kept under `state_dir`. Answered for the daemon and for `oath approval show` in process
 /// alike. A question of another principal's is answered as one the host does
 /// not hold, so the answer says nothing of it.
 ///
@@ -165,6 +168,7 @@ pub fn approval(
     db: &Database,
     events: &dyn EventStore,
     artifacts: &dyn ArtifactStore,
+    state_dir: Option<&std::path::Path>,
     by: PrincipalId,
     approval_id: oath_core::ids::ApprovalRequestId,
 ) -> DaemonResult<oath_protocol::command::ApprovalInspectResult> {
@@ -187,11 +191,68 @@ pub fn approval(
             Some(sends(&artifacts.get(*artifact_id)?, Some(*artifact_id)))
         }
     };
+    let tool = match request.operation_id {
+        Some(operation) => crate::snapshot::requested_call(db, events, operation)?,
+        None => None,
+    };
+    let sends = sends.map(|sends| ApprovalSends {
+        tool: tool.map(|requested| requested.tool_name),
+        ..sends
+    });
+    let pending = request.status == oath_core::capability::ApprovalStatus::Pending;
+    let change = change(db, artifacts, state_dir, &request)?;
     Ok(oath_protocol::command::ApprovalInspectResult {
-        pending: request.status == oath_core::capability::ApprovalStatus::Pending,
+        pending,
         approval: shown,
         sends,
+        change,
     })
+}
+
+/// What the call `request` stalls would change of a file, as it was recorded with the question, its
+/// difference read from `artifacts`.
+fn change(
+    db: &Database,
+    artifacts: &dyn ArtifactStore,
+    state_dir: Option<&std::path::Path>,
+    request: &oath_core::capability::ApprovalRequest,
+) -> DaemonResult<Option<ApprovalChange>> {
+    let Some(asked) = request.change.as_deref() else {
+        return Ok(None);
+    };
+    let diff = match asked.diff_artifact_id {
+        Some(id) => sends(&artifacts.get(id)?, None),
+        None => sends(b"", None),
+    };
+    // A child's folder is a copy of its own, which its person's is changed from later or never.
+    let reader = db.reader()?;
+    let agent = oath_store::repository::agent::get_agent(&reader, request.requesting_agent_id)?;
+    let workspace = match agent.and_then(|agent| agent.workspace_id) {
+        Some(id) => oath_store::repository::workspace::get(&reader, id)?,
+        None => None,
+    };
+    let copy = (workspace.filter(|workspace| !workspace.is_root())).map(|workspace| {
+        state_dir.map_or_else(
+            || workspace.id.to_string(),
+            |state| {
+                let at = oath_execution::isolation::workspace_directory(state, &workspace);
+                at.to_string_lossy().into_owned()
+            },
+        )
+    });
+    Ok(Some(ApprovalChange {
+        path: asked.path.clone(),
+        named: asked.named.clone(),
+        copy,
+        moved_to: asked.moved_to.clone(),
+        creates: asked.creates,
+        deletes: asked.deletes,
+        secret: asked.secret,
+        unkept: asked.unkept,
+        refused: asked.refused.clone(),
+        diff: diff.text,
+        omitted: diff.omitted,
+    }))
 }
 
 /// `bytes`, a call's arguments, as an answer carries them: the first
@@ -209,6 +270,7 @@ fn sends(bytes: &[u8], artifact_id: Option<oath_core::ids::ArtifactId>) -> Appro
         size: bytes.len() as u64,
         omitted: (bytes.len() - end) as u64,
         artifact_id,
+        tool: None,
     }
 }
 

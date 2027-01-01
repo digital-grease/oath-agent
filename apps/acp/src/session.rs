@@ -115,12 +115,14 @@ pub(crate) struct Session {
     pub(crate) forms: bool,
     /// The agent's questions put to its person as a form, each by the editor's request.
     pub(crate) person_asked: HashMap<PersonQuestionId, Option<i64>>,
+    /// What it has used, as far as its editor shows it.
+    pub(crate) spent: Spent,
     /// Those answered or withdrawn while it was open here, which are put to nobody again.
     pub(crate) questions_over: HashSet<PersonQuestionId>,
     /// The form that asks whether a page of the browser's is its person's, while it stands.
     pub(crate) door: Option<i64>,
     /// The tool calls the editor has been shown.
-    calls: HashSet<OperationId>,
+    calls: HashMap<OperationId, ShownCall>,
     /// The text streamed for each of the root's calls not yet complete.
     streamed: HashMap<InvocationId, String>,
     /// The root's calls that completed, whose late text is dropped.
@@ -212,10 +214,21 @@ const PROGRAM_LINES: usize = 60;
 pub(crate) struct Displayed {
     /// The content, in the order displayed.
     content: Vec<ToolCallContent>,
-    /// The image bytes shown inline, or set aside for an image being
+    /// The bytes shown whole, or set aside for what is being
     /// fetched, against [`translate::MAX_IMAGE_BYTES_PER_CALL`].
     inline: u64,
+    /// How much was sent of them as the call ran, each time all of them, against [`MOST_SENT_AGAIN`].
+    sent: u64,
 }
+
+/// The most of a history's own files, pictures and long results that an editor is given back as it loads it,
+/// in bytes. **Provisional**: what it may be given in a prompt, a few times over.
+pub(crate) const MOST_GIVEN: u64 = 64 * 1024 * 1024;
+
+/// The most sent of one call's displays as it runs, in bytes: each is sent with every one before it, as the
+/// protocol has a call's content replaced whole. Past it they are shown once the call has ended.
+/// **Provisional**.
+const MOST_SENT_AGAIN: u64 = 32 * 1024 * 1024;
 
 /// An attach's replay, as it arrives.
 #[derive(Debug)]
@@ -553,6 +566,135 @@ impl AskedSignIn {
     }
 }
 
+/// A tool call as the editor was shown it, by which a question of it is told as the same call.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ShownCall {
+    /// What it does, in words; empty for one shown only by a question of it.
+    pub(crate) title: String,
+    /// What kind of thing it does.
+    pub(crate) kind: ToolKind,
+    /// The files it concerns.
+    pub(crate) locations: Vec<crate::wire::ToolCallLocation>,
+    /// Whether it makes a file that was not there.
+    pub(crate) creates: bool,
+}
+
+/// What every agent of a session has used, and how full its own agent's window is: as the host last said
+/// it, at a place in the session's history, and with each call that ended after that place.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Spent {
+    now: Tally,
+    /// Where the host's own account of it was, once there is one.
+    through: Option<EventCursor>,
+    /// The last calls to end, each where it is in the history: what the host's account may come without.
+    recent: VecDeque<(EventCursor, Tally)>,
+    /// What its editor was last told.
+    told: Option<(u64, u64, Option<u64>)>,
+}
+
+/// What some calls used, as an editor shows it.
+#[derive(Debug, Clone, Copy, Default)]
+struct Tally {
+    cost_micros: u64,
+    priced: Option<oath_core::session::Priced>,
+    /// Whether one of them may have been billed more than it told.
+    cut_short: bool,
+    /// How full the window of the session's own agent was at the last of them it made.
+    fill: Option<oath_protocol::dto::ContextFillSummary>,
+}
+
+impl Tally {
+    fn and(self, later: Self) -> Self {
+        Self {
+            cost_micros: self.cost_micros + later.cost_micros,
+            priced: match (self.priced, later.priced) {
+                (Some(one), Some(more)) => Some(one.and(more)),
+                (one, more) => one.or(more),
+            },
+            cut_short: self.cut_short || later.cut_short,
+            fill: later.fill.or(self.fill),
+        }
+    }
+}
+
+impl Spent {
+    /// Take it as `snapshot` has it, unless what is known is later; the turns an undo left behind among it.
+    pub(crate) fn take(&mut self, snapshot: &oath_protocol::dto::SessionSnapshot) {
+        if (self.through).is_some_and(|known| snapshot.cursor.is_before(known)) {
+            return;
+        }
+        let mut usage = snapshot.usage;
+        if let Some(before) = &snapshot.usage_before {
+            usage.add(before);
+        }
+        let told = Tally {
+            cost_micros: usage.cost_micros.unwrap_or(0),
+            priced: usage.priced.map(Into::into),
+            cut_short: usage.cut_short > 0,
+            fill: snapshot.context,
+        };
+        self.through = Some(snapshot.cursor);
+        self.now = (self.recent.iter())
+            .filter(|(at, _)| snapshot.cursor.is_before(*at))
+            .fold(told, |so_far, (_, call)| so_far.and(*call));
+    }
+
+    /// With a call that ended, `body`, at `at`, the session's own agent's where `own`.
+    fn with(&mut self, at: EventCursor, body: &bodies::Invocation, own: bool) {
+        let Some(usage) = &body.usage else { return };
+        let used = usage.input_tokens + usage.output_tokens > 0;
+        let call = Tally {
+            cost_micros: usage.cost_micros.unwrap_or(0),
+            priced: used.then(|| usage.priced.into()),
+            cut_short: body.billing == Some(oath_protocol::dto::Billing::AtMost),
+            fill: body.context.filter(|_| own),
+        };
+        remember(&mut self.recent, (at, call));
+        // One before the host's own account is in it.
+        if (self.through).is_some_and(|through| through.is_before(at)) {
+            self.now = self.now.and(call);
+        }
+    }
+
+    /// It as an editor shows it, where that is not what it was last told; none before its agent's first
+    /// call. A cost is said only where it is the whole, every price known and every call told to its end,
+    /// since less would be taken for it.
+    pub(crate) fn update(&mut self) -> Option<SessionUpdate> {
+        let Tally {
+            cost_micros,
+            priced,
+            cut_short,
+            fill,
+        } = self.now;
+        let fill = fill?;
+        let is_whole = priced == Some(oath_core::session::Priced::Priced) && !cut_short;
+        let now = (
+            fill.input_tokens,
+            fill.context_limit,
+            is_whole.then_some(cost_micros),
+        );
+        if self.told.replace(now) == Some(now) {
+            return None;
+        }
+        // Dollars and what is left of one apart, each of which a double holds exactly.
+        let part = |of: u64| f64::from(u32::try_from(of).unwrap_or(u32::MAX));
+        let amount = part(cost_micros / 1_000_000) + part(cost_micros % 1_000_000) / 1e6;
+        Some(SessionUpdate::UsageUpdate {
+            used: fill.input_tokens,
+            size: fill.context_limit,
+            cost: is_whole.then_some(crate::wire::Cost {
+                amount,
+                currency: "USD",
+            }),
+        })
+    }
+
+    /// Say it again, to an editor that shows the session anew.
+    pub(crate) fn say_again(&mut self) {
+        self.told = None;
+    }
+}
+
 /// A question, as the host describes it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Question {
@@ -571,6 +713,8 @@ pub(crate) struct Question {
     /// Whether the built-in taint rule asked it: its task read private
     /// data, and it is answered once, for its task, or no.
     pub(crate) tainted: bool,
+    /// What each answer the host takes reaches.
+    pub(crate) reach: Vec<oath_protocol::dto::ApprovalReach>,
 }
 
 impl Question {
@@ -614,6 +758,7 @@ impl Question {
             reason: pending.reason.clone(),
             risk: pending.risk,
             tainted: pending.taint.is_some(),
+            reach: pending.reach.clone(),
         }
     }
 }
@@ -623,6 +768,19 @@ impl Question {
 pub(crate) enum Effect {
     /// Send an update.
     Update(SessionUpdate),
+    /// A call whose arguments are in an artifact: show it once they are read.
+    Called {
+        /// It.
+        operation: OperationId,
+        /// Its tool.
+        tool: String,
+        /// Its arguments.
+        arguments: ArtifactId,
+        /// Whose it is, before its title.
+        whose: String,
+        /// How it is shown where they cannot be read.
+        otherwise: ToolCall,
+    },
     /// An operation completed: send its update once its artifacts are read
     /// for a diff.
     Completed {
@@ -632,6 +790,12 @@ pub(crate) enum Effect {
         content: Vec<ToolCallContent>,
         /// What it produced.
         artifacts: Vec<ArtifactId>,
+        /// Whether it made a file that was not there.
+        creates: bool,
+        /// What it observed whole, where it is kept apart.
+        whole: Option<ArtifactId>,
+        /// What it observed, as the model is given it.
+        raw_output: Option<Value>,
     },
     /// A message whose text is in an artifact: send it once read.
     Stored {
@@ -766,9 +930,10 @@ impl Session {
             look: false,
             forms: false,
             person_asked: HashMap::new(),
+            spent: Spent::default(),
             questions_over: HashSet::new(),
             door: None,
-            calls: HashSet::new(),
+            calls: HashMap::new(),
             streamed: HashMap::new(),
             finished: VecDeque::new(),
             cut: None,
@@ -851,8 +1016,7 @@ impl Session {
                     ),
                     kind: ToolKind::Other,
                     status: ToolCallStatus::InProgress,
-                    locations: Vec::new(),
-                    raw_input: None,
+                    ..ToolCall::default()
                 })));
             }
         }
@@ -880,6 +1044,7 @@ impl Session {
                         }
                     }),
                     content: Some(vec![ToolCallContent::text(whole.join("\n"))]),
+                    ..ToolCallUpdate::default()
                 },
             )));
         }
@@ -1053,6 +1218,7 @@ impl Session {
     /// history again from its beginning.
     pub(crate) fn show_again(&mut self) {
         self.given_back = 0;
+        self.spent.say_again();
         self.calls.clear();
         self.displays.clear();
         self.streamed.clear();
@@ -1060,9 +1226,27 @@ impl Session {
         self.last_invocation = None;
     }
 
+    /// How many bytes of a call's result may be shown whole now: as many as any where it is made, and what is
+    /// left of a history's where that is read again.
+    pub(crate) fn room_for_a_result(&self) -> usize {
+        let left = match &self.replay {
+            Some(_) => MOST_GIVEN.saturating_sub(self.given_back),
+            None => u64::MAX,
+        };
+        usize::try_from(left).unwrap_or(usize::MAX)
+    }
+
+    /// Note that `bytes` of a history were shown whole, where it is one that is read again.
+    pub(crate) fn gives_back(&mut self, bytes: u64) {
+        if self.replay.is_some() {
+            self.given_back += bytes;
+        }
+    }
+
     /// Add `content`, how one of its displays is shown, to what the tool call
     /// for `operation` shows, and answer the whole, for the update that shows
-    /// it; nothing once the call has ended or was never shown.
+    /// it; nothing once the call has ended or was never shown, nor where so much was sent of it that the
+    /// rest waits for its end.
     pub(crate) fn displayed(
         &mut self,
         operation: OperationId,
@@ -1070,7 +1254,8 @@ impl Session {
     ) -> Option<Vec<ToolCallContent>> {
         let shown = self.displays.get_mut(&operation)?;
         shown.content.extend(content);
-        Some(shown.content.clone())
+        shown.sent += shown.content.iter().map(weight).sum::<u64>();
+        (shown.sent <= MOST_SENT_AGAIN).then(|| shown.content.clone())
     }
 
     /// What the tool call for `operation` has shown of its displays, let go
@@ -1085,7 +1270,45 @@ impl Session {
     /// Whether the editor has been shown the tool call for `operation`;
     /// marks it shown either way.
     pub(crate) fn shown(&mut self, operation: OperationId) -> bool {
-        !self.calls.insert(operation)
+        let shown = self.calls.contains_key(&operation);
+        self.calls.entry(operation).or_default();
+        shown
+    }
+
+    /// The call `operation` of `tool` with `arguments`, `whose` it is before its title, as the editor is
+    /// shown it from now on.
+    pub(crate) fn describe(
+        &mut self,
+        operation: OperationId,
+        tool: &str,
+        arguments: Option<Value>,
+        whose: &str,
+    ) -> ToolCall {
+        let described = translate::describe(tool, arguments.as_ref(), &self.cwd);
+        let title = format!("{whose}{}", described.title);
+        self.calls.insert(
+            operation,
+            ShownCall {
+                title: title.clone(),
+                kind: described.kind,
+                locations: described.locations.clone(),
+                creates: described.creates,
+            },
+        );
+        ToolCall {
+            tool_call_id: operation.to_string(),
+            title,
+            name: Some(tool.to_owned()),
+            kind: described.kind,
+            status: ToolCallStatus::Pending,
+            locations: described.locations,
+            raw_input: arguments.map(translate::revealed),
+        }
+    }
+
+    /// What the editor was shown of the call `operation`, where it was shown it as it was made.
+    pub(crate) fn call(&self, operation: OperationId) -> Option<&ShownCall> {
+        (self.calls.get(&operation)).filter(|call| !call.title.is_empty())
     }
 
     /// The prompt's message was recorded at `cursor`, as `session.prompt`
@@ -1751,6 +1974,14 @@ impl Session {
                 }
             }
             PublicEvent::InferenceInvocationCompleted => {
+                // Any agent's, read again or as it is made: which of them the host's account has is its to
+                // say.
+                if let (Some(body), Some(at)) = (body::<bodies::Invocation>(frame), frame.cursor) {
+                    self.spent.with(at, &body, from_root);
+                    if live {
+                        effects.extend(self.spent.update().map(Effect::Update));
+                    }
+                }
                 if let (true, Some(body)) = (from_root, body::<bodies::Invocation>(frame)) {
                     let began = self.began(body.invocation_id);
                     remember(&mut self.finished, body.invocation_id);
@@ -1994,24 +2225,28 @@ impl Session {
                         .text
                         .as_deref()
                         .and_then(|text| serde_json::from_str::<Value>(text).ok());
-                    let described =
-                        translate::describe(&body.tool_name, arguments.as_ref(), &self.cwd);
                     // Marked shown only when shown, so a call read but not
                     // shown has no update sent for it either.
-                    if show && self.calls.insert(body.operation_id) {
-                        effects.push(Effect::Update(SessionUpdate::ToolCall(ToolCall {
-                            tool_call_id: body.operation_id.to_string(),
-                            // A call of a program's is under its name.
-                            title: format!(
-                                "{}{}",
-                                oath_protocol::program_words::whose(frame),
-                                described.title
-                            ),
-                            kind: described.kind,
-                            status: ToolCallStatus::Pending,
-                            locations: described.locations,
-                            raw_input: arguments,
-                        })));
+                    if show && !self.calls.contains_key(&body.operation_id) {
+                        // A call of a program's is under its name.
+                        let whose = oath_protocol::program_words::whose(frame);
+                        let call = self.describe(
+                            body.operation_id,
+                            &body.tool_name,
+                            arguments,
+                            &whose,
+                        );
+                        // Long arguments are kept apart, and say what it does as much as short ones.
+                        effects.push(match body.arguments.artifact_id {
+                            Some(arguments) => Effect::Called {
+                                operation: body.operation_id,
+                                tool: body.tool_name,
+                                arguments,
+                                whose: whose.to_owned(),
+                                otherwise: call,
+                            },
+                            None => Effect::Update(SessionUpdate::ToolCall(call)),
+                        });
                     }
                 }
             }
@@ -2035,14 +2270,22 @@ impl Session {
                 ) {
                     let shown = self.displays.entry(operation).or_default();
                     let room = translate::MAX_IMAGE_BYTES_PER_CALL.saturating_sub(shown.inline);
+                    // A history read again shows no more than the rest of what it may.
+                    let room = match &self.replay {
+                        Some(_) => room.min(MOST_GIVEN.saturating_sub(self.given_back)),
+                        None => room,
+                    };
                     let how = translate::display(
                         body.index,
                         &body.representations,
                         body.text.as_deref(),
                         room,
                     );
-                    if let translate::Shown::Image { size, .. } = &how {
-                        shown.inline += size;
+                    let (translate::Shown::Image { size, .. }
+                    | translate::Shown::Content { size, .. }) = &how;
+                    shown.inline += size;
+                    if self.replay.is_some() {
+                        self.given_back += size;
                     }
                     effects.push(Effect::Display {
                         tool_call_id: operation.to_string(),
@@ -2058,10 +2301,16 @@ impl Session {
                 ) {
                     let mut content = self.displays_of(operation);
                     content.extend(observed(&body.observation));
+                    let said = body.observation.text.as_deref();
                     effects.push(Effect::Completed {
                         tool_call_id: operation.to_string(),
                         content,
                         artifacts: body.artifacts,
+                        creates: self.call(operation).is_some_and(|call| call.creates),
+                        whole: body.observation.artifact_id,
+                        raw_output: said.map(|said| {
+                            serde_json::from_str(said).unwrap_or_else(|_| Value::from(said))
+                        }),
                     });
                 }
             }
@@ -2145,6 +2394,7 @@ impl Session {
                         reason: body.reason,
                         risk: body.risk,
                         tainted: body.taint.is_some(),
+                        reach: body.reach,
                     };
                     let asked = self.asked.entry(question.approval_id).or_insert(Asked {
                         question: question.clone(),
@@ -2182,7 +2432,7 @@ impl Session {
     /// call and updates are shown now.
     fn shown_operation(&self, frame: &EventFrame, show: bool) -> Option<OperationId> {
         let operation = body::<bodies::OperationRef>(frame)?.operation_id;
-        (show && self.calls.contains(&operation)).then_some(operation)
+        (show && self.calls.contains_key(&operation)).then_some(operation)
     }
 }
 
@@ -2229,6 +2479,7 @@ fn update(
         tool_call_id: operation.to_string(),
         status,
         content,
+        ..ToolCallUpdate::default()
     }))
 }
 
@@ -2249,6 +2500,25 @@ fn unknown(operation: OperationId, displayed: Vec<ToolCallContent>, why: &str) -
     )
 }
 
+/// How many bytes `content` is, near enough.
+fn weight(content: &ToolCallContent) -> u64 {
+    let of = match content {
+        ToolCallContent::Content { content } => match content {
+            ContentBlock::Text { text, .. } => text.len(),
+            ContentBlock::Image { data, .. } | ContentBlock::Audio { data, .. } => data.len(),
+            ContentBlock::Resource { resource } => {
+                let (text, blob) = (resource.text.as_ref(), resource.blob.as_ref());
+                text.map_or(0, String::len) + blob.map_or(0, String::len)
+            }
+            ContentBlock::ResourceLink { uri, name, .. } => uri.len() + name.len(),
+        },
+        ToolCallContent::Diff {
+            old_text, new_text, ..
+        } => old_text.as_ref().map_or(0, String::len) + new_text.len(),
+    };
+    of as u64
+}
+
 /// What a tool call displayed, then `last`: an ending's content, which
 /// replaces what was shown, keeps the displays shown before it.
 fn with(mut displayed: Vec<ToolCallContent>, last: ToolCallContent) -> Vec<ToolCallContent> {
@@ -2261,7 +2531,7 @@ fn observed(observation: &bodies::Content) -> Vec<ToolCallContent> {
     match observation {
         bodies::Content {
             text: Some(text), ..
-        } if !text.is_empty() => vec![ToolCallContent::text(format!("```\n{text}\n```"))],
+        } if !text.is_empty() => vec![ToolCallContent::text(translate::fenced(text))],
         bodies::Content {
             artifact_id: Some(artifact),
             preview,
@@ -2470,6 +2740,24 @@ mod bodies {
         /// Whether the next call goes on with its answer.
         #[serde(default)]
         pub(super) goes_on: Option<bool>,
+        #[serde(default)]
+        pub(super) usage: Option<Used>,
+        /// What is known of what it was billed.
+        #[serde(default)]
+        pub(super) billing: Option<oath_protocol::dto::Billing>,
+        /// How full its window was.
+        #[serde(default)]
+        pub(super) context: Option<oath_protocol::dto::ContextFillSummary>,
+    }
+
+    /// What a call used, as far as an editor shows it.
+    #[derive(Debug, Deserialize)]
+    pub(super) struct Used {
+        pub(super) input_tokens: u64,
+        pub(super) output_tokens: u64,
+        #[serde(default)]
+        pub(super) cost_micros: Option<u64>,
+        pub(super) priced: oath_protocol::dto::Priced,
     }
 
     #[derive(Debug, Deserialize)]
@@ -2528,6 +2816,9 @@ mod bodies {
         /// The taint it is asked for.
         #[serde(default)]
         pub(super) taint: Option<String>,
+        /// What each answer the host takes reaches.
+        #[serde(default)]
+        pub(super) reach: Vec<oath_protocol::dto::ApprovalReach>,
     }
 
     #[derive(Debug, Deserialize)]
@@ -2543,8 +2834,7 @@ pub(crate) fn sign_in_call(ask: &SignInAsk) -> SessionUpdate {
         title: format!("Sign in to {}", ask.name()),
         kind: ToolKind::Other,
         status: ToolCallStatus::Pending,
-        locations: Vec::new(),
-        raw_input: None,
+        ..ToolCall::default()
     })
 }
 
@@ -2555,8 +2845,7 @@ pub(crate) fn shown_call(id: &str, title: String) -> SessionUpdate {
         title,
         kind: ToolKind::Other,
         status: ToolCallStatus::Pending,
-        locations: Vec::new(),
-        raw_input: None,
+        ..ToolCall::default()
     })
 }
 
@@ -2568,8 +2857,7 @@ pub(crate) fn question_call(question: &Question) -> SessionUpdate {
         title: format!("{} on {}", question.capability, question.resource),
         kind: ToolKind::Other,
         status: ToolCallStatus::Pending,
-        locations: Vec::new(),
-        raw_input: None,
+        ..ToolCall::default()
     })
 }
 
@@ -2602,6 +2890,173 @@ mod tests {
         let mut session = Session::new(SessionId::generate(), PathBuf::from("/p"));
         session.root = Some(root);
         (session, root)
+    }
+
+    // A call is asked about and ended as it was shown: under its own words, with its tool's name; and what it
+    // observed is given as its agent was given it, and whole where that is kept apart.
+    #[test]
+    fn a_call_is_known_as_it_was_shown_and_its_observation_given_whole() {
+        let (mut session, root) = session();
+        let operation = OperationId::generate();
+        let arguments =
+            json!({ "path": "new.txt", "operations": [{ "op": "CREATE_FILE", "content": "x" }] });
+        let asked = session.observe(&frame(
+            PublicEvent::ToolCallRequested,
+            Some(1),
+            Some(root),
+            json!({ "operation_id": operation, "tool_name": "patch",
+                    "arguments": { "text": arguments.to_string() } }),
+        ));
+        let [Effect::Update(SessionUpdate::ToolCall(call))] = asked.as_slice() else {
+            panic!("{asked:?}")
+        };
+        assert_eq!(call.name.as_deref(), Some("patch"));
+        assert_eq!(call.raw_input.as_ref(), Some(&arguments));
+        let known = session.call(operation).unwrap();
+        assert!(known.creates && known.title == call.title, "{known:?}");
+        let whole = ArtifactId::generate();
+        let ended = session.observe(&frame(
+            PublicEvent::OperationCompleted,
+            Some(2),
+            Some(root),
+            json!({ "operation_id": operation,
+                    "observation": { "artifact_id": whole, "preview": "the start" } }),
+        ));
+        let [
+            Effect::Completed {
+                creates: true,
+                whole: Some(kept),
+                raw_output: None,
+                content,
+                ..
+            },
+        ] = ended.as_slice()
+        else {
+            panic!("{ended:?}")
+        };
+        assert_eq!(*kept, whole);
+        assert_eq!(content.len(), 1);
+        // One shown only by a question of it is known by nothing.
+        let other = OperationId::generate();
+        assert!(!session.shown(other) && session.shown(other));
+        assert!(session.call(other).is_none());
+    }
+
+    /// A snapshot that says `cost` was spent over the calls before `at`, and `before` ahead of an undo.
+    fn accounted(at: u64, cost: u64, before: Option<u64>) -> oath_protocol::dto::SessionSnapshot {
+        let usage = |cost: u64| oath_protocol::dto::UsageSummary {
+            input_tokens: 10,
+            cost_micros: Some(cost),
+            invocations: 1,
+            priced: Some(oath_protocol::dto::Priced::Priced),
+            ..Default::default()
+        };
+        let mut snapshot: oath_protocol::dto::SessionSnapshot = serde_json::from_value(json!({
+            "session": { "session_id": SessionId::generate(),
+                         "principal_id": oath_core::principal::LOCAL_USER, "status": "ACTIVE",
+                         "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z" },
+            "agents": [], "active_tasks": [], "pending_approvals": [],
+            "usage": oath_protocol::dto::UsageSummary::default(),
+            "cursor": EventCursor::BEGINNING, "taken_at": "2026-01-01T00:00:00Z",
+        }))
+        .unwrap();
+        snapshot.cursor = EventCursor::from_global_seq(GlobalSeq::new(at));
+        snapshot.usage = usage(cost);
+        snapshot.usage_before = before.map(usage);
+        snapshot.context = Some(oath_protocol::dto::ContextFillSummary {
+            input_tokens: 10,
+            context_limit: 1000,
+        });
+        snapshot
+    }
+
+    fn spending(used: u64, cost: Option<u64>, priced: &str) -> bodies::Invocation {
+        serde_json::from_value(json!({
+            "invocation_id": InvocationId::generate(),
+            "usage": { "input_tokens": used, "output_tokens": 1, "cost_micros": cost, "priced": priced },
+            "context": { "input_tokens": used, "context_limit": 1000 },
+        }))
+        .unwrap()
+    }
+
+    fn told(spent: &mut Spent) -> Option<(u64, Option<f64>)> {
+        let one = serde_json::to_value(spent.update()?).unwrap();
+        assert_eq!(one["sessionUpdate"], "usage_update");
+        Some((
+            one["used"].as_u64().unwrap(),
+            one["cost"]["amount"].as_f64(),
+        ))
+    }
+
+    // An editor is told how full its agent's window is, and what the session cost with every agent's calls in
+    // it: a cost only while it is the whole, every price known and no call cut short, and nothing it was told
+    // already.
+    #[test]
+    fn what_a_session_used_is_told_as_it_changes_and_a_cost_only_where_it_is_the_whole() {
+        let at = |seq: u64| EventCursor::from_global_seq(GlobalSeq::new(seq));
+        let mut spent = Spent::default();
+        assert_eq!(told(&mut spent), None, "before its agent's first call");
+        spent.take(&accounted(1, 1_500_000, None));
+        assert_eq!(told(&mut spent), Some((10, Some(1.5))));
+        assert_eq!(told(&mut spent), None, "said already");
+        // A child's fills its own window and costs the session.
+        spent.with(at(2), &spending(900, Some(250_000), "PRICED"), false);
+        assert_eq!(told(&mut spent), Some((10, Some(1.75))));
+        let mut unpriced = spent.clone();
+        unpriced.with(at(3), &spending(200, None, "UNPRICED"), true);
+        assert_eq!(
+            told(&mut unpriced),
+            Some((200, None)),
+            "less than the whole"
+        );
+        let mut cut = spending(0, None, "UNPRICED");
+        cut.usage.as_mut().unwrap().output_tokens = 0;
+        cut.context = None;
+        cut.billing = Some(oath_protocol::dto::Billing::AtMost);
+        spent.with(at(3), &cut, true);
+        assert_eq!(told(&mut spent), Some((10, None)), "it may have cost more");
+    }
+
+    // Each call is counted once, whichever of its end and the host's own account comes first, and the cost of
+    // the turns an undo left behind stays.
+    #[test]
+    fn a_call_is_counted_once_whichever_way_it_is_heard_of_first() {
+        let at = |seq: u64| EventCursor::from_global_seq(GlobalSeq::new(seq));
+        let call = || spending(100, Some(1_000_000), "PRICED");
+        let mut spent = Spent::default();
+        // A history read again ahead of the account of it, one call of it later than that.
+        spent.with(at(3), &call(), true);
+        spent.with(at(8), &call(), true);
+        spent.take(&accounted(5, 1_000_000, None));
+        assert_eq!(told(&mut spent), Some((100, Some(2.0))));
+        // An account that was overtaken while it came, and one older than what is known.
+        spent.with(at(11), &call(), true);
+        spent.take(&accounted(9, 2_000_000, None));
+        assert_eq!(told(&mut spent), Some((100, Some(3.0))));
+        spent.take(&accounted(4, 1_000_000, None));
+        assert_eq!(told(&mut spent), None);
+        // One that has a call whose end is heard of after it.
+        spent.take(&accounted(20, 4_000_000, Some(5_000_000)));
+        assert_eq!(told(&mut spent), Some((10, Some(9.0))));
+        spent.with(at(19), &call(), true);
+        assert_eq!(told(&mut spent), None);
+        spent.say_again();
+        assert_eq!(told(&mut spent), Some((10, Some(9.0))));
+    }
+
+    // A call's displays are sent again with each that follows, and not without end: past a bound the rest are
+    // shown as it ends, every one of them.
+    #[test]
+    fn a_calls_displays_are_sent_again_only_so_far_and_all_shown_as_it_ends() {
+        let (mut session, _) = session();
+        let operation = OperationId::generate();
+        session.displays.entry(operation).or_default();
+        let large = || vec![ToolCallContent::text("x".repeat(4 * 1024 * 1024))];
+        let sent = (0..12)
+            .filter(|_| session.displayed(operation, large()).is_some())
+            .count();
+        assert_eq!(sent, 3, "4, 8 and 12 MiB, and not 16 more");
+        assert_eq!(session.displays_of(operation).len(), 12);
     }
 
     // Each agent program's task is a tool call of its own in the editor, under the
