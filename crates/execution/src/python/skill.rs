@@ -129,6 +129,8 @@ async fn serve(
             arguments: invocation.arguments.clone(),
         })
         .await?;
+    // What the skill prints goes to its runner's standard error, its channel being the host's.
+    handler.prints(runner.control.printing());
     let deadline = tokio::time::Instant::now() + timeout;
     let mut host_calls = 0;
     let ended = |kind: FailureKind, host_calls: u32| Invoked {

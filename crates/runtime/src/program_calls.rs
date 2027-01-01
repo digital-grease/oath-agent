@@ -1186,6 +1186,7 @@ impl Inner {
             last,
             marked: false,
             failure: None,
+            printed: crate::printing::Printed::default(),
         };
         let mut outcome = if prepared.works_a_browser() {
             let mut calls = InnerCalls {
@@ -1208,17 +1209,16 @@ impl Inner {
                 inner: self,
                 mark: &mut mark,
             };
+            let printed = calls.mark.printed.clone();
             // Boxed: what the skill calls comes back through here.
-            Box::pin(
-                parts
-                    .catalog
-                    .execute_skill(prepared, &mut calls, Some(stop)),
-            )
-            .await
+            let running = (parts.catalog).execute_skill(prepared, &mut calls, Some(stop));
+            Box::pin(parts.ledger().printing(operation_id, &printed, running)).await
         } else {
+            let printed = mark.printed.clone();
+            let running = (parts.catalog).execute_until(prepared, Some(stop), &mut mark);
             parts
-                .catalog
-                .execute_until(prepared, Some(stop), &mut mark)
+                .ledger()
+                .printing(operation_id, &printed, running)
                 .await
         };
         last = mark.last;
@@ -1667,9 +1667,15 @@ struct Mark<'a> {
     marked: bool,
     /// Why the ledger would not take the mark, if it would not.
     failure: Option<RuntimeError>,
+    /// What it prints, where it is a command.
+    printed: crate::printing::Printed,
 }
 
 impl oath_execution::DispatchMark for Mark<'_> {
+    fn printing(&mut self, printing: oath_execution::capability::dispatch::Printing) {
+        self.printed.is(printing);
+    }
+
     fn dispatched(
         &mut self,
         files: Vec<oath_core::event::DispatchedFile>,
@@ -1746,6 +1752,10 @@ impl oath_execution::DispatchMark for InnerCalls<'_, '_> {
 
 #[async_trait]
 impl HostCallHandler for InnerCalls<'_, '_> {
+    fn prints(&mut self, printing: oath_execution::capability::dispatch::Printing) {
+        self.mark.printed.is(printing);
+    }
+
     async fn call(
         &mut self,
         service: &str,

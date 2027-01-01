@@ -41,18 +41,19 @@ pub trait DispatchMark: Send {
     }
 }
 
-/// What a command has printed so far, its secrets' values already taken out of it.
+/// What a command, or an execution's code, has printed so far, its secrets' values already taken out of it.
 #[derive(Clone)]
 pub struct Printing(std::sync::Arc<dyn Fn(usize) -> String + Send + Sync>);
 
 impl std::fmt::Debug for Printing {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("what a command prints")
+        f.write_str("what is printed")
     }
 }
 
 impl Printing {
-    pub(crate) fn new(latest: impl Fn(usize) -> String + Send + Sync + 'static) -> Self {
+    /// What `latest` gives of it: at most about as many bytes as it is asked for, its secrets' values taken out.
+    pub fn new(latest: impl Fn(usize) -> String + Send + Sync + 'static) -> Self {
         Self(std::sync::Arc::new(latest))
     }
 
@@ -60,6 +61,14 @@ impl Printing {
     #[must_use]
     pub fn latest(&self, bytes: usize) -> String {
         (self.0)(bytes)
+    }
+}
+
+/// `tail`, the end of something longer where it is `cut`, from the start of a line where one begins there.
+pub(crate) fn from_a_line(tail: &[u8], cut: bool) -> &[u8] {
+    match tail.iter().position(|byte| *byte == b'\n') {
+        Some(line) if cut && line + 1 < tail.len() => &tail[line + 1..],
+        _ => tail,
     }
 }
 

@@ -71,15 +71,20 @@ async fn a_turn_goes_on_beside_its_command_and_hears_what_it_came_to_once() {
     let replies = vec![
         calling(&[command(slow, 1), command("echo quick", 30)]),
         calling(&[("inspect_file", json!({ "path": "notes.txt" }))]),
-        calling(&[command("echo > go", 30)]),
+        calling(&[command("echo looked", 30)]),
         wire.text("the build is running"),
         wire.text("it built"),
     ];
     let live = Live::start(wire, replies, false).await;
-    assert_eq!(
-        turn(&live, Cancellation::new()).await,
-        LoopOutcome::TurnComplete
-    );
+    // Let end only once what it came to can no longer be told beside another result.
+    let let_it_end = async {
+        while live.bodies().len() < 4 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        std::fs::write(live.folder().join("go"), "").unwrap();
+    };
+    let (outcome, ()) = tokio::join!(turn(&live, Cancellation::new()), let_it_end);
+    assert_eq!(outcome, LoopOutcome::TurnComplete);
     let bodies = live.bodies();
     assert_eq!(bodies.len(), 5);
     let first = pairs(wire, &bodies[1]);

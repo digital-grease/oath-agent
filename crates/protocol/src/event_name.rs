@@ -137,6 +137,8 @@ pub enum PublicEvent {
     /// `session.assistant_progress.recorded`; its reasoning is said once and
     /// kept nowhere.
     AgentThinkingDelta,
+    /// What a command under way printed last, as it runs. Transient, with no cursor: its result says it all.
+    OperationOutput,
     /// What a model wrote for the person as it worked, apart from its answer.
     AssistantProgressRecorded,
     /// A session was closed by a person.
@@ -350,6 +352,7 @@ impl PublicEvent {
             Self::SettingDismissed => "setting.dismissed",
             Self::AgentOutputDelta => "agent.output.delta",
             Self::AgentThinkingDelta => "agent.thinking.delta",
+            Self::OperationOutput => "operation.output",
             Self::AssistantProgressRecorded => "session.assistant_progress.recorded",
             Self::SessionClosed => "session.closed",
             Self::MemoryScopeQuestionRaised => "memory.scope_question.raised",
@@ -454,6 +457,7 @@ impl PublicEvent {
         Self::SettingDismissed,
         Self::AgentOutputDelta,
         Self::AgentThinkingDelta,
+        Self::OperationOutput,
         Self::AssistantProgressRecorded,
         Self::ProgramTaskCreated,
         Self::ProgramTaskStarted,

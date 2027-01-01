@@ -120,6 +120,8 @@ CodeCompanion.nvim, and any other ACP client, can run the same command,
 - **What waits for you.** `/waiting` lists all of it, each with how it is
   answered. A form you close is still waiting. "Not now" puts it away for this
   folder until the thing itself changes.
+- **A command as it runs.** The last it printed is in its call, each time it
+  prints more, a worker's command too; what it came to takes its place.
 - **What is only news**, a wait for a provider's limit, another model answering, a
   pause, private data read, your settings taken up, is a notice where your editor
   shows them, and a line in brackets where it does not. It is said as it happens,

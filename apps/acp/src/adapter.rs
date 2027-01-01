@@ -43,7 +43,7 @@ use crate::giving::Gift;
 use crate::options::Chosen;
 use crate::rpc::{Peer, RpcError, code};
 use crate::session::children::{Child, Place};
-use crate::session::{self, Effect, Looks, Prompt, Question, Replay, Session, Step};
+use crate::session::{self, Effect, Looks, Prints, Prompt, Question, Replay, Session, Step};
 use crate::translate;
 use crate::waiting::{Answered, PutOff, Said, Shows, Waits};
 use crate::wire::{
@@ -2580,6 +2580,33 @@ impl Adapter {
                     )
                     .await;
                 }
+            }
+            Effect::Prints { operation, rest } => {
+                let me = Weak::clone(&self.me);
+                tokio::spawn(async move {
+                    let mut rest = rest;
+                    loop {
+                        tokio::time::sleep(rest).await;
+                        let Some(me) = me.upgrade() else { return };
+                        let now = std::time::Instant::now();
+                        let prints = (me.state().at(place)).map_or(Prints::Nothing, |session| {
+                            session.prints(operation, now, true)
+                        });
+                        match prints {
+                            Prints::After(longer) => rest = longer,
+                            Prints::Nothing => return,
+                            Prints::Now(content) => {
+                                let update = ToolCallUpdate {
+                                    tool_call_id: operation.to_string(),
+                                    content: Some(content),
+                                    ..ToolCallUpdate::default()
+                                };
+                                let update = SessionUpdate::ToolCallUpdate(update);
+                                return me.update(place, update).await;
+                            }
+                        }
+                    }
+                });
             }
             Effect::Present(question) => self.present(client, place, question).await,
             Effect::PresentSignIn(ask) => self.present_sign_in(client, place, ask).await,

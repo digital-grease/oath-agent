@@ -942,6 +942,10 @@ impl Gate<'_> {
 
 #[async_trait::async_trait]
 impl HostCallHandler for Gate<'_> {
+    fn prints(&mut self, printing: oath_execution::capability::dispatch::Printing) {
+        self.inner.prints(printing);
+    }
+
     async fn call(
         &mut self,
         service: &str,

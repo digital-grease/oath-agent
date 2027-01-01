@@ -58,6 +58,12 @@ def wrong():
 def broken():
     raise RuntimeError("the audit could not run")
 
+def slow():
+    import time
+    print("halfway", flush=True)
+    time.sleep(2)
+    return {"lines": 2}
+
 def probe(path):
     """What the skill's own sandbox lets its code do directly, outside oath."""
     import os, socket
@@ -111,7 +117,7 @@ fn skill(dir: &Path) {
             ),
             export("note_beyond", "note", &["filesystem.read"]),
             export("wrong", "wrong", &[]),
-            export("broken", "broken", &[]),
+            export("broken", "broken", &[]) + &export("slow", "slow", &[]),
             export(
                 "probe",
                 "probe",
@@ -665,6 +671,25 @@ async fn an_invocation_is_checked_both_ways_and_its_failure_typed() {
         .pop()
         .unwrap();
     assert!(!ok, "{said}");
+}
+
+// What a skill prints is told to whoever watches as it runs, and is in nothing its model is given.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_skill_prints_is_told_as_it_runs_and_not_to_its_model() {
+    let lab = Lab::new();
+    let mut watching = lab.writer.subscribe_transient();
+    let mut turns = Vec::from(select_and_call("skill.release_audit.slow", json!({})));
+    turns.push(text("done"));
+    let session_id = lab.run(&turns, CALLER).await;
+    let (ok, said) = (lab.observed(session_id, "skill.release_audit.slow").pop()).unwrap();
+    assert!(ok && !said.contains("halfway"), "{said}");
+    let mut told = Vec::new();
+    while let Ok(event) = watching.try_recv() {
+        if let oath_core::event::TransientEvent::OperationOutput(output) = &*event {
+            told.push(output.text.trim().to_owned());
+        }
+    }
+    assert_eq!(told, ["halfway"]);
 }
 
 // A failed invocation's traceback, stored and named to the model and the

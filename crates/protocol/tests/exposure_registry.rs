@@ -36,6 +36,7 @@ use oath_protocol::event_name::{PublicEvent, WITHHELD, public_name};
 const TRANSIENT: &[PublicEvent] = &[
     PublicEvent::AgentOutputDelta,
     PublicEvent::AgentThinkingDelta,
+    PublicEvent::OperationOutput,
     PublicEvent::DaemonStopping,
     PublicEvent::SessionCaughtUp,
     PublicEvent::EvalDraftsWaiting,

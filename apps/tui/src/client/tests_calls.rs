@@ -318,3 +318,49 @@ fn a_calls_line_names_what_it_acted_on_apart_from_its_verb() {
     );
     let _ = at;
 }
+
+// A command that runs shows the last lines it printed beneath it, folded or not, in place of those before; its end takes them
+// away and folds it to its line, what it came to being all of them.
+#[test]
+fn a_running_command_shows_the_last_it_printed_until_it_ends() {
+    let mut state = client((100, 24), 0);
+    ran(&mut state, "op-1", &["cargo", "test"]);
+    let prints = |state: &mut super::state::ClientState, text: &str| {
+        said(
+            state,
+            PublicEvent::OperationOutput,
+            serde_json::json!({ "operation_id": "op-1", "text": text }),
+        );
+    };
+    let shows = |state: &super::state::ClientState, line: &str| {
+        screen(state)
+            .iter()
+            .any(|row| row.trim_end().ends_with(line))
+    };
+    prints(&mut state, "one\ntwo\nthree\nfour\nfive\nsix");
+    assert!(shows(&state, "six") && shows(&state, "two"));
+    assert!(
+        !shows(&state, "one"),
+        "the last of them alone: {:?}",
+        screen(&state)
+    );
+    prints(&mut state, "seven");
+    assert!(shows(&state, "seven") && !shows(&state, "six"));
+    // One that this client never showed is nobody's here.
+    said(
+        &mut state,
+        PublicEvent::OperationOutput,
+        serde_json::json!({ "operation_id": "op-2", "text": "elsewhere" }),
+    );
+    assert!(!shows(&state, "elsewhere"));
+    // One line as long as a screen takes as few rows as the rest.
+    prints(&mut state, &"x".repeat(1_500));
+    let rows = screen(&state)
+        .iter()
+        .filter(|row| row.contains("xxx"))
+        .count();
+    assert_eq!(rows, 5, "{:?}", screen(&state));
+    came_to(&mut state, "op-1", FAILED_BUILD);
+    assert!(!shows(&state, "seven"), "{:?}", screen(&state));
+    assert_eq!(calls(&state), 1);
+}

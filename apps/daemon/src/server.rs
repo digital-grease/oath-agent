@@ -3964,7 +3964,7 @@ async fn send_delta(
                 cursor: None,
                 event,
                 session_id: Some(delta.session_id()),
-                turn_id: Some(delta.turn_id()),
+                turn_id: delta.turn_id(),
                 agent_id: Some(delta.agent_id()),
                 recorded_at: None,
                 data,

@@ -4,11 +4,11 @@
 //! and nothing that decides anything reads one. Its name is a live-bus
 //! label, not a durable identifier, and what it says is always said again
 //! durably when its work completes: a model's text by the invocation's
-//! completion and the message it produced.
+//! completion and the message it produced, and a command's output by its result.
 
 use serde::{Deserialize, Serialize};
 
-use crate::ids::{AgentId, InvocationId, SessionId, TurnId};
+use crate::ids::{AgentId, InvocationId, OperationId, SessionId, TurnId};
 
 /// A transient event.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -18,6 +18,8 @@ pub enum TransientEvent {
     ModelTextDelta(ModelTextDelta),
     /// What a model said beside its answer as it worked, as it arrives.
     ModelThinkingDelta(ModelThinkingDelta),
+    /// What a command, or an execution's code, printed last as it runs.
+    OperationOutput(OperationOutput),
 }
 
 impl TransientEvent {
@@ -27,15 +29,17 @@ impl TransientEvent {
         match self {
             Self::ModelTextDelta(delta) => delta.session_id,
             Self::ModelThinkingDelta(delta) => delta.session_id,
+            Self::OperationOutput(output) => output.session_id,
         }
     }
 
-    /// The turn it belongs to.
+    /// The turn it belongs to, where it is a turn's.
     #[must_use]
-    pub const fn turn_id(&self) -> TurnId {
+    pub const fn turn_id(&self) -> Option<TurnId> {
         match self {
-            Self::ModelTextDelta(delta) => delta.turn_id,
-            Self::ModelThinkingDelta(delta) => delta.turn_id,
+            Self::ModelTextDelta(delta) => Some(delta.turn_id),
+            Self::ModelThinkingDelta(delta) => Some(delta.turn_id),
+            Self::OperationOutput(output) => output.turn_id,
         }
     }
 
@@ -45,6 +49,7 @@ impl TransientEvent {
         match self {
             Self::ModelTextDelta(delta) => delta.agent_id,
             Self::ModelThinkingDelta(delta) => delta.agent_id,
+            Self::OperationOutput(output) => output.agent_id,
         }
     }
 }
@@ -87,6 +92,25 @@ pub struct ModelThinkingDelta {
     /// Which of the two it is.
     pub said: Thinking,
     /// The text, as the provider sent it.
+    pub text: String,
+}
+
+/// The last of what a command, or an execution's code, has printed as it runs (`OperationOutput`).
+///
+/// The whole of what is told of it at once, in place of what was told before: a reader that missed some is no worse
+/// off with the next. Its secrets' values are taken out of it as they are of its result, which says it all once
+/// it ends.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OperationOutput {
+    /// The session.
+    pub session_id: SessionId,
+    /// The turn, where it is a turn's: an agent program's command is none's.
+    pub turn_id: Option<TurnId>,
+    /// The agent whose command it is, or that gave the program its task.
+    pub agent_id: AgentId,
+    /// The command.
+    pub operation_id: OperationId,
+    /// What it printed last, from the start of a line where one begins there.
     pub text: String,
 }
 

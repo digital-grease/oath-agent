@@ -81,6 +81,32 @@ pub(crate) struct CallLedger<'a> {
 }
 
 impl CallLedger<'_> {
+    /// `work`, which `operation_id` is, what it prints told to whoever watches as it does.
+    ///
+    /// Apart from the stack, since a call may be made within another's: code in a browser's steps in a
+    /// turn is as deep as a thread's holds.
+    pub(crate) fn printing<'w, T: Send + 'w>(
+        &'w self,
+        operation_id: OperationId,
+        printed: &'w crate::printing::Printed,
+        work: impl Future<Output = T> + Send + 'w,
+    ) -> std::pin::Pin<Box<dyn Future<Output = T> + Send + 'w>> {
+        let work = Box::pin(work);
+        let tell = move |text| {
+            self.writer
+                .publish_transient(oath_core::event::TransientEvent::OperationOutput(
+                    oath_core::event::OperationOutput {
+                        session_id: self.of.session_id,
+                        turn_id: self.of.turn_id,
+                        agent_id: self.of.agent_id,
+                        operation_id,
+                        text,
+                    },
+                ));
+        };
+        Box::pin(printed.told(tell, work))
+    }
+
     /// A call as asked for: an operation, `REQUESTED`, with `recorded` as its
     /// arguments, screened first where its words go off this host, and `place`
     /// which of its answer's calls it is, where a model made it. Returns the

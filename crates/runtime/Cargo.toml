@@ -89,6 +89,8 @@ rusqlite = { workspace = true }
 # provider's failure told as the certificate's.
 rcgen = { workspace = true }
 rustls = { workspace = true }
+# Time of its own, for what is told at intervals.
+tokio = { workspace = true, features = ["test-util"] }
 tokio-rustls = { workspace = true }
 # A provider that keeps connections, for a turn whose calls are made over one.
 tokio-tungstenite = { workspace = true }

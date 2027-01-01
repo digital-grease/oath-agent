@@ -701,6 +701,34 @@ async fn a_programs_commands_run_in_its_view_and_reach_what_it_started() {
     );
 }
 
+// What its command prints is told to whoever watches as it runs, of its call and of no turn.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_programs_command_prints_is_told_as_it_runs() {
+    let lab = Lab::new().await;
+    let at_work = lab.given(EpistemicRole::Implementer, |_| {}).await;
+    let program = at_work.open().await;
+    let mut watching = lab.writer.subscribe_transient();
+    let (said, failed) = use_tool(
+        &program,
+        "run",
+        json!({"command": "echo first; sleep 2; echo second"}),
+    )
+    .await;
+    assert!(!failed && said.contains("second"), "{said}");
+    let told = watching.try_recv().unwrap();
+    let oath_core::event::TransientEvent::OperationOutput(told) = &*told else {
+        panic!("{told:?}")
+    };
+    assert_eq!(told.text.trim(), "first");
+    assert_eq!((told.turn_id, told.session_id), (None, lab.session_id));
+    assert_eq!(told.agent_id, at_work.task.requested_by_agent_id);
+    let asked = (lab.events().iter()).find_map(|event| match &event.payload {
+        DomainEvent::ToolCallRequested(call) if call.tool_name == "exec" => Some(call.operation_id),
+        _ => None,
+    });
+    assert_eq!(Some(told.operation_id), asked);
+}
+
 // It is offered what its role and its person let it do, and nothing besides:
 // asked for anyway, it is told so and nothing is recorded.
 #[tokio::test(flavor = "multi_thread")]

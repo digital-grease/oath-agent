@@ -144,7 +144,7 @@ fn in_order(body: &Value, words: &[&str]) {
 // answers is a message; and the words stay where they were for the rest of the turn.
 #[tokio::test]
 async fn words_said_as_a_command_runs_are_heard_at_once_and_stay_where_they_were() {
-    let mut answer = calling(&[shell("echo > go")]);
+    let mut answer = calling(&[shell("echo looked")]);
     answer["output"].as_array_mut().unwrap().insert(
         0,
         json!({ "type": "message", "id": "m", "role": "assistant", "status": "completed",
@@ -168,6 +168,9 @@ async fn words_said_as_a_command_runs_are_heard_at_once_and_stay_where_they_were
             room.say("which build tool is it?").await,
             Said::ToTurn { waits: false, .. }
         ));
+        // Let end only once what it came to can no longer be told beside another result.
+        room.asked(3).await;
+        std::fs::write(room.live.folder().join("go"), "").unwrap();
     };
     let (outcome, ()) = tokio::join!(room.prompt("run the tests and publish"), speak);
     assert_eq!(outcome, LoopOutcome::TurnComplete);

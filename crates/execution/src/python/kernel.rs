@@ -38,6 +38,8 @@ use super::protocol::{
     ToKernel, WireSkipped,
 };
 use crate::background::{ChannelControl, Channelled};
+use crate::capability::dispatch::{Printing, from_a_line};
+use crate::supervisor::NEWEST_BYTES;
 use oath_core::ids::ProcessId;
 
 /// How long a kernel has to announce itself.
@@ -386,6 +388,12 @@ pub trait HostCallHandler: Send {
         let _ = begins;
     }
 
+    /// The execution is under way, and `printing` is what it prints as it does, of both its streams as it comes: for a caller
+    /// that tells it before the execution ends. By default nothing is told.
+    fn prints(&mut self, printing: Printing) {
+        drop(printing);
+    }
+
     /// Keep a display the execution made, whole and within its bounds
     /// ([`super::display`]), as it arrives, and answer with where each
     /// representation is: its media type, size and artifact. A refusal says
@@ -639,6 +647,8 @@ impl Kernel {
             failed_calls_unnamed: 0,
             late_output_dropped: None,
         };
+        let recent = Recent::default();
+        handler.prints(recent.printing());
         // This execution's displays, put together as their frames arrive
         // and each kept as it is whole.
         let mut assembly = Assembly::new(execution_id);
@@ -710,12 +720,14 @@ impl Kernel {
                     execution_id: id,
                     text,
                 } if ours(&id) => {
+                    recent.came(&text);
                     keep(&mut execution.stdout, &mut execution.stdout_total, &text);
                 }
                 FromKernel::Stderr {
                     execution_id: id,
                     text,
                 } if ours(&id) => {
+                    recent.came(&text);
                     keep(&mut execution.stderr, &mut execution.stderr_total, &text);
                 }
                 // An earlier execution's thread's, dropped and counted;
@@ -1153,6 +1165,39 @@ async fn keep_display(
 }
 
 /// Keep `text` in `kept` up to the bound, counting it all.
+/// The newest of what a running execution printed, of both its streams as it came.
+#[derive(Debug, Default, Clone)]
+struct Recent(std::sync::Arc<std::sync::Mutex<Newest>>);
+
+#[derive(Debug, Default)]
+struct Newest {
+    kept: std::collections::VecDeque<u8>,
+    /// More came than is kept.
+    cut: bool,
+}
+
+impl Recent {
+    fn came(&self, text: &str) {
+        let mut newest = (self.0.lock()).unwrap_or_else(std::sync::PoisonError::into_inner);
+        let from = text.len().saturating_sub(NEWEST_BYTES);
+        newest.kept.extend(&text.as_bytes()[from..]);
+        let over = newest.kept.len().saturating_sub(NEWEST_BYTES);
+        newest.kept.drain(..over);
+        newest.cut |= from > 0 || over > 0;
+    }
+
+    fn printing(&self) -> Printing {
+        let recent = self.clone();
+        Printing::new(move |bytes| {
+            let newest = (recent.0.lock()).unwrap_or_else(std::sync::PoisonError::into_inner);
+            let from = newest.kept.len().saturating_sub(bytes);
+            let tail: Vec<u8> = newest.kept.iter().skip(from).copied().collect();
+            let cut = newest.cut || from > 0;
+            String::from_utf8_lossy(from_a_line(&tail, cut)).into_owned()
+        })
+    }
+}
+
 fn keep(kept: &mut String, total: &mut u64, text: &str) {
     *total += text.len() as u64;
     let room = MAX_EXECUTION_OUTPUT_BYTES.saturating_sub(kept.len());
@@ -1174,4 +1219,29 @@ fn major(version: &str) -> &str {
 fn uuid_like() -> u64 {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The newest of both streams is kept as it came, within its bound, and given from the start of a line.
+    #[test]
+    fn the_newest_an_execution_printed_is_kept_within_its_bound() {
+        let recent = Recent::default();
+        let printing = recent.printing();
+        assert_eq!(printing.latest(100), "");
+        recent.came("out\n");
+        recent.came("err\n");
+        assert_eq!(printing.latest(100), "out\nerr\n");
+        assert_eq!(printing.latest(6), "err\n");
+        for line in 0..10_000 {
+            recent.came(&format!("line {line}\n"));
+        }
+        let all = printing.latest(usize::MAX);
+        assert!(all.len() <= NEWEST_BYTES && all.starts_with("line "));
+        assert!(all.ends_with("line 9999\n"));
+        recent.came(&"\u{e9}".repeat(NEWEST_BYTES));
+        assert!(printing.latest(usize::MAX).ends_with('\u{e9}'));
+    }
 }

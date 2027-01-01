@@ -362,6 +362,7 @@ pub trait Renderer: Send {
             frame.event,
             oath_protocol::event_name::PublicEvent::AgentOutputDelta
                 | oath_protocol::event_name::PublicEvent::AgentThinkingDelta
+                | oath_protocol::event_name::PublicEvent::OperationOutput
         ) {
             return;
         }

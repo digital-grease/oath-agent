@@ -855,6 +855,7 @@
         "setting.dismissed",
         "agent.output.delta",
         "agent.thinking.delta",
+        "operation.output",
         "session.assistant_progress.recorded",
         "program_task.created",
         "program_task.started",

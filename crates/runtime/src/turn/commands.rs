@@ -230,24 +230,28 @@ impl<'a> TurnRunner<'a> {
         let (command, given) =
             Command::new(operation_id, call, ledger, progress.last_event, reaches_out);
         let catalog: &'a crate::tools::ToolCatalog = self.catalog;
+        let watched = self.ledger(handle, turn_id, progress);
         self.commands.run(async move {
             let Given {
                 stopped,
                 stop: end,
                 mut mark,
                 keep,
+                printed,
             } = given;
-            let mut running =
-                std::pin::pin!(catalog.execute_until(prepared, Some(stopped), &mut mark));
-            let outcome = tokio::select! {
-                biased;
-                outcome = running.as_mut() => outcome,
-                () = raised(stop) => {
-                    let _ = end.send(true);
-                    running.await
+            let runs = async {
+                let mut running =
+                    std::pin::pin!(catalog.execute_until(prepared, Some(stopped), &mut mark));
+                tokio::select! {
+                    biased;
+                    outcome = running.as_mut() => outcome,
+                    () = raised(stop) => {
+                        let _ = end.send(true);
+                        running.await
+                    }
                 }
             };
-            keep.outcome(outcome);
+            keep.outcome(watched.printing(operation_id, &printed, runs).await);
         });
         command
     }

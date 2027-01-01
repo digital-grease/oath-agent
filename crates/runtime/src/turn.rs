@@ -4600,11 +4600,12 @@ impl<'a> TurnRunner<'a> {
                     None => return Ok((true, ToolOutcome::goes_on(operation_id, call))),
                 }
             } else {
+                // A command of an agent's code, which is not let go of, is one of these.
+                let watched = self.ledger(handle, turn_id, progress);
                 let mut mark = Marker::new(self, handle, turn_id, progress, operation_id, call);
-                let outcome = self
-                    .catalog
-                    .execute_until(prepared, Some(stop), &mut mark)
-                    .await;
+                let printed = mark.printed.clone();
+                let running = (self.catalog).execute_until(prepared, Some(stop), &mut mark);
+                let outcome = watched.printing(operation_id, &printed, running).await;
                 // The ledger refused the dispatch mark, so nothing was sent and
                 // the turn cannot go on recording.
                 if let Some(stop) = mark.failure {
@@ -5246,6 +5247,7 @@ impl<'a> TurnRunner<'a> {
         // its kernel next, so it is marked dispatched now.
         let started = progress.last_event;
         self.record_dispatch(handle, turn_id, progress, operation_id, Vec::new())?;
+        let watched = self.ledger(handle, turn_id, progress);
         let mut calls = SdkCalls::new(self, handle, turn_id, progress, budget, started, None)
             .displaying(session.record.id, operation_id)
             .waiting_inside();
@@ -5253,16 +5255,16 @@ impl<'a> TurnRunner<'a> {
         // its kernels are all in use.
         in_use
             .watching_person(oath_execution::python::kernel::HostCallHandler::person_waits(&calls));
-        let ran = session
-            .kernel
-            .execute(
-                &operation_id.to_string(),
-                &request.code,
-                request.timeout(),
-                Some(stop),
-                &mut calls,
-            )
-            .await;
+        let printed = calls.printed.clone();
+        let execution = operation_id.to_string();
+        let running = session.kernel.execute(
+            &execution,
+            &request.code,
+            request.timeout(),
+            Some(stop),
+            &mut calls,
+        );
+        let ran = watched.printing(operation_id, &printed, running).await;
         // A person's restart of the kernel, asked for while the code ran:
         // read in the one step that marks the code finished, with the
         // restart's own reading of what it found, so that the two agree on
@@ -5493,6 +5495,7 @@ impl<'a> TurnRunner<'a> {
             operation_id,
             self.catalog.recovery_of(&call.name, &call.arguments),
         );
+        let watched = self.ledger(handle, turn_id, progress);
         let mut calls = SdkCalls::new(
             self,
             handle,
@@ -5502,10 +5505,9 @@ impl<'a> TurnRunner<'a> {
             started,
             Some(dispatching),
         );
-        let outcome = self
-            .catalog
-            .execute_skill(prepared, &mut calls, Some(stop))
-            .await;
+        let printed = calls.printed.clone();
+        let running = (self.catalog).execute_skill(prepared, &mut calls, Some(stop));
+        let outcome = watched.printing(operation_id, &printed, running).await;
         // The ledger refused a host call's record: the turn cannot go on.
         if let Some(stop) = calls.failure.take() {
             return Err(stop);
@@ -7589,6 +7591,8 @@ struct SdkCalls<'r, 'a> {
     /// recorded as they arrive; `None` for a skill's invocation, whose runner
     /// displays nothing, so a display it sends is refused.
     displaying: Option<(oath_core::ids::KernelId, OperationId)>,
+    /// What the code prints.
+    printed: crate::printing::Printed,
     /// How these calls wait inside their execution; `None` for a skill's
     /// invocation, whose calls never wait.
     inside: Option<Inside>,
@@ -7598,7 +7602,7 @@ struct SdkCalls<'r, 'a> {
 }
 
 impl<'r, 'a> SdkCalls<'r, 'a> {
-    const fn new(
+    fn new(
         runner: &'r TurnRunner<'a>,
         handle: &'r SessionHandle,
         turn_id: TurnId,
@@ -7622,6 +7626,7 @@ impl<'r, 'a> SdkCalls<'r, 'a> {
             completed: Vec::new(),
             joined: crate::sdk::JoinRead::new(),
             displaying: None,
+            printed: crate::printing::Printed::default(),
             inside: None,
             of_a_browser: false,
         }
@@ -7795,6 +7800,8 @@ struct Marker<'r, 'a> {
     dispatching: Dispatching,
     /// Why the turn must stop, if the mark could not be recorded.
     failure: Option<StopReason>,
+    /// What it prints, where it is a command.
+    printed: crate::printing::Printed,
 }
 
 impl<'r, 'a> Marker<'r, 'a> {
@@ -7816,11 +7823,16 @@ impl<'r, 'a> Marker<'r, 'a> {
                 runner.catalog.recovery_of(&call.name, &call.arguments),
             ),
             failure: None,
+            printed: crate::printing::Printed::default(),
         }
     }
 }
 
 impl oath_execution::DispatchMark for Marker<'_, '_> {
+    fn printing(&mut self, printing: oath_execution::capability::dispatch::Printing) {
+        self.printed.is(printing);
+    }
+
     fn dispatched(
         &mut self,
         files: Vec<oath_core::event::DispatchedFile>,
@@ -7838,6 +7850,10 @@ impl oath_execution::DispatchMark for Marker<'_, '_> {
 
 #[async_trait::async_trait]
 impl HostCallHandler for SdkCalls<'_, '_> {
+    fn prints(&mut self, printing: oath_execution::capability::dispatch::Printing) {
+        self.printed.is(printing);
+    }
+
     fn waits_for_its_person(&mut self, begins: bool) {
         match (&self.inside, begins) {
             (Some(inside), true) => inside.person.begin(),

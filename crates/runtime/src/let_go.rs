@@ -22,6 +22,7 @@ use tokio::sync::{Notify, watch};
 
 use crate::calls::CallLedger;
 use crate::error::RuntimeError;
+use crate::printing::Printed;
 use crate::tools::ToolOutcome;
 
 /// The most commands of a turn that run on after their calls were answered.
@@ -85,8 +86,7 @@ struct Shared {
     dispatched: Mutex<Option<EventId>>,
     /// Why that could not be recorded, which stops the turn.
     unrecorded: Mutex<Option<RuntimeError>>,
-    /// What it prints.
-    printing: Mutex<Option<Printing>>,
+    printed: Printed,
 }
 
 /// One command of a turn, running.
@@ -118,6 +118,7 @@ pub(crate) struct Given<'a> {
     pub(crate) stop: watch::Sender<bool>,
     pub(crate) mark: Mark<'a>,
     pub(crate) keep: Keep,
+    pub(crate) printed: Printed,
 }
 
 /// Where what a command came to is kept for the turn.
@@ -167,7 +168,7 @@ impl DispatchMark for Mark<'_> {
     }
 
     fn printing(&mut self, printing: Printing) {
-        *locked(&self.shared.printing) = Some(printing);
+        self.shared.printed.is(printing);
     }
 }
 
@@ -193,6 +194,7 @@ impl Command {
                 shared: Arc::clone(&shared),
             },
             keep: Keep(Arc::clone(&shared)),
+            printed: shared.printed.clone(),
         };
         let command = Self {
             operation_id,
@@ -258,10 +260,7 @@ impl Command {
              ends, and `exec.end` ends it sooner. {then}",
             self.id()
         );
-        let so_far = locked(&self.shared.printing)
-            .as_ref()
-            .map(|printing| printing.latest(SO_FAR_BYTES))
-            .unwrap_or_default();
+        let so_far = self.shared.printed.latest(SO_FAR_BYTES);
         if so_far.trim().is_empty() {
             said.push_str("\nIt has printed nothing yet.");
         } else {

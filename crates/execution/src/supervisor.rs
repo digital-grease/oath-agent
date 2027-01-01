@@ -2250,7 +2250,7 @@ const fn empty_end(status: ProcessStatus) -> ProcessEnd {
 
 /// How much of the newest output is held once a stream has printed more than is
 /// kept of it.
-const NEWEST_BYTES: usize = 16 * 1024;
+pub(crate) const NEWEST_BYTES: usize = 16 * 1024;
 
 /// One stream's capture: what the supervisor keeps of it, across a stop. The
 /// reading writes into it, and the supervisor takes from it once the reading
@@ -2331,15 +2331,8 @@ fn latest(capture: &SharedCapture, bytes: usize) -> String {
         let from = capture.newest.len().saturating_sub(bytes);
         capture.newest.iter().skip(from).copied().collect()
     };
-    let (tail, from) = (
-        kept.as_slice(),
-        capture.total.saturating_sub(kept.len() as u64),
-    );
-    let tail = match tail.iter().position(|byte| *byte == b'\n') {
-        Some(line) if from > 0 && line + 1 < tail.len() => &tail[line + 1..],
-        _ => tail,
-    };
-    String::from_utf8_lossy(tail).into_owned()
+    let cut = capture.total > kept.len() as u64;
+    String::from_utf8_lossy(crate::capability::dispatch::from_a_line(&kept, cut)).into_owned()
 }
 
 /// What `capture` kept, and how many bytes the stream produced in all:

@@ -426,6 +426,12 @@ folds them all. `y` copies a call whole, folded or not. The line shell
 prints the same line for each call where it printed the tool's name, and
 all it returned beneath, as before.
 
+While a command runs, the last lines it printed are shown beneath its call,
+opened or not, each time it prints more: how far a build is, or what a test
+is at. Opened, more of them are. They go as it ends, and what it came to is
+in their place. The line shell, which draws nothing twice, shows a command's
+output once it has ended.
+
 A search ignores case unless it holds a capital. Its matches are
 highlighted, and the status bar counts them. It finds what a folded call
 returned too, and opens the call to show the match.

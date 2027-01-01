@@ -734,6 +734,19 @@ impl ChannelControl {
         self.ending()
     }
 
+    /// What it writes to standard error, as it does.
+    #[must_use]
+    pub fn printing(&self) -> crate::capability::dispatch::Printing {
+        let stderr = Arc::clone(&self.stderr);
+        crate::capability::dispatch::Printing::new(move |bytes| {
+            let stream = lock(&stderr);
+            let from = stream.total.saturating_sub(bytes as u64);
+            let tail = stream.read(from, bytes).text;
+            let whole = crate::capability::dispatch::from_a_line(tail.as_bytes(), from > 0);
+            String::from_utf8_lossy(whole).into_owned()
+        })
+    }
+
     /// The end of what it wrote to standard error, for a failure's report.
     #[must_use]
     pub fn stderr_tail(&self, limit: usize) -> String {

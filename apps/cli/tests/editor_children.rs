@@ -611,3 +611,74 @@ async fn an_undo_takes_its_turns_plan_back() {
     editor.close().await;
     host.stop().await;
 }
+
+// What a command prints is shown in its call as it runs, one an agent's code runs too, and what the code itself prints in the
+// execution's; and is taken over by what each came to.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_is_printed_is_shown_as_it_runs() {
+    let prints = "echo first; sleep 2; echo second; sleep 2; echo third";
+    let python = |code: &str| calls("python.execute", &json!({ "code": code }));
+    let each = [
+        (
+            "exec",
+            calls("exec", &json!({ "argv": ["sh", "-c", prints] })),
+        ),
+        (
+            "python.execute",
+            python(
+                "import sys, time\nprint('first')\ntime.sleep(2)\n\
+                 print('second', file=sys.stderr)\ntime.sleep(2)\nprint('third')",
+            ),
+        ),
+        (
+            "exec",
+            python(&format!(
+                "import oath\nran = await oath.proc.run(['sh', '-c', '{prints}'])"
+            )),
+        ),
+    ];
+    for (tool, runs) in each {
+        let host =
+            Host::start_with_python(&json!({ "turns": [runs, says("done")] }).to_string()).await;
+        let folder = host.folder("prints", false).await;
+        let mut editor = Editor::start(&host.endpoint);
+        editor.initialize().await;
+        let session = editor.open(&folder).await;
+        let mut seen = Vec::new();
+        editor
+            .call("session/prompt", prompt(&session, "run it"), &mut seen)
+            .await
+            .unwrap();
+        let call = updates(&seen, "tool_call")
+            .find(|m| m["params"]["update"]["name"] == tool)
+            .map(|m| m["params"]["update"]["toolCallId"].clone())
+            .unwrap();
+        let shown: Vec<(Option<&str>, &str)> = updates(&seen, "tool_call_update")
+            .map(|m| &m["params"]["update"])
+            .filter(|update| update["toolCallId"] == call)
+            .filter_map(|update| {
+                let text = update["content"][0]["content"]["text"].as_str()?;
+                Some((update["status"].as_str(), text))
+            })
+            .collect();
+        let running: Vec<&str> = (shown.iter())
+            .filter(|(status, _)| status.is_none())
+            .map(|(_, text)| *text)
+            .collect();
+        assert!(
+            running[0].contains("first") && !running[0].contains("second"),
+            "{tool}: {shown:?}"
+        );
+        let second = |text: &&str| text.contains("second") && !text.contains("third");
+        assert!(running.iter().any(second), "{tool}: {shown:?}");
+        assert!(
+            running.len() <= 4,
+            "{tool}: told only where it is another: {shown:?}"
+        );
+        let (status, last) = shown.last().unwrap();
+        assert_eq!(*status, Some("completed"), "{tool}: {shown:?}");
+        assert!(last.contains("third"), "{tool}: {last}");
+        editor.close().await;
+        host.stop().await;
+    }
+}

@@ -242,6 +242,56 @@ pub(crate) struct Displayed {
     inline: u64,
     /// How much was sent of them as the call ran, each time all of them, against [`MOST_SENT_AGAIN`].
     sent: u64,
+    /// When they were first sent, and until when they are not sent again for what the call prints alone.
+    rests: Option<(std::time::Instant, std::time::Instant)>,
+    /// Whether somebody waits for that, to send them with what it printed meanwhile.
+    is_waited_for: bool,
+}
+
+impl Displayed {
+    /// Them with what the call `printed` last, to be sent at `now`; nothing where so much was sent of them that the
+    /// rest waits for its end.
+    fn sends(
+        &mut self,
+        printed: Option<&String>,
+        now: std::time::Instant,
+    ) -> Option<Vec<ToolCallContent>> {
+        let printed = printed.map(ToolCallContent::text);
+        let weighs: u64 = (self.content.iter().chain(&printed)).map(weight).sum();
+        if self.sent + weighs > MOST_SENT_AGAIN {
+            return None;
+        }
+        self.sent += weighs;
+        let first = self.rests.map_or(now, |(first, _)| first);
+        self.rests = Some((first, now + rest(now - first, weighs)));
+        Some(self.content.iter().cloned().chain(printed).collect())
+    }
+}
+
+/// How long what weighs so much is not sent again for what its call prints, `since` it was first sent: each rest longer
+/// than the one before by as much as has what may be sent of it, [`MOST_SENT_AGAIN`], last for the ten minutes a call may
+/// run. A few words are as good as never held back.
+fn rest(since: std::time::Duration, weighs: u64) -> std::time::Duration {
+    /// The first of them.
+    const FIRST: f64 = 0.25;
+    /// How often it goes into ten minutes.
+    const OFTEN: f64 = 2_400.0;
+    let part = |of: u64| f64::from(u32::try_from(of).unwrap_or(u32::MAX));
+    let share = part(weighs) / part(MOST_SENT_AGAIN);
+    let since = since.as_secs_f64();
+    let next = since.max(FIRST) * OFTEN.powf(share);
+    std::time::Duration::from_secs_f64((next - since).clamp(0.0, 600.0))
+}
+
+/// What is sent of what a call printed.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Prints {
+    /// This, in place of what its call shows.
+    Now(Vec<ToolCallContent>),
+    /// What it printed last by then, after so long.
+    After(std::time::Duration),
+    /// Nothing: its call ended, or what it came to is waited for, or somebody waits to send it already.
+    Nothing,
 }
 
 /// The most of a history's own files, pictures and long results that an editor is given back as it loads it,
@@ -653,6 +703,10 @@ pub(crate) struct ShownCall {
     pub(crate) locations: Vec<crate::wire::ToolCallLocation>,
     /// Whether it makes a file that was not there.
     pub(crate) creates: bool,
+    /// Whether it was told what it came to.
+    ended: bool,
+    /// What it printed last, as it is shown, until then.
+    printed: Option<String>,
 }
 
 /// What every agent of a session has used, and how full its own agent's window is: as the host last said
@@ -865,6 +919,13 @@ impl Question {
 pub(crate) enum Effect {
     /// Any other, in a child of the session's.
     Of(Child, Box<Effect>),
+    /// Show what a call printed last, after a rest, which what it displayed with it is given.
+    Prints {
+        /// It.
+        operation: OperationId,
+        /// How long.
+        rest: std::time::Duration,
+    },
     /// Send an update.
     Update(SessionUpdate),
     /// A call whose arguments are in an artifact: show it once they are read.
@@ -1398,8 +1459,41 @@ impl Session {
     ) -> Option<Vec<ToolCallContent>> {
         let shown = self.displays.get_mut(&operation)?;
         shown.content.extend(content);
-        shown.sent += shown.content.iter().map(weight).sum::<u64>();
-        (shown.sent <= MOST_SENT_AGAIN).then(|| shown.content.clone())
+        let printed = self
+            .calls
+            .get(&operation)
+            .and_then(|call| call.printed.as_ref());
+        shown.sends(printed, std::time::Instant::now())
+    }
+
+    /// What is sent at `now` of what the call for `operation` printed last, with what it displayed: at once where that
+    /// weighs little, and the less often the more it does. `waited` is whoever was told to ask again.
+    pub(crate) fn prints(
+        &mut self,
+        operation: OperationId,
+        now: std::time::Instant,
+        waited: bool,
+    ) -> Prints {
+        let Some(call) = self.calls.get(&operation).filter(|call| !call.ended) else {
+            return Prints::Nothing;
+        };
+        let Some(shown) = self.displays.get_mut(&operation) else {
+            let printed = call.printed.as_ref().map(ToolCallContent::text);
+            return printed.map_or(Prints::Nothing, |printed| Prints::Now(vec![printed]));
+        };
+        if let Some((_, until)) = shown.rests
+            && now < until
+        {
+            return if std::mem::replace(&mut shown.is_waited_for, true) && !waited {
+                Prints::Nothing
+            } else {
+                Prints::After(until - now)
+            };
+        }
+        if waited {
+            shown.is_waited_for = false;
+        }
+        (shown.sends(call.printed.as_ref(), now)).map_or(Prints::Nothing, Prints::Now)
     }
 
     /// What the tool call for `operation` has shown of its displays, let go
@@ -1437,6 +1531,8 @@ impl Session {
                 kind: described.kind,
                 locations: described.locations.clone(),
                 creates: described.creates,
+                ended: false,
+                printed: None,
             },
         );
         ToolCall {
@@ -1872,6 +1968,16 @@ impl Session {
         }
         if frame.event.as_str().starts_with("program_task.") {
             return self.program(frame, show);
+        }
+        if let PublicEvent::OperationCompleted
+        | PublicEvent::OperationFailed
+        | PublicEvent::OperationCancelled
+        | PublicEvent::OperationUnknown = &frame.event
+            && let Some(of) = body::<bodies::OperationRef>(frame)
+            && let Some(call) = self.calls.get_mut(&of.operation_id)
+        {
+            call.ended = true;
+            call.printed = None;
         }
         match &frame.event {
             PublicEvent::SessionCaughtUp if self.quiet > 0 => self.quiet -= 1,
@@ -2549,6 +2655,25 @@ impl Session {
                 }
                 if let Some(operation) = self.shown_operation(frame, show) {
                     effects.push(update(operation, Some(ToolCallStatus::InProgress), None));
+                }
+            }
+            // What a command printed last, in its call as it runs, after what it displayed: its result takes the place of
+            // both, and one that comes after that, to a client that was caught up first, takes the place of nothing.
+            PublicEvent::OperationOutput => {
+                let printed = frame.data.get("text").and_then(Value::as_str);
+                if let (Some(operation), Some(printed)) =
+                    (self.shown_operation(frame, show && live), printed)
+                    && let Some(call) = self.calls.get_mut(&operation).filter(|call| !call.ended)
+                {
+                    let printed = oath_core::text::reveal_keeping_lines(printed.trim_end());
+                    call.printed = Some(translate::fenced(&printed));
+                    match self.prints(operation, std::time::Instant::now(), false) {
+                        Prints::Now(content) => {
+                            effects.push(update(operation, None, Some(content)));
+                        }
+                        Prints::After(rest) => effects.push(Effect::Prints { operation, rest }),
+                        Prints::Nothing => {}
+                    }
                 }
             }
             // What an execution displayed, shown in its tool call as it is
@@ -3600,6 +3725,110 @@ pub(super) mod tests {
         assert_eq!(told(&mut spent), None);
         spent.say_again();
         assert_eq!(told(&mut spent), Some((10, Some(9.0))));
+    }
+
+    // What a call displayed is sent again with what it prints, and not without end: the heavier it is the less often, so that
+    // what may be sent of it lasts as long as the call may run, and what was printed last is always shown after a rest. A
+    // display leaves what was printed before it standing.
+    #[test]
+    fn what_a_call_displayed_is_sent_again_with_what_it_prints_only_so_often() {
+        use std::time::{Duration, Instant};
+        for megabytes in [0_usize, 1, 5] {
+            let (mut session, root) = session();
+            let operation = OperationId::generate();
+            session.observe(&frame(
+                PublicEvent::ToolCallRequested,
+                Some(1),
+                Some(root),
+                json!({ "operation_id": operation, "tool_name": "python.execute",
+                        "arguments": { "text": "{\"code\":\"draw()\"}" } }),
+            ));
+            let prints = |session: &mut Session, text: &str| {
+                session.calls.get_mut(&operation).unwrap().printed = Some(text.to_owned());
+            };
+            prints(&mut session, "before");
+            session.displays.entry(operation).or_default();
+            let picture = ToolCallContent::text("x".repeat(megabytes << 20));
+            let shown = session.displayed(operation, vec![picture]).unwrap();
+            assert_eq!(shown.len(), 2, "what was printed stands beside it");
+            let began = Instant::now();
+            let (mut sent, mut last) = (0, Duration::ZERO);
+            // Whoever waits, until when.
+            let mut waits: Option<Duration> = None;
+            for tick in 1..2_400_u32 {
+                let at = Duration::from_millis(250) * tick;
+                prints(&mut session, &format!("line {tick}"));
+                let fires = waits.is_some_and(|until| until <= at);
+                if fires {
+                    waits = None;
+                }
+                for waited in [true, false] {
+                    if waited && !fires {
+                        continue;
+                    }
+                    match session.prints(operation, began + at, waited) {
+                        Prints::Now(content) => {
+                            assert!(format!("{:?}", content[1]).contains(&format!("line {tick}")));
+                            (sent, last) = (sent + 1, at);
+                        }
+                        Prints::After(rest) => {
+                            assert!(waits.is_none(), "one waits at a time");
+                            waits = Some(at + rest);
+                        }
+                        Prints::Nothing => {
+                            let more = u64::try_from(megabytes << 20).unwrap();
+                            let spent = session.displays[&operation].sent + more;
+                            assert!(waits.is_some() || spent > MOST_SENT_AGAIN);
+                        }
+                    }
+                }
+            }
+            let total = session.displays[&operation].sent;
+            assert!(total <= MOST_SENT_AGAIN, "{megabytes} MiB: {total}");
+            match megabytes {
+                0 => assert!(sent > 2_000, "a few words are never held back: {sent}"),
+                _ => assert!(
+                    sent >= 4 && last > Duration::from_secs(60),
+                    "{sent} {last:?}"
+                ),
+            }
+        }
+    }
+
+    // What a command printed is shown in its call as it runs, and of one that came to its result it takes the place of
+    // nothing, as where a client was caught up first; nor is it shown of a call nobody was shown.
+    #[test]
+    fn what_a_command_printed_never_takes_its_results_place() {
+        let (mut session, root) = session();
+        let operation = OperationId::generate();
+        let prints = |session: &mut Session, operation: OperationId| {
+            session.observe(&frame(
+                PublicEvent::OperationOutput,
+                None,
+                Some(root),
+                json!({ "operation_id": operation, "text": "halfway\n" }),
+            ))
+        };
+        assert!(prints(&mut session, operation).is_empty());
+        session.observe(&frame(
+            PublicEvent::ToolCallRequested,
+            Some(1),
+            Some(root),
+            json!({ "operation_id": operation, "tool_name": "exec",
+                    "arguments": { "text": "{\"argv\":[\"make\"]}" } }),
+        ));
+        let shown = prints(&mut session, operation);
+        assert!(
+            format!("{shown:?}").contains("halfway") && shown.len() == 1,
+            "{shown:?}"
+        );
+        session.observe(&frame(
+            PublicEvent::OperationCompleted,
+            Some(2),
+            Some(root),
+            json!({ "operation_id": operation, "observation": { "text": "made" } }),
+        ));
+        assert!(prints(&mut session, operation).is_empty());
     }
 
     // A call's displays are sent again with each that follows, and not without end: past a bound the rest are

@@ -99,5 +99,7 @@ pub use payload::{
 };
 pub use payload::{StoreRestored, TaskContinuationHeld};
 pub use stream::{StreamId, StreamKind, StreamRef};
-pub use transient::{ModelTextDelta, ModelThinkingDelta, Thinking, TransientEvent};
+pub use transient::{
+    ModelTextDelta, ModelThinkingDelta, OperationOutput, Thinking, TransientEvent,
+};
 pub use upcast::{EventDecodeError, Upcaster, UpcasterRegistry};

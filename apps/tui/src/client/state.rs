@@ -220,11 +220,36 @@ pub struct Fold {
     pub summary: String,
     /// What it came to, once it ended ([`crate::render::call_outcome`]).
     pub outcome: Option<crate::render::CallOutcome>,
+    /// What it printed last, while it runs.
+    pub printing: String,
     /// Whether its block is open.
     pub open: bool,
 }
 
+/// How many of the last lines a running command printed are shown beneath it while its block is folded, and how many rows
+/// they take at the most.
+///
+/// **Provisional**: enough to see how far it is.
+const PRINTING_LINES: usize = 5;
+
 impl Fold {
+    /// The lines shown beneath its head: of what it came to, and until then of the last it printed.
+    fn beneath(&self) -> Vec<&str> {
+        match &self.outcome {
+            Some(outcome) => outcome.body.lines().collect(),
+            None => {
+                let lines: Vec<&str> = self.printing.lines().collect();
+                let from = lines.len().saturating_sub(PRINTING_LINES);
+                lines[if self.open { 0 } else { from }..].to_vec()
+            }
+        }
+    }
+
+    /// Whether it runs, and has printed something.
+    const fn is_printing(&self) -> bool {
+        self.outcome.is_none() && !self.printing.is_empty()
+    }
+
     /// Its text: the head, the theme's mark saying how the call ended,
     /// what it does and, after a dot, what it came to in a few words; and
     /// beneath it while open every line of what it came to, indented, the
@@ -238,17 +263,15 @@ impl Fold {
     pub fn text(&self, marks: &crate::theme::Marks) -> String {
         let (head, _) = self.head(marks);
         let mut text = head;
-        if let Some(outcome) = &self.outcome {
-            let indent = if marks.rail.is_empty() {
-                "      ".to_owned()
-            } else {
-                format!("    {} ", marks.rail)
-            };
-            for line in outcome.body.lines() {
-                text.push('\n');
-                text.push_str(&indent);
-                text.push_str(line);
-            }
+        let indent = if marks.rail.is_empty() {
+            "      ".to_owned()
+        } else {
+            format!("    {} ", marks.rail)
+        };
+        for line in self.beneath() {
+            text.push('\n');
+            text.push_str(&indent);
+            text.push_str(line);
         }
         text
     }
@@ -437,7 +460,8 @@ impl Message {
 
     /// Whether only its first line is drawn: a call's or a thought's, folded.
     pub(super) fn folded(&self) -> bool {
-        self.fold.as_ref().is_some_and(|fold| !fold.open)
+        // One that runs shows the last it printed, whether or not it is open.
+        (self.fold.as_ref()).is_some_and(|fold| !fold.open && !fold.is_printing())
             || self
                 .thought
                 .as_ref()
@@ -523,6 +547,12 @@ impl Message {
                     pad,
                 });
             }
+        }
+        // What a command prints takes no more of the screen than it is given, however long its lines are.
+        if (self.fold.as_ref()).is_some_and(|fold| !fold.open && fold.is_printing()) {
+            let head = rows.iter().take_while(|row| row.line != 1).count();
+            let printed = rows.len() - head;
+            rows.drain(head..head + printed.saturating_sub(PRINTING_LINES));
         }
         *kept = Some((width, rows.clone()));
         rows
@@ -1318,6 +1348,12 @@ impl ClientState {
                 self.thinks(frame);
                 return;
             }
+            PublicEvent::OperationOutput => {
+                if let (Some(operation), Some(text)) = (field("operation_id"), field("text")) {
+                    self.changes_call(&operation, |fold| fold.printing = text);
+                }
+                return;
+            }
             PublicEvent::InferenceInvocationCompleted => self.call_ended(frame),
             PublicEvent::AssistantProgressRecorded => {
                 self.progress_recorded(frame);
@@ -1393,6 +1429,7 @@ impl ClientState {
                 tool: field("tool_name").unwrap_or_default(),
                 summary,
                 outcome: None,
+                printing: String::new(),
                 open: self.calls_open,
             };
             self.push(Message::call(fold, change, &self.theme.theme().marks));
@@ -1479,6 +1516,15 @@ impl ClientState {
     /// where no block is the call's. A view standing above the end stays on
     /// what it showed, as it does while an answer streams.
     fn ended(&mut self, operation: &str, outcome: crate::render::CallOutcome) -> bool {
+        self.changes_call(operation, |fold| {
+            fold.outcome = Some(outcome);
+            fold.printing.clear();
+        })
+    }
+
+    /// Make `change` in the block of the call `operation`; `false` where no block is the call's. A view standing
+    /// above the end stays on what it showed.
+    fn changes_call(&mut self, operation: &str, change: impl FnOnce(&mut Fold)) -> bool {
         let Some(index) = self.messages.iter().rposition(|message| {
             message
                 .fold
@@ -1492,7 +1538,7 @@ impl ClientState {
         let before = self.messages[index].rows(index, width).len();
         let message = &mut self.messages[index];
         if let Some(fold) = &mut message.fold {
-            fold.outcome = Some(outcome);
+            change(fold);
         }
         message.refold(&self.theme.theme().marks);
         let after = self.messages[index].rows(index, width).len();

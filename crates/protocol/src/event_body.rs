@@ -69,6 +69,13 @@ pub fn transient_body(
                 "text": delta.text,
             }),
         )),
+        oath_core::event::TransientEvent::OperationOutput(output) => Some((
+            crate::event_name::PublicEvent::OperationOutput,
+            json!({
+                "operation_id": output.operation_id,
+                "text": output.text,
+            }),
+        )),
         _ => None,
     }
 }
