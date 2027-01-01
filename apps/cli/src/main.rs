@@ -465,7 +465,12 @@ enum Command {
     /// what the editor asks into the client protocol: the editor closing it
     /// leaves every session running. Its standard output is ACP's, and its
     /// log goes to standard error.
-    Acp,
+    Acp {
+        /// Run `oath setup` instead, for an editor that has its person sign
+        /// in through a terminal by the command it runs this by.
+        #[arg(long)]
+        setup: bool,
+    },
 
     /// Run the evaluation case corpus in labs of its own, and search, show,
     /// compare and score the runs it recorded.
@@ -4300,7 +4305,8 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             Ok(())
         }
 
-        Command::Acp => {
+        Command::Acp { setup: true } => setup::setup(cli, &setup::SetupArgs::default()),
+        Command::Acp { setup: false } => {
             let endpoint = match remote.clone() {
                 Some(endpoint) => endpoint,
                 None => default_endpoint(cli)?,

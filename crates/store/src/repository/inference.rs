@@ -781,6 +781,33 @@ pub fn window_of(connection: &Connection, invocation_id: InvocationId) -> StoreR
         .transpose()
 }
 
+/// What `invocation_id` was served by: its model's configured name, and how hard that was asked to think;
+/// `None` for a call that is not stored.
+///
+/// # Errors
+///
+/// As [`list_invocations_for_turn`].
+pub fn served_by(
+    connection: &Connection,
+    invocation_id: InvocationId,
+) -> StoreResult<Option<(String, oath_core::inference::ReasoningIntensity)>> {
+    connection
+        .query_row(
+            "SELECT m.name, d.reasoning_effort FROM inference_invocations i
+             JOIN route_decisions d ON d.id = i.route_decision_id
+             JOIN models m ON m.id = d.selected_model_id
+             WHERE i.id = ?1",
+            [invocation_id.to_string()],
+            |row| Ok((column::<String>(row, 0), column::<String>(row, 1))),
+        )
+        .optional()?
+        .map(|(model, level)| {
+            let level = enum_from_sql(ROUTE_TABLE, "reasoning_effort", &level?)?;
+            Ok((model?, level))
+        })
+        .transpose()
+}
+
 fn invocation_from_row(row: &rusqlite::Row<'_>) -> StoreResult<InferenceInvocation> {
     let finish_reason = opt_text(row, 7)?
         .map(|raw| enum_from_sql(INVOCATION_TABLE, "finish_reason", &raw))

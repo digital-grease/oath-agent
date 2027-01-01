@@ -44,7 +44,9 @@ use oath_inference::configuration::{
     self, Capabilities, Declarations, DeploymentDeclaration, MAX_MODELS_BYTES, ModelDeclaration,
 };
 use oath_inference::contract::ProviderAdapter;
-use oath_inference::credential::{CredentialBinding, CredentialKind, CredentialResolver};
+use oath_inference::credential::{
+    CredentialBinding, CredentialError, CredentialKind, CredentialResolver,
+};
 use oath_inference::google::{GoogleAdapter, GoogleDeployment};
 use oath_inference::openai::{OpenaiAdapter, OpenaiDeployment};
 use oath_inference::routing::{RoutingPermissions, RoutingPreferences};
@@ -477,6 +479,8 @@ struct Built {
     plan_account: Option<String>,
     /// Whether its credential is a cloud identity's, got again as it runs out.
     renewed_credential: bool,
+    /// What it is reached with, where it takes anything.
+    reached_by: Option<oath_inference::catalog::ReachedBy>,
 }
 
 /// Whether [`load`] would take what `config` names, as far as can be told without recording
@@ -662,6 +666,9 @@ pub(crate) fn load(
                     }
                     if b.renewed_credential {
                         entry = entry.with_renewed_credential();
+                    }
+                    if let Some(by) = &b.reached_by {
+                        entry = entry.reached_by(by.clone());
                     }
                     entry
                 })
@@ -1127,6 +1134,7 @@ fn record_and_build(
         AdapterPlan::Anthropic(shorthand) => Some(shorthand.binding.id),
         _ => deployment.credential_binding_id,
     };
+    let reached_by = reached_by(planned, binding.as_ref(), resolver, config);
     let adapter = adapter(
         planned,
         &deployment,
@@ -1143,6 +1151,78 @@ fn record_and_build(
         decision_binding,
         plan_account,
         renewed_credential,
+        reached_by,
+    })
+}
+
+/// What `planned` is reached with, by its `binding` or its flag's, and how what is there of it is read.
+fn reached_by(
+    planned: &Planned,
+    binding: Option<&oath_core::inference::CredentialBinding>,
+    resolver: &Arc<dyn CredentialResolver>,
+    config: &RuntimeConfig,
+) -> Option<oath_inference::catalog::ReachedBy> {
+    use oath_inference::health::{CredentialNow, CredentialRead};
+    let (name, kind, sources) = match (&planned.adapter, binding) {
+        (AdapterPlan::Anthropic(shorthand), _) => (
+            shorthand.binding.name.clone(),
+            CredentialKind::ApiKey,
+            shorthand.binding.sources.clone(),
+        ),
+        (_, Some(binding)) => (
+            binding.name.clone(),
+            match binding.credential_type {
+                CredentialType::Subscription => CredentialKind::Subscription,
+                CredentialType::CloudIdentity => CredentialKind::CloudIdentity,
+                _ => CredentialKind::ApiKey,
+            },
+            binding.storage_ref.clone(),
+        ),
+        (_, None) => return None,
+    };
+    let now = match kind {
+        CredentialKind::ApiKey => {
+            let (resolver, name) = (Arc::clone(resolver), name.clone());
+            // Of this host's life alone, so that what it gives says nothing of a key.
+            let told_apart = std::hash::RandomState::new();
+            Some(CredentialNow::new(move || {
+                use std::hash::BuildHasher as _;
+                match resolver.resolve(&name, &sources) {
+                    Ok(key) => CredentialRead::There(told_apart.hash_one(key.expose_to_send())),
+                    // One that its host could not ask of a keyring may be there.
+                    Err(CredentialError::Missing { unread: true, .. }) => CredentialRead::Unread,
+                    Err(CredentialError::Missing { .. } | CredentialError::NotFound { .. }) => {
+                        CredentialRead::Absent
+                    }
+                    Err(CredentialError::Invalid { .. }) => CredentialRead::Unread,
+                }
+            }))
+        }
+        CredentialKind::Subscription => match (sources.as_slice(), &config.accounts) {
+            ([CredentialSource::Account { account }], Some(store)) => {
+                let (store, account) = (store.clone(), account.clone());
+                Some(CredentialNow::new(move || match store.read(&account) {
+                    Ok(Some(record))
+                        if record.tokens.is_some()
+                            && (record.scopes.iter())
+                                .any(|scope| scope == crate::accounts::PLAN_SCOPE) =>
+                    {
+                        // One sign-in is as another: a refused one ends, which its record then says.
+                        CredentialRead::There(1)
+                    }
+                    Ok(_) => CredentialRead::Absent,
+                    Err(_) => CredentialRead::Unread,
+                }))
+            }
+            _ => None,
+        },
+        // What vouches for it is asked as a call is made.
+        _ => None,
+    };
+    Some(oath_inference::catalog::ReachedBy {
+        binding: name,
+        kind,
+        now,
     })
 }
 
@@ -2124,6 +2204,98 @@ pub struct ModelTakes {
     pub speeds: Vec<oath_core::inference::Speed>,
     /// Whose servers it is deployed with.
     pub providers: Vec<oath_core::inference::ProviderKind>,
+}
+
+/// What the deployments that may answer an agent are reached with.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AgentsAccess {
+    /// Whether any deployment may answer one.
+    pub any: bool,
+    /// Whether one of them takes no credential, and is not held for having refused this host.
+    pub without: bool,
+    /// Each credential they take, in the order the deployments come.
+    pub each: Vec<AccessEntry>,
+}
+
+/// One of them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccessEntry {
+    /// Its binding's name.
+    pub binding: String,
+    /// What kind it is.
+    pub kind: AccessKind,
+    /// The deployments it is for, by name.
+    pub deployments: Vec<String>,
+    /// Whether it may be used.
+    pub is: Standing,
+}
+
+/// What lets a deployment's calls in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccessKind {
+    /// A key.
+    Key,
+    /// A plan of an account a person signed in to.
+    Plan,
+    /// An identity something else vouches for.
+    Identity,
+}
+
+/// Whether a credential may be used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Standing {
+    /// It is there, and nobody has refused it.
+    Usable,
+    /// There is none.
+    Absent,
+    /// Its provider refused it, and there has been no other since.
+    Refused,
+    /// This host could not read whether there is one.
+    Unread,
+}
+
+/// What the deployments of `router` that may answer an agent are reached with, each as it is at `now`.
+pub(crate) fn agents_access(
+    router: &oath_inference::Router,
+    now: oath_core::time::Timestamp,
+) -> AgentsAccess {
+    use oath_inference::health::CredentialRead;
+    let mut access = AgentsAccess::default();
+    for entry in router.registry().deployments() {
+        if !entry.deployment.serves(WorkloadClass::AgentForeground) {
+            continue;
+        }
+        access.any = true;
+        let refused = router.health().is_signed_out(entry.id(), now);
+        let Some(by) = &entry.reached_by else {
+            access.without |= !refused;
+            continue;
+        };
+        let is = match by
+            .now
+            .as_ref()
+            .map(oath_inference::health::CredentialNow::read)
+        {
+            Some(CredentialRead::Absent) => Standing::Absent,
+            _ if refused => Standing::Refused,
+            Some(CredentialRead::Unread) => Standing::Unread,
+            Some(CredentialRead::There(_)) | None => Standing::Usable,
+        };
+        match access.each.iter_mut().find(|one| one.binding == by.binding) {
+            Some(known) => known.deployments.push(entry.deployment.name.clone()),
+            None => access.each.push(AccessEntry {
+                binding: by.binding.clone(),
+                kind: match by.kind {
+                    CredentialKind::Subscription => AccessKind::Plan,
+                    CredentialKind::CloudIdentity => AccessKind::Identity,
+                    _ => AccessKind::Key,
+                },
+                deployments: vec![entry.deployment.name.clone()],
+                is,
+            }),
+        }
+    }
+    access
 }
 
 /// What each model `router` routes to takes, in the order it has them.

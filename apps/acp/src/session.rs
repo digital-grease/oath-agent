@@ -11,6 +11,8 @@
 //! send, and [`crate::adapter`] sends it, reading what an artifact holds
 //! where an effect needs it.
 
+pub(crate) mod children;
+
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 
@@ -30,9 +32,10 @@ use serde_json::Value;
 use tokio::sync::oneshot;
 
 use crate::rpc::RpcError;
+use crate::session::children::{Child, Children};
 use crate::translate;
 use crate::wire::{
-    ContentBlock, SessionUpdate, StopReason, ToolCall, ToolCallContent, ToolCallStatus,
+    ContentBlock, PlanEntry, SessionUpdate, StopReason, ToolCall, ToolCallContent, ToolCallStatus,
     ToolCallUpdate, ToolKind,
 };
 
@@ -92,6 +95,10 @@ pub(crate) struct Session {
     /// What the person said since to the turn at work, each until that turn
     /// ends, having read it.
     pub(crate) beside: Vec<Prompt>,
+    /// The agents and programs its own agent gave tasks to, where the editor shows them as sessions.
+    children: Children,
+    /// Whether it is one of those itself, all that is shown in it being its own.
+    apart: bool,
     /// The root's turn that works or waits, as its frames say.
     pub(crate) at_work: Option<TurnId>,
     /// Where the root's turn was last given what its person said, and which.
@@ -129,6 +136,8 @@ pub(crate) struct Session {
     pub(crate) title: Option<String>,
     /// Where in its history each of these was last set, as far as this knows.
     set_at: SetAt,
+    /// What its agent means to do, as the editor was last told.
+    told_plan: Vec<PlanEntry>,
     /// What the editor was last told it is called, where it was told.
     pub(crate) told_title: Option<Option<String>>,
     /// Those answered or withdrawn while it was open here, which are put to nobody again.
@@ -264,6 +273,7 @@ struct SetAt {
     level: Option<EventCursor>,
     speed: Option<EventCursor>,
     title: Option<EventCursor>,
+    plan: Option<EventCursor>,
 }
 
 /// Whether what was so at `cursor` is as new as what was known since `known`, which it is from now on.
@@ -705,6 +715,21 @@ impl Spent {
             .fold(told, |so_far, (_, call)| so_far.and(*call));
     }
 
+    /// What is used from `at` on, all of it being heard of.
+    fn since(at: EventCursor) -> Self {
+        Self {
+            through: Some(at),
+            ..Self::default()
+        }
+    }
+
+    /// What is used from `at` on, where what was used before is not known: no cost is told of it.
+    fn midway(at: EventCursor) -> Self {
+        let mut spent = Self::since(at);
+        spent.now.cut_short = true;
+        spent
+    }
+
     /// The host's next account of it is the one that holds, wherever in the history it is.
     fn is_told_anew(&mut self) {
         self.through = None;
@@ -838,6 +863,8 @@ impl Question {
 /// What to do about a frame.
 #[derive(Debug)]
 pub(crate) enum Effect {
+    /// Any other, in a child of the session's.
+    Of(Child, Box<Effect>),
     /// Send an update.
     Update(SessionUpdate),
     /// A call whose arguments are in an artifact: show it once they are read.
@@ -915,6 +942,13 @@ pub(crate) enum Effect {
     Look,
     /// Tell the editor what was set of the session, or what it is called, where that is news to it.
     Settings,
+    /// The conversation before this was made shorter for its agent: say so, once what was kept of it is read.
+    Shortened {
+        /// Which time.
+        id: String,
+        /// What was kept.
+        kept: ArtifactId,
+    },
     /// Put the agent's own question to its person as a form.
     Ask(PersonAsk),
     /// Tell its person what is so, which asks nothing of them.
@@ -993,6 +1027,8 @@ impl Session {
             replay: None,
             prompt: None,
             beside: Vec::new(),
+            children: Children::default(),
+            apart: false,
             at_work: None,
             read: None,
             asked: HashMap::new(),
@@ -1011,6 +1047,7 @@ impl Session {
             told_commands: None,
             title: None,
             set_at: SetAt::default(),
+            told_plan: Vec::new(),
             told_title: None,
             questions_over: HashSet::new(),
             door: None,
@@ -1144,6 +1181,8 @@ impl Session {
         next.host = host;
         next.servers.clone_from(&self.servers);
         next.forms = self.forms;
+        next.children = Children::to_an_editor(self.children.shown);
+        next.told_plan.clone_from(&self.told_plan);
         // What its editor was told of it is still what it shows.
         next.told_options.clone_from(&self.told_options);
         next.told_commands.clone_from(&self.told_commands);
@@ -1165,6 +1204,7 @@ impl Session {
             .chain(self.waits.values().copied().flatten())
             .chain(self.person_asked.values().copied().flatten())
             .chain(self.door)
+            .chain(self.childrens_requests())
             .collect()
     }
 
@@ -1172,7 +1212,7 @@ impl Session {
     /// put to the editor; one that ended since is not brought back.
     pub(crate) fn seed(&mut self, pending: &[PendingApproval]) {
         for pending in pending {
-            if self.ended.contains(&pending.approval_id) {
+            if self.ended.contains(&pending.approval_id) || self.is_a_childs(pending) {
                 continue;
             }
             self.asked
@@ -1190,6 +1230,9 @@ impl Session {
     /// or ending withdraws it as a live one's does.
     pub(crate) fn seed_sign_ins(&mut self, pending: &[PendingSignIn]) {
         for pending in pending {
+            if self.children.shown && !self.is_root(Some(pending.agent_id)) {
+                continue;
+            }
             let asked = self
                 .sign_ins
                 .entry(pending.integration_id)
@@ -1317,6 +1360,8 @@ impl Session {
     /// history again from its beginning.
     pub(crate) fn show_again(&mut self) {
         self.given_back = 0;
+        self.told_plan.clear();
+        self.forget_children();
         self.spent.say_again();
         self.calls.clear();
         self.displays.clear();
@@ -1597,6 +1642,7 @@ impl Session {
         for asked in self.asked.values_mut() {
             asked.presenting = asked.request.is_some();
         }
+        self.nothing_is_presented_of_children();
     }
 
     /// The editor shows nothing of its options, its title or its commands yet.
@@ -1819,6 +1865,11 @@ impl Session {
         let live = self.replay.is_none();
         let from_root = self.is_root(frame.agent_id);
         let mut effects = Vec::new();
+        if frame.event == PublicEvent::IntegrationSignInDeclined {
+            effects.extend(self.all_hear(frame));
+        } else if let Some(childs) = self.of_a_child(frame, show) {
+            return childs;
+        }
         if frame.event.as_str().starts_with("program_task.") {
             return self.program(frame, show);
         }
@@ -2469,7 +2520,11 @@ impl Session {
                     // shown has no update sent for it either.
                     if show && !self.calls.contains_key(&body.operation_id) {
                         // A call of a program's is under its name.
-                        let whose = oath_protocol::program_words::whose(frame);
+                        let whose = if self.apart {
+                            String::new()
+                        } else {
+                            oath_protocol::program_words::whose(frame)
+                        };
                         let call =
                             self.describe(body.operation_id, &body.tool_name, arguments, &whose);
                         // Long arguments are kept apart, and say what it does as much as short ones.
@@ -2538,6 +2593,14 @@ impl Session {
                     let mut content = self.displays_of(operation);
                     content.extend(observed(&body.observation));
                     let said = body.observation.text.as_deref();
+                    // The children it is about, each a session to go to.
+                    content.extend(
+                        (said.into_iter())
+                            .flat_map(|said| self.children.named_in(said))
+                            .map(|child| ToolCallContent::Session {
+                                session_id: child.to_string(),
+                            }),
+                    );
                     effects.push(Effect::Completed {
                         tool_call_id: operation.to_string(),
                         content,
@@ -2656,12 +2719,51 @@ impl Session {
                     }
                 }
             }
+            PublicEvent::TaskStateUpdated => {
+                // Its own agent's: in a fork's history an ancestor's is of work that may have been undone.
+                let own = frame.agent_id.is_some() && frame.agent_id == self.root;
+                if let (true, true, Some(progress)) = (show, own, frame.data.get("progress"))
+                    && let Ok(progress) = serde_json::from_value(progress.clone())
+                {
+                    effects.extend(self.means(&progress, frame.cursor));
+                }
+            }
+            PublicEvent::ContextCheckpointCreated => {
+                let field = |name: &str| frame.data.get(name).and_then(Value::as_str);
+                if let (true, Some(id), Some(kept)) = (
+                    show,
+                    field("checkpoint_id"),
+                    field("body_artifact_id").and_then(|id| id.parse().ok()),
+                ) {
+                    effects.push(Effect::Shortened {
+                        id: id.to_owned(),
+                        kept,
+                    });
+                }
+            }
             PublicEvent::SessionClosed => {
                 self.finish_all(&Err(RpcError::internal("the session was closed")));
             }
             _ => {}
         }
         effects
+    }
+
+    /// What its agent means to do, by what it says of its work at `at`, where the editor was told otherwise and of
+    /// nothing later.
+    pub(crate) fn means(
+        &mut self,
+        progress: &oath_protocol::dto::ProgressSummary,
+        at: Option<EventCursor>,
+    ) -> Option<Effect> {
+        if !is_as_new(&mut self.set_at.plan, at) {
+            return None;
+        }
+        let entries = PlanEntry::of_an_agent(progress);
+        (entries != self.told_plan).then(|| {
+            self.told_plan.clone_from(&entries);
+            Effect::Update(SessionUpdate::Plan { entries })
+        })
     }
 
     /// The operation `frame` is about, if the editor was shown its tool
@@ -2751,6 +2853,7 @@ fn weight(content: &ToolCallContent) -> u64 {
         ToolCallContent::Diff {
             old_text, new_text, ..
         } => old_text.as_ref().map_or(0, String::len) + new_text.len(),
+        ToolCallContent::Session { session_id } => session_id.len(),
     };
     of as u64
 }
@@ -3122,7 +3225,7 @@ pub(crate) fn question_call(question: &Question) -> SessionUpdate {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use oath_core::event::GlobalSeq;
     use serde_json::json;
@@ -3203,7 +3306,11 @@ mod tests {
     }
 
     /// A snapshot that says `cost` was spent over the calls before `at`, and `before` ahead of an undo.
-    fn accounted(at: u64, cost: u64, before: Option<u64>) -> oath_protocol::dto::SessionSnapshot {
+    pub(super) fn accounted(
+        at: u64,
+        cost: u64,
+        before: Option<u64>,
+    ) -> oath_protocol::dto::SessionSnapshot {
         let usage = |cost: u64| oath_protocol::dto::UsageSummary {
             input_tokens: 10,
             cost_micros: Some(cost),

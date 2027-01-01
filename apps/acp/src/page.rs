@@ -1,13 +1,14 @@
-//! A page on this computer that takes one file's password, for an editor to open in its
-//! person's browser: ACP carries no secret, and its elicitation by address is how it has one
+//! A page on this computer that takes one secret, a file's password or a provider's key, for an editor to open in
+//! its person's browser: ACP carries no secret, and its elicitation by address is how it has one
 //! asked for.
 //!
 //! It is served on the loopback alone, at an address nobody can guess, for as long as the
-//! password is waited for. The address opens one browser: the first that comes is given a word of
+//! secret is waited for. The address opens one browser: the first that comes is given a word of
 //! its own, in a cookie and in the page's form for one that keeps none, which every request after
 //! it has to have, so that one read elsewhere, among the arguments of a running program, opens
-//! nothing. The page gives nobody anything: it takes a
-//! password, and says whether it was the one. What is typed there reaches this adapter and the
+//! nothing. Nobody else of this computer's is let in, by whose end of the connection it is. The page gives
+//! nobody anything: it takes what is typed, and says whether it was right. Its form goes by itself when nobody
+//! waits for it any more, and its port is held until then, so that nothing else there is sent what was meant for it. What is typed there reaches this adapter and the
 //! host, and neither the editor nor a model.
 
 use std::io::Read as _;
@@ -31,7 +32,51 @@ pub(crate) struct Page {
     word: String,
     /// Whether one was.
     is_open: std::sync::atomic::AtomicBool,
-    called: String,
+    words: Words,
+    /// When nobody waits for it any more.
+    until: tokio::time::Instant,
+}
+
+/// What a page says.
+#[derive(Debug, Clone)]
+pub(crate) struct Words {
+    /// What is asked for.
+    label: String,
+    /// What its button says.
+    button: &'static str,
+    /// Where what is typed goes, and where not.
+    about: &'static str,
+    /// What is said of one that was not right.
+    wrong: &'static str,
+    /// And of one that was.
+    right: &'static str,
+}
+
+impl Words {
+    /// For the password of the file `called` so.
+    fn password_of(called: &str) -> Self {
+        Self {
+            label: format!("The password of {called}"),
+            button: "Open it",
+            about: "It goes to oath on this computer, which opens the file with it and keeps it \
+                    nowhere. Neither your editor nor a model is given it.",
+            wrong: "That is not its password.",
+            right: "It is open. You may close this page and go back to your editor.",
+        }
+    }
+
+    /// For the key `binding`, which `uses` it.
+    pub(crate) fn key(binding: &str, uses: &str) -> Self {
+        Self {
+            label: format!("The API key {binding}, for {uses}"),
+            button: "Keep it",
+            about: "It goes to oath on this computer, which keeps it in your keyring, or in a file only \
+                    you can read where there is none, and sends it to that provider alone. Neither your \
+                    editor nor a model is given it.",
+            wrong: "That could not be kept as a key. Look at what you copied.",
+            right: "It is kept. You may close this page and go back to your editor.",
+        }
+    }
 }
 
 /// A password typed there, its page waiting to say what came of it.
@@ -39,6 +84,7 @@ pub(crate) struct Page {
 pub(crate) struct Typed {
     password: String,
     stream: TcpStream,
+    right: &'static str,
 }
 
 impl Typed {
@@ -47,22 +93,32 @@ impl Typed {
         &self.password
     }
 
-    /// Say that the file is open.
+    /// Say that it was the one.
     pub(crate) async fn right(self) {
-        let said = "<p>It is open. You may close this page and go back to your editor.</p>";
-        answer(self.stream, "200 OK", said).await;
+        answer(self.stream, "200 OK", &format!("<p>{}</p>", self.right)).await;
+    }
+
+    /// Say `why` nothing came of it, which another would not put right.
+    pub(crate) async fn nothing_came(self, why: &str) {
+        answer(self.stream, "200 OK", &format!("<p>{}</p>", escaped(why))).await;
     }
 }
 
 impl Page {
     /// A page asking for the password of the file `called` so.
-    pub(crate) async fn open(called: &str) -> std::io::Result<Self> {
+    pub(crate) async fn open(called: &str, lasts: Duration) -> std::io::Result<Self> {
+        Self::asking(Words::password_of(called), lasts).await
+    }
+
+    /// A page that says `words`, for as long as it `lasts`.
+    pub(crate) async fn asking(words: Words, lasts: Duration) -> std::io::Result<Self> {
         Ok(Self {
+            until: tokio::time::Instant::now() + lasts,
             listener: TcpListener::bind(("127.0.0.1", 0)).await?,
             path: format!("/{}", guessed_by_nobody()?),
             word: guessed_by_nobody()?,
             is_open: std::sync::atomic::AtomicBool::new(false),
-            called: called.to_owned(),
+            words,
         })
     }
 
@@ -78,10 +134,14 @@ impl Page {
     /// The next password typed there; `wrong`, the page of one that was not it, asks again.
     pub(crate) async fn typed(&self, wrong: Option<Typed>) -> std::io::Result<Typed> {
         if let Some(wrong) = wrong {
-            answer(wrong.stream, "200 OK", &self.form(true)).await;
+            self.asks(wrong.stream, "", true).await;
         }
         loop {
             let (mut stream, _) = self.listener.accept().await?;
+            if !is_theirs(&stream) {
+                answer(stream, "404 Not Found", "<p>There is nothing here.</p>").await;
+                continue;
+            }
             // One that says nothing holds nobody else up for long.
             let Ok(Some((head, body))) = tokio::time::timeout(PATIENCE, read(&mut stream)).await
             else {
@@ -109,7 +169,7 @@ impl Page {
                             self.word, self.path
                         );
                         // Open once it was given to somebody whole.
-                        if answer_with(stream, "200 OK", &word, &self.form(false)).await {
+                        if self.asks(stream, &word, false).await {
                             self.is_open.store(true, Relaxed);
                         }
                     } else {
@@ -124,8 +184,16 @@ impl Page {
                             || field(&body, "word").as_deref() == Some(self.word.as_str())) =>
                 {
                     match field(&body, "password") {
-                        Some(password) => return Ok(Typed { password, stream }),
-                        None => answer(stream, "200 OK", &self.form(false)).await,
+                        Some(password) => {
+                            return Ok(Typed {
+                                password,
+                                stream,
+                                right: self.words.right,
+                            });
+                        }
+                        None => {
+                            self.asks(stream, "", false).await;
+                        }
                     }
                 }
                 _ => answer(stream, "404 Not Found", "<p>There is nothing here.</p>").await,
@@ -133,23 +201,66 @@ impl Page {
         }
     }
 
+    /// It is over, whatever came of it: whoever comes to it until its form has gone is told so, and its port is
+    /// nobody else's meanwhile.
+    pub(crate) fn ends(self) {
+        tokio::spawn(async move {
+            let says_so = async {
+                while let Ok((stream, _)) = self.listener.accept().await {
+                    let said = "<p>This page is over, and what you type in it goes nowhere. Go back to \
+                                your editor.</p>";
+                    answer(stream, "410 Gone", said).await;
+                }
+            };
+            let _ = tokio::time::timeout_at(self.until, says_so).await;
+        });
+    }
+
+    /// Answer with its form, `header` too, which goes by itself once nobody waits for it; whether it was sent whole.
+    async fn asks(&self, stream: TcpStream, header: &str, wrong: bool) -> bool {
+        let left = self.until - tokio::time::Instant::now();
+        let header = format!("{header}refresh: {}; url=about:blank\r\n", left.as_secs());
+        answer_with(stream, "200 OK", &header, &self.form(wrong)).await
+    }
+
     fn form(&self, wrong: bool) -> String {
-        let called = escaped(&self.called);
+        let Words {
+            label,
+            button,
+            about,
+            ..
+        } = &self.words;
         let wrong = if wrong {
-            "<p>That is not its password.</p>"
+            format!("<p>{}</p>", self.words.wrong)
         } else {
-            ""
+            String::new()
         };
         format!(
-            "{wrong}<form method=\"post\" action=\"{}\"><p><label for=\"password\">The password \
-             of {called}</label></p><p><input type=\"hidden\" name=\"word\" value=\"{}\"><input \
-             id=\"password\" name=\"password\" type=\"password\" \
-             autocomplete=\"off\" autofocus required> <button>Open it</button></p></form><p>It \
-             goes to oath on this computer, which opens the file with it and keeps it nowhere. \
-             Neither your editor nor a model is given it.</p>",
-            self.path, self.word
+            "{wrong}<form method=\"post\" action=\"{}\"><p><label \
+             for=\"password\">{}</label></p><p><input type=\"hidden\" name=\"word\" \
+             value=\"{}\"><input id=\"password\" name=\"password\" type=\"password\" \
+             autocomplete=\"off\" autofocus required> \
+             <button>{button}</button></p></form><p>{about}</p>",
+            self.path,
+            escaped(label),
+            self.word
         )
     }
+}
+
+/// Whether the one at the other end of `stream` is this process's own person: nobody else of this computer's is let
+/// in, and neither is one it cannot be told of.
+fn is_theirs(stream: &TcpStream) -> bool {
+    let (Ok(theirs), Ok(ours)) = (stream.peer_addr(), stream.local_addr()) else {
+        return false;
+    };
+    let read = |path: &str| std::fs::read_to_string(path).unwrap_or_default();
+    let status = read("/proc/self/status");
+    let me = (status.lines())
+        .find_map(|line| line.strip_prefix("Uid:"))
+        .and_then(|ids| ids.split_whitespace().next())
+        .and_then(|id| id.parse::<u32>().ok());
+    me.is_some() && oath_core::address::owner_in(&read("/proc/net/tcp"), theirs, ours) == me
 }
 
 /// The head of a request and its body, within bounds.
@@ -279,7 +390,9 @@ pub(crate) mod tests {
     // when one is not it and asks again; and answers nothing anywhere else.
     #[tokio::test]
     async fn a_page_takes_a_password_and_asks_again_for_one_that_is_not_it() {
-        let page = Page::open("a <b> & c.pdf").await.unwrap();
+        let page = Page::open("a <b> & c.pdf", Duration::from_secs(60))
+            .await
+            .unwrap();
         let address = page.address().unwrap();
         assert!(address.starts_with("http://127.0.0.1:"));
         let person = tokio::spawn(async move {
@@ -309,8 +422,19 @@ pub(crate) mod tests {
         let second = page.typed(Some(first)).await.unwrap();
         assert_eq!(second.password(), "open sesame!");
         second.right().await;
+        let gone = page.address().unwrap();
+        page.ends();
+        let over = asked(&gone, "POST", "", "password=late").await;
+        assert!(
+            over.starts_with("HTTP/1.1 410") && !over.contains("<form"),
+            "{over}"
+        );
         let (form, elsewhere, empty, wrong, right) = person.await.unwrap();
         assert!(form.contains("a &lt;b&gt; &amp; c.pdf"), "{form}");
+        assert!(
+            form.contains("refresh: ") && form.contains("url=about:blank"),
+            "{form}"
+        );
         assert!(form.contains("type=\"password\"") && form.contains("cache-control: no-store"));
         assert!(elsewhere.starts_with("HTTP/1.1 404"), "{elsewhere}");
         assert!(empty.contains("<form") && !empty.contains("not its password"));

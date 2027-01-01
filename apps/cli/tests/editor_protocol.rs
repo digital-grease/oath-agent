@@ -3,6 +3,7 @@
 //! whatever it came to, a close that stops what is at work and shows its end, one request
 //! cancelled and nothing beside it, and a session told of after the answer that opened it.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -588,6 +589,8 @@ struct Does {
     asked: usize,
     /// Whether the connection ends where a replay would be said to be whole.
     ends_a_replay: bool,
+    /// How long a replay is before it is said to be whole.
+    replays_for: Option<Duration>,
     /// The session's own agent, as its host last said.
     root: Value,
 }
@@ -605,7 +608,7 @@ impl Between {
                 let (mut from_adapter, mut to_adapter) = listener.accept().await.unwrap();
                 let (mut from_host, mut to_host) =
                     oath_protocol::transport::connect(&to).await.unwrap();
-                let held: Arc<Mutex<Option<(String, Duration)>>> = Arc::default();
+                let held: Arc<Mutex<HashMap<String, Duration>>> = Arc::default();
                 let (does, holding) = (Arc::clone(&all), Arc::clone(&held));
                 tokio::spawn(async move {
                     while let Ok(Some(asked)) = from_adapter.read::<Value>().await {
@@ -616,7 +619,7 @@ impl Between {
                             {
                                 does.asked += 1;
                                 let id = asked["id"].as_str().unwrap().to_owned();
-                                *holding.lock().unwrap() = Some((id, long));
+                                holding.lock().unwrap().insert(id, long);
                             }
                         }
                         if to_host.write(&asked).await.is_err() {
@@ -651,9 +654,10 @@ impl Between {
                         if root.is_string() {
                             does.lock().unwrap().root = root.clone();
                         }
-                        let long = (held.lock().unwrap())
-                            .take_if(|(id, _)| said["id"] == json!(*id))
-                            .map(|(_, long)| long);
+                        let whole = said["event"] == "session.caught_up";
+                        let long = (said["id"].as_str())
+                            .and_then(|id| held.lock().unwrap().remove(id))
+                            .or_else(|| does.lock().unwrap().replays_for.filter(|_| whole));
                         let out = out.clone();
                         match long {
                             None => drop(out.send(said)),
@@ -756,6 +760,66 @@ async fn nothing_waits_for_ever_for_a_host_that_went_away() {
         .await
         .unwrap();
     assert_eq!(ended["stopReason"], "end_turn");
+    editor.close().await;
+    host.stop().await;
+}
+
+// A session opened while those there were are still attached again is opened, and what was missed of it is shown, once: what
+// is asked meanwhile waits for that, and none takes what another waits for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_session_opened_as_its_host_is_met_again_is_opened_and_misses_nothing() {
+    let here = json!({ "kind": "RESPOND", "finish_reason": "STOP",
+                       "items": [{ "kind": "ASSISTANT_TEXT", "text": "here" }] });
+    let host = Host::start(&json!({ "turns": [here, here, here, here] }).to_string()).await;
+    let folder = host.folder("met", false).await;
+    let between = Between::of(&host);
+    let mut editor = Editor::start(&between.endpoint);
+    editor.initialize().await;
+    let mut sessions = Vec::new();
+    for _ in 0..4 {
+        sessions.push(editor.open(&folder).await);
+    }
+    let (person, _events) = host.person().await;
+    // In whatever order those are attached, one after another, one of these is the second: that is when the first's replay
+    // is whole, and what is opened meanwhile is not yet.
+    for session in &sessions {
+        between.tells.send(None).unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        person
+            .call(Request::SessionPrompt(SessionPromptParams {
+                session_id: session.parse().unwrap(),
+                text: "while you were away".into(),
+                attachments: Vec::new(),
+                integration_prompt: None,
+                intent: Some(TurnIntent::Interactive),
+            }))
+            .await
+            .unwrap();
+        while endings(&host, session).await.is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        between.does.lock().unwrap().replays_for = Some(Duration::from_millis(300));
+        between.holds("session.attach", Duration::ZERO);
+        let listing = editor.ask("session/list", json!({ "cwd": folder })).await;
+        between.is_asked().await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let opens = json!({ "sessionId": session, "cwd": folder, "mcpServers": [] });
+        let mut seen = Vec::new();
+        let resumed = editor.call("session/resume", opens, &mut seen).await;
+        assert!(resumed.is_ok(), "{resumed:?}");
+        between.does.lock().unwrap().replays_for = None;
+        let shown = |kind: &str| -> Vec<String> {
+            updates(&seen, kind)
+                .filter(|m| m["params"]["sessionId"] == session.as_str())
+                .map(|m| m["params"]["update"]["content"]["text"].to_string())
+                .collect()
+        };
+        assert_eq!(shown("user_message_chunk"), ["\"while you were away\""]);
+        assert_eq!(shown("agent_message_chunk").concat(), "\"here\"");
+        if !seen.iter().any(|m| m["id"] == json!(listing)) {
+            editor.answer(listing, &mut Vec::new()).await.unwrap();
+        }
+    }
     editor.close().await;
     host.stop().await;
 }

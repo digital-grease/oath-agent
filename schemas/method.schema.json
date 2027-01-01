@@ -364,6 +364,11 @@
       "const": "model.list"
     },
     {
+      "description": "Say who is signed in to what answers this host's agents.",
+      "type": "string",
+      "const": "model.status"
+    },
+    {
       "description": "Restart a session's Python kernel, saving its namespace first, or\nsetting it aside when the person asks for a clean one: the session's\nperson's act.",
       "type": "string",
       "const": "kernel.restart"

@@ -268,11 +268,14 @@ async fn a_sign_in_begins_by_saying_who_to_its_own_person_alone() {
                  0: 0100007F:05AF 0100007F:9C40 01 00000000:00000000 00:00000000 00000000  1000 0 1\n\
                  1: 0100007F:9C40 0100007F:05AF 01 00000000:00000000 00:00000000 00000000  1001 0 2\n";
     assert_eq!(
-        owner_in(table, theirs, ours),
+        oath_core::address::owner_in(table, theirs, ours),
         Some(1001),
         "their end, never ours"
     );
-    assert_eq!(owner_in(table, at("127.0.0.1:40001"), ours), None);
+    assert_eq!(
+        oath_core::address::owner_in(table, at("127.0.0.1:40001"), ours),
+        None
+    );
 }
 
 // Renewal is due five minutes before expiry, or with no expiry known.

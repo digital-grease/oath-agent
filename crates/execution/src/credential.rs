@@ -498,6 +498,7 @@ impl HostCredentialResolver {
         sources: &[CredentialSource],
     ) -> Result<(FoundIn, Secret), CredentialError> {
         let mut reasons = Vec::new();
+        let mut unread = false;
         for source in sources {
             let found = match source {
                 CredentialSource::Keyring { service, account } => {
@@ -508,7 +509,9 @@ impl HostCredentialResolver {
                             None
                         }
                         Err(detail) => {
-                            let why = self.keyring.reachable().err().unwrap_or(detail);
+                            let none = self.keyring.reachable().err();
+                            unread |= none.is_none();
+                            let why = none.unwrap_or(detail);
                             reasons.push(format!("the keyring could not be reached ({why})"));
                             None
                         }
@@ -602,6 +605,7 @@ impl HostCredentialResolver {
         Err(CredentialError::Missing {
             binding: name.to_owned(),
             reasons,
+            unread,
         })
     }
 }
@@ -876,6 +880,7 @@ mod tests {
                     "`ANTHROPIC_API_KEY` is not set".into(),
                     "store one with `oath model key set anthropic`".into(),
                 ],
+                unread: false,
             }
         );
     }

@@ -65,6 +65,29 @@ impl Env {
         self.dir.path().join("state/oath/accounts")
     }
 
+    /// Declare the one deployment there is, on the plan of the account `chatgpt`.
+    fn is_answered_on_the_plan(&self) {
+        let config = self.dir.path().join("config/oath");
+        std::fs::write(
+            config.join("models.toml"),
+            format!(
+                "schema_version = 1\n[models.gpt]\nfamily = \"gpt\"\nversion = \"1\"\n\
+                 context_limit = 128000\noutput_limit = 4096\ntools = true\n\
+                 [deployments.gpt-plan]\nmodel = \"gpt\"\nprovider = \"openai\"\n\
+                 provider_model = \"model-plan\"\nendpoint = \"{}/v1/responses\"\n\
+                 credential = \"gpt-plan\"\n",
+                self.base
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            config.join("credentials.toml"),
+            "schema_version = 1\n[credentials.gpt-plan]\ndeployment = \"gpt-plan\"\n\
+             type = \"SUBSCRIPTION\"\naccount = \"chatgpt\"\n",
+        )
+        .unwrap();
+    }
+
     /// Sign `account` in, playing the browser.
     fn login(&self, account: &str) -> String {
         self.signing_in(self.command().args([
@@ -192,25 +215,7 @@ fn a_person_signs_in_and_the_account_is_kept_for_them_alone() {
 fn a_turn_through_the_binary_is_answered_on_the_plan() {
     let env = Env::new();
     env.login("chatgpt");
-    let config = env.dir.path().join("config/oath");
-    std::fs::write(
-        config.join("models.toml"),
-        format!(
-            "schema_version = 1\n[models.gpt]\nfamily = \"gpt\"\nversion = \"1\"\n\
-             context_limit = 128000\noutput_limit = 4096\ntools = true\n\
-             [deployments.gpt-plan]\nmodel = \"gpt\"\nprovider = \"openai\"\n\
-             provider_model = \"model-plan\"\nendpoint = \"{}/v1/responses\"\n\
-             credential = \"gpt-plan\"\n",
-            env.base
-        ),
-    )
-    .unwrap();
-    std::fs::write(
-        config.join("credentials.toml"),
-        "schema_version = 1\n[credentials.gpt-plan]\ndeployment = \"gpt-plan\"\n\
-         type = \"SUBSCRIPTION\"\naccount = \"chatgpt\"\n",
-    )
-    .unwrap();
+    env.is_answered_on_the_plan();
     let workspace = env.workspace();
     let workspace = workspace.to_str().unwrap();
     let session = ok(&env.oath(&[
@@ -259,6 +264,68 @@ fn a_turn_through_the_binary_is_answered_on_the_plan() {
         String::from_utf8_lossy(&limited.stderr)
     );
     assert!(said.contains("chatgpt.com/settings/usage"), "{said}");
+}
+
+// A daemon whose account was signed out says that it is, and holds its deployment; once the person has signed in again it
+// is answered on the plan, with nothing restarted and without waiting out what it was held for.
+#[test]
+fn a_person_who_signs_in_again_is_answered_with_no_restart() {
+    let env = Env::new();
+    env.login("chatgpt");
+    env.is_answered_on_the_plan();
+    *env.fake.answer.lock().unwrap() = Answer::Text("hello from the plan".into());
+    let socket = env.dir.path().join("run/s");
+    let socket = socket.to_str().unwrap();
+    let workspace = env.workspace();
+    let _daemon = Started::new(
+        env.command()
+            .args(["--socket", socket, "daemon", "run", "--workspace"])
+            .arg(&workspace)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let waits = |seconds| std::time::Instant::now() + std::time::Duration::from_secs(seconds);
+    let pause = || std::thread::sleep(std::time::Duration::from_millis(200));
+    let deadline = waits(30);
+    while std::os::unix::net::UnixStream::connect(socket).is_err() {
+        assert!(std::time::Instant::now() < deadline, "it never served");
+        pause();
+    }
+    let session = ok(&env.oath(&["--socket", socket, "session", "new", "--objective", "hello"]))
+        .trim()
+        .to_owned();
+    let asks = || {
+        let ran = env.oath(&[
+            "--socket",
+            socket,
+            "session",
+            "prompt",
+            &session,
+            "say hello",
+        ]);
+        let said = [ran.stdout, ran.stderr].concat();
+        String::from_utf8_lossy(&said).into_owned()
+    };
+    assert!(asks().contains("hello from the plan"));
+    ok(&env.oath(&["model", "logout", "chatgpt"]));
+    for _ in 0..2 {
+        let said = asks();
+        assert!(!said.contains("hello from the plan"), "{said}");
+    }
+    env.login("chatgpt");
+    // Far sooner than the ten minutes it would be held.
+    let deadline = waits(20);
+    loop {
+        let said = asks();
+        if said.contains("hello from the plan") {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "{said}");
+        pause();
+    }
 }
 
 // Signing out ends the session at the issuer and forgets it here; the account

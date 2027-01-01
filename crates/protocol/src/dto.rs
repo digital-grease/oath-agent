@@ -174,11 +174,130 @@ impl From<oath_core::agent::AgentStatus> for AgentState {
     }
 }
 
+/// Whether a host's agents can be answered with nobody signing in first. Closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum SignedIn {
+    /// By a credential that is there and nobody refused.
+    Yes,
+    /// Not before somebody signs in or gives a key: each is absent, or was refused.
+    No,
+    /// By a model that asks for none.
+    NotNeeded,
+    /// Not before a model is set up: none may answer an agent.
+    NothingSet,
+    /// The host could not read whether a credential is there.
+    Unknown,
+}
+
+/// What a credential is. Closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum CredentialSort {
+    /// A key.
+    ApiKey,
+    /// A plan of an account a person signed in to.
+    Plan,
+    /// An identity something else vouches for.
+    Identity,
+}
+
+/// Whether a credential may be used. Closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum CredentialStanding {
+    /// It is there, and nobody has refused it.
+    Usable,
+    /// There is none.
+    Absent,
+    /// Its provider refused it, and there has been no other since.
+    Refused,
+    /// The host could not read whether there is one.
+    Unread,
+}
+
+/// A credential that a host's agents are answered by.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct CredentialSummary {
+    /// What its person called it.
+    pub name: String,
+    /// What it is.
+    pub sort: CredentialSort,
+    /// Whether it may be used.
+    pub standing: CredentialStanding,
+    /// The deployments it is for.
+    pub deployments: Vec<String>,
+}
+
+/// What an agent says of its work as it does it, each a line of its own words.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ProgressSummary {
+    /// What is done. Absent when nothing, as each of these.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub completed: Vec<String>,
+    /// What it is at.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub current: Vec<String>,
+    /// What cannot go on.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocked: Vec<String>,
+    /// What is not settled yet.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unresolved: Vec<String>,
+}
+
+impl ProgressSummary {
+    /// What `state` says of its task's work.
+    #[must_use]
+    pub fn from_domain(state: &oath_core::task::TaskState) -> Self {
+        Self {
+            completed: state.completed.clone(),
+            current: state.current.clone(),
+            blocked: state.blocked.clone(),
+            unresolved: state.unresolved.clone(),
+        }
+    }
+}
+
+/// What a worker was given to do, as it was given it: a child agent, or an agent program.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct AssignmentSummary {
+    /// What it is for.
+    pub objective: String,
+    /// What it must deliver, where that was said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deliverable: Option<String>,
+    /// What counts as done. Absent when none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub success_criteria: Vec<String>,
+    /// The terms it is bound by. Absent when none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub constraints: Vec<String>,
+    /// The paths it was pointed at. Absent when none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
+}
+
+impl AssignmentSummary {
+    /// What `task`'s contract gives its worker.
+    #[must_use]
+    pub fn from_domain(task: &oath_core::task::Task) -> Self {
+        Self {
+            objective: task.objective.clone(),
+            deliverable: task.deliverable.clone(),
+            success_criteria: task.success_criteria.clone(),
+            constraints: task.constraint_words(),
+            files: task.context_spec.files.clone(),
+        }
+    }
+}
+
 /// An agent as a client sees it.
 ///
 /// Both list the session's agents among what a snapshot carries. What a client
-/// needs is which agents exist, what each is doing, and how they are related;
-/// the grant, the budget and the workspace are host concerns and are not here.
+/// needs is which agents exist, what each is doing and for what, how they are related,
+/// and where the files it shows of one are; the grant, the budget and the rest of the
+/// workspace are host concerns and are not here.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct AgentSummary {
     /// Stable identity.
@@ -191,6 +310,15 @@ pub struct AgentSummary {
     pub parent_agent_id: Option<AgentId>,
     /// Distance from the root. Zero for the root itself.
     pub depth: u32,
+    /// The name of the profile it was made from. Additive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    /// What its task is for, its first words. Additive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub objective: Option<String>,
+    /// The folder it works in, where that is a copy of its own and not the session's. Additive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
 }
 
 impl AgentSummary {
@@ -203,6 +331,26 @@ impl AgentSummary {
             status: agent.status.into(),
             parent_agent_id: agent.lineage.parent_agent_id,
             depth: agent.lineage.depth,
+            profile: None,
+            objective: None,
+            folder: None,
+        }
+    }
+
+    /// The same, with the profile it was made from, the first words of what its task is for and the folder
+    /// of its own, as the caller read them.
+    #[must_use]
+    pub fn given(
+        self,
+        profile: Option<String>,
+        objective: Option<String>,
+        folder: Option<String>,
+    ) -> Self {
+        Self {
+            profile,
+            objective,
+            folder,
+            ..self
         }
     }
 }
@@ -965,6 +1113,9 @@ pub struct ProgramTaskSummary {
     pub role: ProgramRoleName,
     /// What the task is for, its first words.
     pub objective: String,
+    /// The folder it works in, where that is a copy of its own and not the session's. Additive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
     /// Where it is.
     pub state: ProgramTaskState,
     /// Why it is paused, where it is.
@@ -1432,6 +1583,10 @@ pub struct SessionSnapshot {
     pub session: SessionSummary,
     /// The root task, when one exists.
     pub root_task: Option<TaskSummary>,
+    /// What its own agent says of its work, as it is now: where the session's history is another's before its own, as a
+    /// fork's is, its events alone do not tell. Additive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<ProgressSummary>,
     /// Tasks currently in flight.
     pub active_tasks: Vec<TaskSummary>,
     /// The agents working the session.
@@ -1741,6 +1896,9 @@ pub struct PendingApproval {
     pub operation_id: Option<oath_core::ids::OperationId>,
     /// The agent it is for, as `approval.requested` names it.
     pub agent_id: AgentId,
+    /// The agent program's task it is for, where one asks, as `approval.requested` names it. Additive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program_task_id: Option<oath_core::ids::ProgramTaskId>,
     /// The capability asked for, in its textual form.
     pub capability: String,
     /// What it would apply to, described.
@@ -1976,6 +2134,7 @@ impl PendingApproval {
             approval_id: request.id,
             operation_id: request.operation_id,
             agent_id: request.requesting_agent_id,
+            program_task_id: None,
             capability: request.capability.to_string(),
             resource: describe_resource(&request.resource_scope, extension),
             reason: request.reason.clone(),
@@ -3512,6 +3671,7 @@ mod tests {
         let snapshot = SessionSnapshot {
             session: SessionSummary::from_domain(&domain_session()),
             root_task: None,
+            progress: None,
             active_tasks: Vec::new(),
             agents: Vec::new(),
             current_turn_id: None,
@@ -3556,6 +3716,7 @@ mod tests {
         let mut snapshot = SessionSnapshot {
             session: SessionSummary::from_domain(&domain_session()),
             root_task: None,
+            progress: None,
             active_tasks: Vec::new(),
             agents: Vec::new(),
             current_turn_id: None,
@@ -3955,6 +4116,7 @@ mod tests {
         let snapshot = SessionSnapshot {
             session: SessionSummary::from_domain(&domain_session()),
             root_task: None,
+            progress: None,
             active_tasks: Vec::new(),
             agents: Vec::new(),
             current_turn_id: None,
@@ -4001,6 +4163,7 @@ mod tests {
         let snapshot = SessionSnapshot {
             session: SessionSummary::from_domain(&domain_session()),
             root_task: None,
+            progress: None,
             active_tasks: Vec::new(),
             agents: Vec::new(),
             current_turn_id: None,

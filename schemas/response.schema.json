@@ -779,6 +779,23 @@
       ]
     },
     {
+      "description": "See [`ModelStatusResult`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "model.status"
+        },
+        "result": {
+          "$ref": "#/$defs/ModelStatusResult"
+        }
+      },
+      "required": [
+        "method",
+        "result"
+      ]
+    },
+    {
       "description": "See [`ConfigInspectResult`].",
       "type": "object",
       "properties": {
@@ -1871,6 +1888,17 @@
             }
           ]
         },
+        "progress": {
+          "description": "What its own agent says of its work, as it is now: where the session's history is another's before its own, as a\nfork's is, its events alone do not tell. Additive.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProgressSummary"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "active_tasks": {
           "description": "Tasks currently in flight.",
           "type": "array",
@@ -2108,8 +2136,42 @@
         "cursor"
       ]
     },
+    "ProgressSummary": {
+      "description": "What an agent says of its work as it does it, each a line of its own words.",
+      "type": "object",
+      "properties": {
+        "completed": {
+          "description": "What is done. Absent when nothing, as each of these.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "current": {
+          "description": "What it is at.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "blocked": {
+          "description": "What cannot go on.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "unresolved": {
+          "description": "What is not settled yet.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
     "AgentSummary": {
-      "description": "An agent as a client sees it.\n\nBoth list the session's agents among what a snapshot carries. What a client\nneeds is which agents exist, what each is doing, and how they are related;\nthe grant, the budget and the workspace are host concerns and are not here.",
+      "description": "An agent as a client sees it.\n\nBoth list the session's agents among what a snapshot carries. What a client\nneeds is which agents exist, what each is doing and for what, how they are related,\nand where the files it shows of one are; the grant, the budget and the rest of the\nworkspace are host concerns and are not here.",
       "type": "object",
       "properties": {
         "agent_id": {
@@ -2140,6 +2202,27 @@
           "type": "integer",
           "format": "uint32",
           "minimum": 0
+        },
+        "profile": {
+          "description": "The name of the profile it was made from. Additive.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "objective": {
+          "description": "What its task is for, its first words. Additive.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "folder": {
+          "description": "The folder it works in, where that is a copy of its own and not the session's. Additive.",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
@@ -2421,6 +2504,17 @@
           "description": "The agent it is for, as `approval.requested` names it.",
           "$ref": "#/$defs/AgentId"
         },
+        "program_task_id": {
+          "description": "The agent program's task it is for, where one asks, as `approval.requested` names it. Additive.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProgramTaskId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "capability": {
           "description": "The capability asked for, in its textual form.",
           "type": "string"
@@ -2507,6 +2601,11 @@
       "description": "Opaque durable identifier of the form `approval_<uuid>`.",
       "type": "string",
       "pattern": "^approval_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "ProgramTaskId": {
+      "description": "Opaque durable identifier of the form `program_task_<uuid>`.",
+      "type": "string",
+      "pattern": "^program_task_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
     },
     "ApprovalRiskLevel": {
       "description": "How much a question puts at stake (risk, in the protocol's own spelling).\nExplanatory only; it authorizes nothing.",
@@ -2925,6 +3024,13 @@
           "description": "What the task is for, its first words.",
           "type": "string"
         },
+        "folder": {
+          "description": "The folder it works in, where that is a copy of its own and not the session's. Additive.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "state": {
           "description": "Where it is.",
           "$ref": "#/$defs/ProgramTaskState"
@@ -3046,11 +3152,6 @@
         "limits",
         "created_at"
       ]
-    },
-    "ProgramTaskId": {
-      "description": "Opaque durable identifier of the form `program_task_<uuid>`.",
-      "type": "string",
-      "pattern": "^program_task_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
     },
     "ProgramRoleName": {
       "description": "What an agent program was asked to be (converted role).",
@@ -7757,6 +7858,133 @@
         "name",
         "family",
         "version"
+      ]
+    },
+    "ModelStatusResult": {
+      "description": "Result of [`Method::ModelStatus`]: whether an agent of this host's can be answered, and by what of its person's. Never a\nkey, a token or whose account it is: each by the name its person gave it.",
+      "type": "object",
+      "properties": {
+        "state": {
+          "description": "Whether one can.",
+          "$ref": "#/$defs/SignedIn"
+        },
+        "credentials": {
+          "description": "What they are answered by, in the order the deployments are configured in.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/CredentialSummary"
+          }
+        }
+      },
+      "required": [
+        "state",
+        "credentials"
+      ]
+    },
+    "SignedIn": {
+      "description": "Whether a host's agents can be answered with nobody signing in first. Closed.",
+      "oneOf": [
+        {
+          "description": "By a credential that is there and nobody refused.",
+          "type": "string",
+          "const": "YES"
+        },
+        {
+          "description": "Not before somebody signs in or gives a key: each is absent, or was refused.",
+          "type": "string",
+          "const": "NO"
+        },
+        {
+          "description": "By a model that asks for none.",
+          "type": "string",
+          "const": "NOT_NEEDED"
+        },
+        {
+          "description": "Not before a model is set up: none may answer an agent.",
+          "type": "string",
+          "const": "NOTHING_SET"
+        },
+        {
+          "description": "The host could not read whether a credential is there.",
+          "type": "string",
+          "const": "UNKNOWN"
+        }
+      ]
+    },
+    "CredentialSummary": {
+      "description": "A credential that a host's agents are answered by.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "description": "What its person called it.",
+          "type": "string"
+        },
+        "sort": {
+          "description": "What it is.",
+          "$ref": "#/$defs/CredentialSort"
+        },
+        "standing": {
+          "description": "Whether it may be used.",
+          "$ref": "#/$defs/CredentialStanding"
+        },
+        "deployments": {
+          "description": "The deployments it is for.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "name",
+        "sort",
+        "standing",
+        "deployments"
+      ]
+    },
+    "CredentialSort": {
+      "description": "What a credential is. Closed.",
+      "oneOf": [
+        {
+          "description": "A key.",
+          "type": "string",
+          "const": "API_KEY"
+        },
+        {
+          "description": "A plan of an account a person signed in to.",
+          "type": "string",
+          "const": "PLAN"
+        },
+        {
+          "description": "An identity something else vouches for.",
+          "type": "string",
+          "const": "IDENTITY"
+        }
+      ]
+    },
+    "CredentialStanding": {
+      "description": "Whether a credential may be used. Closed.",
+      "oneOf": [
+        {
+          "description": "It is there, and nobody has refused it.",
+          "type": "string",
+          "const": "USABLE"
+        },
+        {
+          "description": "There is none.",
+          "type": "string",
+          "const": "ABSENT"
+        },
+        {
+          "description": "Its provider refused it, and there has been no other since.",
+          "type": "string",
+          "const": "REFUSED"
+        },
+        {
+          "description": "The host could not read whether there is one.",
+          "type": "string",
+          "const": "UNREAD"
+        }
       ]
     },
     "ConfigInspectResult": {

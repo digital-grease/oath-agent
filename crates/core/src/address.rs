@@ -290,6 +290,33 @@ fn refused_v6(address: Ipv6Addr) -> Option<RefusedClass> {
     }
 }
 
+/// Whose process holds the end `theirs` of the connection to `ours`, as the kernel's `table` of
+/// connections says; nothing where no row is that end, which this process's own end is not.
+#[must_use]
+pub fn owner_in(
+    table: &str,
+    theirs: std::net::SocketAddr,
+    ours: std::net::SocketAddr,
+) -> Option<u32> {
+    let written = |at: std::net::SocketAddr| {
+        let std::net::IpAddr::V4(ip) = at.ip() else {
+            return None;
+        };
+        Some(format!(
+            "{:08X}:{:04X}",
+            u32::from_ne_bytes(ip.octets()),
+            at.port()
+        ))
+    };
+    let (theirs, ours) = (written(theirs)?, written(ours)?);
+    table.lines().skip(1).find_map(|row| {
+        let columns: Vec<&str> = row.split_whitespace().collect();
+        let is_theirs =
+            columns.get(1) == Some(&theirs.as_str()) && columns.get(2) == Some(&ours.as_str());
+        is_theirs.then(|| columns.get(7)?.parse().ok()).flatten()
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

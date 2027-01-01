@@ -193,6 +193,19 @@ pub struct RegisteredDeployment {
     /// Whether its credential is got again as it runs out, so one refused may
     /// be put right with no restart.
     pub renewed_credential: bool,
+    /// The credential it is reached with, where it takes one.
+    pub reached_by: Option<ReachedBy>,
+}
+
+/// The credential a deployment is reached with.
+#[derive(Debug, Clone)]
+pub struct ReachedBy {
+    /// Its binding's name.
+    pub binding: String,
+    /// What kind it is.
+    pub kind: crate::credential::CredentialKind,
+    /// How what is there of it is read; none where that is asked for as a call is made.
+    pub now: Option<crate::health::CredentialNow>,
 }
 
 /// How many calls a deployment on this host's network serves at once when it
@@ -231,7 +244,15 @@ impl RegisteredDeployment {
             slots,
             plan_account: None,
             renewed_credential: false,
+            reached_by: None,
         }
+    }
+
+    /// Say what it is reached with, so that one refused is held against it only until another is there.
+    #[must_use]
+    pub fn reached_by(mut self, by: ReachedBy) -> Self {
+        self.reached_by = Some(by);
+        self
     }
 
     /// Mark it served on `account`'s ChatGPT plan.

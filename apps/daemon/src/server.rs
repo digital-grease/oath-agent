@@ -1640,6 +1640,7 @@ impl Daemon {
                     self.events.as_ref(),
                     self.artifacts.as_ref(),
                     session_id,
+                    self.runtime.state_dir(),
                     self.clock.now(),
                 )?;
                 // The host's default level, for a session with none of its
@@ -1945,6 +1946,19 @@ impl Daemon {
                 let by = identified(connection.principal)?;
                 let result = crate::proposals::checked(self.runtime.as_ref(), by, &params).await?;
                 Ok((Response::SettingCheck(result), None))
+            }
+
+            Request::ModelStatus(oath_protocol::command::ModelStatusParams { again }) => {
+                // Beside the connection's other work: a keyring may ask its person first.
+                let runtime = Arc::clone(&self.runtime);
+                let access = tokio::task::spawn_blocking(move || runtime.agents_access(again))
+                    .await
+                    .map_err(|error| {
+                        DaemonError::Runtime(oath_runtime::RuntimeError::Refused(format!(
+                            "who is signed in could not be read: {error}"
+                        )))
+                    })?;
+                Ok((Response::ModelStatus(signed_in(&access)), None))
             }
 
             Request::ModelList(oath_protocol::command::ModelListParams {}) => {
@@ -3560,7 +3574,7 @@ impl Daemon {
                         // and let go of it.
                         if let DomainEvent::SessionDeleted(deleted) = &envelope.payload {
                             if attached.remove(&deleted.session_id).is_some()
-                                && let Some(mut frame) = frame_for(&self.db, self.events.as_ref(), &envelope)
+                                && let Some(mut frame) = frame_for(&self.db, self.events.as_ref(), self.runtime.state_dir(), &envelope)
                             {
                                 frame.session_id = Some(deleted.session_id);
                                 connection.send_frame(&frame).await;
@@ -3586,7 +3600,7 @@ impl Daemon {
                         while let Ok(delta) = transient.try_recv() {
                             send_delta(&connection, &attached, &delta).await;
                         }
-                        if let Some(frame) = frame_for(&self.db, self.events.as_ref(), &envelope) {
+                        if let Some(frame) = frame_for(&self.db, self.events.as_ref(), self.runtime.state_dir(), &envelope) {
                             connection.send_frame(&frame).await;
                         }
                         attached.insert(session_id, envelope.global_seq);
@@ -3648,7 +3662,12 @@ impl Daemon {
             };
             let count = batch.len();
             for envelope in batch {
-                if let Some(mut frame) = frame_for(&self.db, self.events.as_ref(), &envelope) {
+                if let Some(mut frame) = frame_for(
+                    &self.db,
+                    self.events.as_ref(),
+                    self.runtime.state_dir(),
+                    &envelope,
+                ) {
                     // A frame names the session whose history it is
                     // delivered as, so an editor holding the parent open too
                     // routes it to the fork it asked for.
@@ -3891,6 +3910,44 @@ async fn write_loop(
     }
 }
 
+/// `access`, as a client is told it.
+fn signed_in(
+    access: &oath_runtime::models::AgentsAccess,
+) -> oath_protocol::command::ModelStatusResult {
+    use oath_protocol::dto::{CredentialSort, CredentialStanding, CredentialSummary, SignedIn};
+    use oath_runtime::models::{AccessKind, Standing};
+    let any = |is: Standing| access.each.iter().any(|one| one.is == is);
+    let state = if !access.any {
+        SignedIn::NothingSet
+    } else if any(Standing::Usable) {
+        SignedIn::Yes
+    } else if access.without {
+        SignedIn::NotNeeded
+    } else if any(Standing::Unread) {
+        SignedIn::Unknown
+    } else {
+        SignedIn::No
+    };
+    let credentials = (access.each.iter())
+        .map(|one| CredentialSummary {
+            name: one.binding.clone(),
+            sort: match one.kind {
+                AccessKind::Key => CredentialSort::ApiKey,
+                AccessKind::Plan => CredentialSort::Plan,
+                AccessKind::Identity => CredentialSort::Identity,
+            },
+            standing: match one.is {
+                Standing::Usable => CredentialStanding::Usable,
+                Standing::Absent => CredentialStanding::Absent,
+                Standing::Refused => CredentialStanding::Refused,
+                Standing::Unread => CredentialStanding::Unread,
+            },
+            deployments: one.deployments.clone(),
+        })
+        .collect();
+    oath_protocol::command::ModelStatusResult { state, credentials }
+}
+
 /// Send one streamed frame to `connection`, if it is attached to the
 /// frame's session: transient, with no cursor.
 async fn send_delta(
@@ -3916,6 +3973,37 @@ async fn send_delta(
     }
 }
 
+/// What a worker that `event` begins was given to do, and where it works, joined to its frame: a child agent, or
+/// an agent program.
+fn join_what_was_given(
+    db: &Database,
+    state_dir: Option<&std::path::Path>,
+    event: &DomainEvent,
+    data: &mut serde_json::Value,
+) -> DaemonResult<()> {
+    let (task, workspace, profile) = match event {
+        DomainEvent::AgentAdmitted(child) if child.parent_agent_id.is_some() => {
+            let profile =
+                oath_store::repository::agent::get_profile(&db.reader()?, child.profile_id)?;
+            (
+                child.task_id,
+                child.workspace_id,
+                profile.map(|profile| profile.name),
+            )
+        }
+        DomainEvent::ProgramTaskCreated(created) => {
+            let given = &created.program_task;
+            (given.task_id, given.workspace_id, None)
+        }
+        _ => return Ok(()),
+    };
+    if let Some(assignment) = crate::snapshot::assignment(db, task)? {
+        let folder = crate::snapshot::own_folder(db, state_dir, workspace)?;
+        oath_protocol::join_assignment(data, &assignment, profile.as_deref(), folder.as_deref());
+    }
+    Ok(())
+}
+
 /// The wire frame for a durable event, if it has a public name. A question
 /// says what the call it stalls sends: `approval.requested`'s frame joins
 /// its operation's recorded arguments, read from `db` and `events`, as the
@@ -3923,6 +4011,7 @@ async fn send_delta(
 fn frame_for(
     db: &Database,
     events: &dyn EventStore,
+    state_dir: Option<&std::path::Path>,
     envelope: &EventEnvelope,
 ) -> Option<EventFrame> {
     let event = public_name(&envelope.payload)?;
@@ -3975,6 +4064,13 @@ fn frame_for(
                 tracing::warn!(%error, "a call's window could not be read for its frame");
             }
         }
+        match oath_runtime::usage::served_by(db, completed.invocation_id) {
+            Ok(Some((model, level))) => oath_protocol::join_served(&mut data, &model, level),
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(%error, "what served a call could not be read for its frame");
+            }
+        }
     }
     // An agent program's work is shown under its own name.
     if let Some(task) = envelope.task_id {
@@ -3991,6 +4087,31 @@ fn frame_for(
                 tracing::warn!(%error, "whose work an event is could not be read for its frame");
             }
         }
+    }
+    if let DomainEvent::TaskStateUpdated(updated) = &envelope.payload
+        && updated.changed.iter().any(|field| {
+            use oath_core::task::TaskStateField as F;
+            matches!(
+                field,
+                F::Completed | F::Current | F::Blocked | F::Unresolved
+            )
+        })
+    {
+        let state = (db.reader()).and_then(|reader| task_repo::get_state(&reader, updated.task_id));
+        match state {
+            Ok(state) => {
+                if let Some(state) = state {
+                    let progress = oath_protocol::dto::ProgressSummary::from_domain(&state);
+                    oath_protocol::join_progress(&mut data, &progress);
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%error, "what an agent says of its work could not be read for its frame");
+            }
+        }
+    }
+    if let Err(error) = join_what_was_given(db, state_dir, &envelope.payload, &mut data) {
+        tracing::warn!(%error, "what a worker was given could not be read for its frame");
     }
     Some(EventFrame {
         protocol: ProtocolVersion::CURRENT.major,

@@ -38,6 +38,23 @@ pub(crate) struct ClientCapabilities {
     /// How it can put a question to its person.
     #[serde(default)]
     pub(crate) elicitation: Option<ClientElicitation>,
+    /// Present, as an object, when it shows sessions within one.
+    #[serde(default)]
+    pub(crate) subagents: Option<Value>,
+    /// Present, as an object, when it tells plans apart by their names.
+    #[serde(default)]
+    pub(crate) plan: Option<Value>,
+    /// How it lets its person sign in.
+    #[serde(default)]
+    pub(crate) auth: Option<ClientAuth>,
+}
+
+/// How an editor lets its person sign in.
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct ClientAuth {
+    /// Whether it runs this program again in a terminal they can type in.
+    #[serde(default)]
+    pub(crate) terminal: Option<bool>,
 }
 
 /// The ways the editor can put a question to its person.
@@ -58,6 +75,9 @@ pub(crate) struct ClientSessionCapabilities {
     /// Present, as an object, when it shows a `notice` update.
     #[serde(default)]
     pub(crate) notices: Option<Value>,
+    /// Present, as an object, when it shows that a conversation was made shorter.
+    #[serde(default)]
+    pub(crate) compaction: Option<Value>,
 }
 
 /// A program's name and version.
@@ -217,8 +237,54 @@ pub(crate) struct InitializeResponse {
     pub(crate) agent_capabilities: AgentCapabilities,
     /// What it is.
     pub(crate) agent_info: Implementation,
-    /// None: the person is the operating system's user.
-    pub(crate) auth_methods: Vec<Value>,
+    /// The ways to sign in to what answers the person's agents. oath itself asks for none: the person is the
+    /// operating system's user.
+    pub(crate) auth_methods: Vec<AuthMethod>,
+}
+
+/// A way to sign in.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct AuthMethod {
+    /// Its name.
+    pub(crate) id: String,
+    /// What a person is shown.
+    pub(crate) name: String,
+    /// More of it.
+    pub(crate) description: String,
+    /// `terminal`, where it is a command; absent where `authenticate` does it.
+    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
+    pub(crate) kind: Option<&'static str>,
+    /// What is added to the command the editor runs this by.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) args: Option<Vec<String>>,
+}
+
+/// `authenticate`'s parameters.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AuthenticateRequest {
+    /// The way.
+    pub(crate) method_id: String,
+}
+
+/// `auth/status`'s result, and what `auth/status_update` says.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct AuthStatus {
+    /// `authenticated`, `unauthenticated`, `not_required` or `unknown`.
+    pub(crate) state: &'static str,
+    /// The accounts there are to be used.
+    pub(crate) accounts: Vec<AuthAccount>,
+}
+
+/// One of them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct AuthAccount {
+    /// What its person calls it.
+    pub(crate) label: String,
+    /// What it is.
+    pub(crate) description: String,
+    /// Whether it is used: each that is there is, by the deployments that name it.
+    pub(crate) active: bool,
 }
 
 /// What this adapter offers.
@@ -233,6 +299,15 @@ pub(crate) struct AgentCapabilities {
     pub(crate) mcp_capabilities: McpCapabilities,
     /// Which further session methods are offered.
     pub(crate) session_capabilities: SessionCapabilities,
+    /// What is offered of signing in.
+    pub(crate) auth: AuthCapabilities,
+}
+
+/// What is offered of signing in. Not `logout`: a person may have several accounts, and it names none.
+#[derive(Debug, Serialize)]
+pub(crate) struct AuthCapabilities {
+    /// `auth/status`.
+    pub(crate) status: Marker,
 }
 
 /// What a prompt may hold beyond text and links.
@@ -466,6 +541,49 @@ pub(crate) enum SessionUpdate {
         #[serde(rename = "configOptions")]
         config_options: Vec<ConfigOption>,
     },
+    /// A child of the session's agent: that there is one, or what changed of it.
+    SubagentUpdate(SubagentUpdate),
+    /// What one of two sessions of the same tree said to the other.
+    #[serde(rename_all = "camelCase")]
+    SessionMessage {
+        /// It, in the session it is shown in.
+        message_id: String,
+        /// Who said it.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        sender_session_id: Option<String>,
+        /// To whom.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        recipient_session_id: Option<String>,
+        /// The same message in the sender's session, where it is shown there.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        sender_message_id: Option<String>,
+        /// The same in the recipient's.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        recipient_message_id: Option<String>,
+        /// What was said.
+        content: Vec<ContentBlock>,
+    },
+    /// What the conversation before this is to its agent from here on, made shorter.
+    #[serde(rename_all = "camelCase")]
+    CompactionUpdate {
+        /// Which time.
+        compaction_id: String,
+        /// `completed`.
+        status: &'static str,
+        /// What was kept of it.
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        summary: Vec<ContentBlock>,
+    },
+    /// What the session's agent means to do, whole.
+    Plan {
+        /// Each step.
+        entries: Vec<PlanEntry>,
+    },
+    /// The same, for an editor that tells plans apart.
+    PlanUpdate {
+        /// It.
+        plan: NamedPlan,
+    },
     /// What a list of sessions shows of it, where that changed.
     SessionInfoUpdate {
         /// What it is called now; none within for nothing any more.
@@ -475,6 +593,165 @@ pub(crate) enum SessionUpdate {
         #[serde(rename = "updatedAt", skip_serializing_if = "Option::is_none")]
         updated_at: Option<String>,
     },
+}
+
+/// What the session of an agent shows of a child it gave a task: what is absent stays as it was.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SubagentUpdate {
+    /// The child's own name as a session.
+    pub(crate) session_id: String,
+    /// What it is called.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) title: Option<String>,
+    /// What it is for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) description: Option<String>,
+    /// What the editor may ask of it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) capabilities: Option<Value>,
+    /// How it is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) state: Option<StateUpdate>,
+    /// Its folder, absolute, where that is not its parent's; none within for one that is there no more.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) cwd: Option<Option<String>>,
+}
+
+impl SubagentUpdate {
+    /// One of the child `session_id`, which says nothing of it yet.
+    pub(crate) const fn of(session_id: String) -> Self {
+        Self {
+            session_id,
+            title: None,
+            description: None,
+            capabilities: None,
+            state: None,
+            cwd: None,
+        }
+    }
+}
+
+/// How a child is.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct StateUpdate {
+    /// `running`, `requires_action`, `idle` or `unknown`.
+    state: &'static str,
+    /// Why it stopped, where it has: a prompt's reason, or `error`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stop_reason: Option<Value>,
+    /// What went wrong, where something did.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<Value>,
+}
+
+impl StateUpdate {
+    const fn at(state: &'static str) -> Self {
+        Self {
+            state,
+            stop_reason: None,
+            error: None,
+        }
+    }
+
+    /// It works.
+    pub(crate) const fn running() -> Self {
+        Self::at("running")
+    }
+
+    /// It waits for its person.
+    pub(crate) const fn requires_action() -> Self {
+        Self::at("requires_action")
+    }
+
+    /// Nobody can say, its host being gone.
+    pub(crate) const fn unknown() -> Self {
+        Self::at("unknown")
+    }
+
+    /// It does nothing for now.
+    pub(crate) const fn still() -> Self {
+        Self::at("idle")
+    }
+
+    /// It stopped, for `reason`.
+    pub(crate) fn idle(reason: StopReason) -> Self {
+        Self {
+            stop_reason: serde_json::to_value(reason).ok(),
+            ..Self::still()
+        }
+    }
+
+    /// It stopped, `why` being what went wrong.
+    pub(crate) fn failed(why: &crate::rpc::RpcError) -> Self {
+        Self {
+            stop_reason: Some(Value::from("error")),
+            error: Some(serde_json::json!({ "code": why.code, "message": why.message })),
+            ..Self::still()
+        }
+    }
+}
+
+/// One entry of a plan.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub(crate) struct PlanEntry {
+    /// What is to be done.
+    pub(crate) content: String,
+    /// How much it matters.
+    pub(crate) priority: &'static str,
+    /// `pending`, `in_progress` or `completed`.
+    pub(crate) status: &'static str,
+}
+
+impl PlanEntry {
+    /// An agent's, as it says how its work goes: what is done, what it is at, and what is in its way, which matters
+    /// most.
+    pub(crate) fn of_an_agent(progress: &oath_protocol::dto::ProgressSummary) -> Vec<Self> {
+        let each = |lines: &[String], priority, status, before: &str| {
+            (lines.iter())
+                .map(|line| Self {
+                    content: format!("{before}{}", oath_core::text::reveal(line.trim())),
+                    priority,
+                    status,
+                })
+                .collect::<Vec<_>>()
+        };
+        [
+            each(&progress.completed, "medium", "completed", ""),
+            each(&progress.current, "medium", "in_progress", ""),
+            each(&progress.blocked, "high", "pending", "Blocked: "),
+            each(&progress.unresolved, "high", "pending", "To settle: "),
+        ]
+        .concat()
+    }
+
+    /// One of an agent program's plan, as its event has it: every one matters as much, since it says nothing of that.
+    pub(crate) fn of_a_program(entry: &Value) -> Option<Self> {
+        let field = |name: &str| entry.get(name).and_then(Value::as_str);
+        Some(Self {
+            content: oath_core::text::reveal(field("title")?).into_owned(),
+            priority: "medium",
+            status: match field("status") {
+                Some("COMPLETED") => "completed",
+                Some("IN_PROGRESS") => "in_progress",
+                _ => "pending",
+            },
+        })
+    }
+}
+
+/// A plan with a name of its own.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct NamedPlan {
+    /// `items`.
+    #[serde(rename = "type")]
+    pub(crate) kind: &'static str,
+    /// Its name, one of its session's.
+    pub(crate) plan_id: &'static str,
+    /// All of it.
+    pub(crate) entries: Vec<PlanEntry>,
 }
 
 /// What a session has cost.
@@ -673,6 +950,12 @@ pub(crate) enum ToolCallContent {
         /// What is there now.
         #[serde(rename = "newText")]
         new_text: String,
+    },
+    /// A session the call is about.
+    Session {
+        /// It.
+        #[serde(rename = "sessionId")]
+        session_id: String,
     },
 }
 

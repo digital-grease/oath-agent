@@ -51,6 +51,19 @@ pub fn window_of(
     oath_store::repository::inference::window_of(&db.reader()?, invocation_id)
 }
 
+/// What the call `invocation_id` was served by: its model, by its configured name, and how hard that was asked to
+/// think; `None` for one that is not stored.
+///
+/// # Errors
+///
+/// The store's.
+pub fn served_by(
+    db: &oath_store::Database,
+    invocation_id: oath_core::ids::InvocationId,
+) -> oath_store::StoreResult<Option<(String, oath_core::inference::ReasoningIntensity)>> {
+    oath_store::repository::inference::served_by(&db.reader()?, invocation_id)
+}
+
 /// What the turn `turn_id` used, read from `db`, or `None`, logged, where
 /// it cannot be read: a turn's end is never lost to how much it used.
 #[must_use]

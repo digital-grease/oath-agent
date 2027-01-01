@@ -803,6 +803,23 @@
       ]
     },
     {
+      "description": "See [`ModelStatusParams`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "model.status"
+        },
+        "params": {
+          "$ref": "#/$defs/ModelStatusParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ]
+    },
+    {
       "description": "See [`ConfigInspectParams`].",
       "type": "object",
       "properties": {
@@ -3179,6 +3196,16 @@
     "ModelListParams": {
       "description": "Parameters for [`Method::ModelList`]: none, so every client asks alike.",
       "type": "object"
+    },
+    "ModelStatusParams": {
+      "description": "Parameters for [`Method::ModelStatus`].",
+      "type": "object",
+      "properties": {
+        "again": {
+          "description": "Somebody has signed in, or given a key, just now: what a provider refused before is tried again.",
+          "type": "boolean"
+        }
+      }
     },
     "ConfigInspectParams": {
       "description": "Parameters for [`Method::ConfigInspect`]: none, so every client asks\nalike.",

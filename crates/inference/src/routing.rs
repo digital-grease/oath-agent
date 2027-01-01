@@ -446,12 +446,12 @@ impl Router {
     /// plan, and whose, and which are given access that is renewed.
     fn mark_credentials(&self) {
         for entry in self.registry.deployments() {
-            if let Some(account) = &entry.plan_account {
-                self.health.mark_plan(entry.id(), account);
-            }
-            if entry.renewed_credential {
-                self.health.mark_renewed(entry.id());
-            }
+            self.health.reached_by(
+                entry.id(),
+                entry.plan_account.as_deref(),
+                entry.renewed_credential,
+                (entry.reached_by.as_ref()).and_then(|by| by.now.clone()),
+            );
         }
     }
 

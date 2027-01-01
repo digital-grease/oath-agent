@@ -95,6 +95,8 @@ pub enum CredentialError {
         /// Why each source gave nothing, in the order tried, then the next
         /// step; never a value.
         reasons: Vec<String>,
+        /// Whether a source that is there could not be asked, as a locked keyring: it may hold it.
+        unread: bool,
     },
     /// A source held something that is not usable material.
     #[error("credential binding {binding}: {detail}")]

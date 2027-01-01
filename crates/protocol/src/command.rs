@@ -323,6 +323,9 @@ pub enum Method {
     /// names them.
     #[serde(rename = "model.list")]
     ModelList,
+    /// Say who is signed in to what answers this host's agents.
+    #[serde(rename = "model.status")]
+    ModelStatus,
 
     /// Restart a session's Python kernel, saving its namespace first, or
     /// setting it aside when the person asks for a clean one: the session's
@@ -452,6 +455,7 @@ impl Method {
             Self::ApprovalPresent => "approval.present",
             Self::SessionOfferServers => "session.offer_servers",
             Self::ModelList => "model.list",
+            Self::ModelStatus => "model.status",
             Self::KernelRestart => "kernel.restart",
             Self::IntegrationSignIn => "integration.sign_in",
             Self::IntegrationSignInDecline => "integration.sign_in.decline",
@@ -539,6 +543,7 @@ impl Method {
             Self::ApprovalPresent,
             Self::SessionOfferServers,
             Self::ModelList,
+            Self::ModelStatus,
             Self::KernelRestart,
             Self::IntegrationSignIn,
             Self::IntegrationSignInDecline,
@@ -603,6 +608,7 @@ impl Method {
                 | Self::ApprovalPresent
                 | Self::SessionOfferServers
                 | Self::ModelList
+                | Self::ModelStatus
                 | Self::ConfigInspect
                 | Self::ConfigReload
                 | Self::SettingProposals
@@ -2150,6 +2156,24 @@ pub struct ConfigReloadResult {
     pub notices: Vec<String>,
 }
 
+/// Parameters for [`Method::ModelStatus`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ModelStatusParams {
+    /// Somebody has signed in, or given a key, just now: what a provider refused before is tried again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub again: bool,
+}
+
+/// Result of [`Method::ModelStatus`]: whether an agent of this host's can be answered, and by what of its person's. Never a
+/// key, a token or whose account it is: each by the name its person gave it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ModelStatusResult {
+    /// Whether one can.
+    pub state: crate::dto::SignedIn,
+    /// What they are answered by, in the order the deployments are configured in.
+    pub credentials: Vec<crate::dto::CredentialSummary>,
+}
+
 /// Parameters for [`Method::ModelList`]: none, so every client asks alike.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ModelListParams {}
@@ -3632,6 +3656,9 @@ pub enum Request {
     /// See [`ModelListParams`].
     #[serde(rename = "model.list")]
     ModelList(ModelListParams),
+    /// See [`ModelStatusParams`].
+    #[serde(rename = "model.status")]
+    ModelStatus(ModelStatusParams),
     /// See [`ConfigInspectParams`].
     #[serde(rename = "config.inspect")]
     ConfigInspect(ConfigInspectParams),
@@ -3779,6 +3806,7 @@ impl Request {
             Self::ApprovalPresent(_) => Method::ApprovalPresent,
             Self::SessionOfferServers(_) => Method::SessionOfferServers,
             Self::ModelList(_) => Method::ModelList,
+            Self::ModelStatus(_) => Method::ModelStatus,
             Self::ConfigInspect(_) => Method::ConfigInspect,
             Self::ConfigReload(_) => Method::ConfigReload,
             Self::SettingProposals(_) => Method::SettingProposals,
@@ -4053,6 +4081,9 @@ pub enum Response {
     /// See [`ModelListResult`].
     #[serde(rename = "model.list")]
     ModelList(ModelListResult),
+    /// See [`ModelStatusResult`].
+    #[serde(rename = "model.status")]
+    ModelStatus(ModelStatusResult),
     /// See [`ConfigInspectResult`].
     #[serde(rename = "config.inspect")]
     ConfigInspect(ConfigInspectResult),
@@ -4198,6 +4229,7 @@ impl Response {
             Self::PolicyRuleRevoke(_) => Method::PolicyRuleRevoke,
             Self::SessionOfferServers(_) => Method::SessionOfferServers,
             Self::ModelList(_) => Method::ModelList,
+            Self::ModelStatus(_) => Method::ModelStatus,
             Self::ConfigInspect(_) => Method::ConfigInspect,
             Self::ConfigReload(_) => Method::ConfigReload,
             Self::SettingProposals(_) => Method::SettingProposals,
@@ -4864,6 +4896,9 @@ mod tests {
                 status: AgentState::Admitted,
                 parent_agent_id: Some(oath_core::ids::AgentId::generate()),
                 depth: 1,
+                profile: None,
+                objective: None,
+                folder: None,
             },
             profile: "explorer@4".into(),
             task: TaskSummary {

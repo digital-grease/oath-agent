@@ -65,7 +65,7 @@ async fn text_of(editor: &mut Editor, session: &str, command: &str) -> Result<St
         .collect())
 }
 
-async fn current_task(person: &Client, session: SessionId) -> (String, u64) {
+pub(crate) async fn current_task(person: &Client, session: SessionId) -> (String, u64) {
     let Response::SessionAttach(attached) = person
         .call(Request::SessionAttach(
             oath_protocol::command::SessionAttachParams {

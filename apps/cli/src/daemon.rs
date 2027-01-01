@@ -231,7 +231,7 @@ pub(crate) fn route(cli: &Cli) -> Result<Option<Endpoint>, CliError> {
         if matches!(
             cli.command,
             Command::Daemon(_)
-                | Command::Acp
+                | Command::Acp { .. }
                 | Command::Open(_)
                 | Command::Session(SessionCommand::Attach { .. })
         ) {

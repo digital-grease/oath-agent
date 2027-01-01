@@ -614,7 +614,7 @@ mod tests {
                     old_text,
                     new_text,
                 } => Some((path.clone(), old_text.clone(), new_text.clone())),
-                ToolCallContent::Content { .. } => None,
+                ToolCallContent::Content { .. } | ToolCallContent::Session { .. } => None,
             })
             .expect("the difference is shown as a change");
         assert_eq!(diff.0, "/w/notes\\u{202E}.txt");

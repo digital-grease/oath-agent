@@ -996,6 +996,14 @@ pub trait SessionRuntime: Send + Sync + std::fmt::Debug {
         Vec::new()
     }
 
+    /// What the deployments that may answer an agent of this host's are reached with, and whether each credential is
+    /// there and was not refused. Where somebody has signed in, or given a key, just now, `again`, each that was
+    /// refused is tried again. It may ask a keyring, and so take a while.
+    fn agents_access(&self, again: bool) -> crate::models::AgentsAccess {
+        let _ = again;
+        crate::models::AgentsAccess::default()
+    }
+
     /// The instruction files at the root of `session_id`'s folder that are
     /// not followed because no person trusts the folder, by name, the
     /// configured names read as a turn reads them: what its snapshot names
@@ -6364,6 +6372,14 @@ impl SessionRuntime for InProcessSessionRuntime {
 
     fn models_take(&self) -> Vec<crate::models::ModelTakes> {
         crate::models::takes(&self.models.now().router)
+    }
+
+    fn agents_access(&self, again: bool) -> crate::models::AgentsAccess {
+        let models = self.models.now();
+        if again {
+            models.router.health().signed_in_again();
+        }
+        crate::models::agents_access(&models.router, self.clock.now())
     }
 
     fn pending_sign_ins(&self, session_id: SessionId) -> RuntimeResult<Vec<PendingSignIn>> {

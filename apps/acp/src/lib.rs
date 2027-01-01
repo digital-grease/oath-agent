@@ -107,6 +107,40 @@ mod wire;
 
 pub use adapter::CLIENT_NAME;
 
+/// A way for a person to sign in, from their editor, to what answers their agents.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WayIn {
+    /// Its name, which [`Connector::sign_in`] and [`Connector::keep_key`] take.
+    pub id: String,
+    /// What a person is shown.
+    pub name: String,
+    /// More of it.
+    pub description: String,
+    /// What is typed in a terminal instead.
+    pub otherwise: String,
+    /// How it goes.
+    pub by: By,
+}
+
+/// How a person signs in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum By {
+    /// On the provider's own page.
+    Page,
+    /// By a key they type on a page of this computer's: this one, which is for what `uses` says.
+    Key {
+        /// Its name.
+        called: String,
+        /// What it is for.
+        uses: String,
+    },
+    /// In a terminal, the editor running the command it runs this by with these arguments too.
+    Terminal {
+        /// They.
+        arguments: Vec<String>,
+    },
+}
+
 /// How the adapter reaches the daemon.
 ///
 /// The command line's to provide: it knows the socket, and how to start a
@@ -130,6 +164,41 @@ pub trait Connector: Send + Sync + std::fmt::Debug {
     /// not.
     fn put_off(&self) -> Option<std::path::PathBuf> {
         None
+    }
+
+    /// The ways a person may sign in to what their configuration names.
+    fn ways_in(&self) -> Vec<WayIn> {
+        Vec::new()
+    }
+
+    /// Sign in by the way `way`, a provider's page, whose address is given to `opens`: done once they are.
+    ///
+    /// # Errors
+    ///
+    /// Says why they are not signed in, in words the editor shows.
+    async fn sign_in(
+        &self,
+        way: &str,
+        opens: &(dyn for<'a> Fn(&'a str) + Send + Sync),
+    ) -> Result<(), String> {
+        let _ = opens;
+        Err(format!("there is no way to sign in called {way}"))
+    }
+
+    /// Keep `key` for the way `way`.
+    ///
+    /// # Errors
+    ///
+    /// Says why it is not kept. `Ok(false)` where it is no key, and may be typed again.
+    async fn keep_key(&self, way: &str, key: &str) -> Result<bool, String> {
+        let _ = key;
+        Err(format!("there is no key called {way}"))
+    }
+
+    /// Open `address` in the person's browser, for an editor that opens none; whether one was there to.
+    async fn open_page(&self, address: &str) -> bool {
+        let _ = address;
+        false
     }
 }
 

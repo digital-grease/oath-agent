@@ -89,16 +89,8 @@ fn show(url: &oath_core::secret::Secret, page: Option<&str>, open: bool) {
     println!("Sign in to ChatGPT in your browser. If it does not open, open this address:");
     println!("{}", url.expose_to_send());
     let _ = std::io::stdout().flush();
-    if open {
-        let opened = std::process::Command::new("xdg-open")
-            .arg(page.unwrap_or_else(|| url.expose_to_send()))
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn();
-        if opened.is_err() {
-            println!("(no browser could be opened here)");
-        }
+    if open && !opens(page.unwrap_or_else(|| url.expose_to_send())) {
+        println!("(no browser could be opened here)");
     }
     println!(
         "On a machine without a browser, forward the callback's port first, for example \
@@ -108,35 +100,68 @@ fn show(url: &oath_core::secret::Secret, page: Option<&str>, open: bool) {
     let _ = std::io::stdout().flush();
 }
 
-/// `oath model login`.
-pub(crate) fn login(account: &str, no_browser: bool, store_in: Store) -> Result<(), CliError> {
+/// How long what opens a browser is given to say that there is none. **Provisional**: it tries a few programs in turn.
+const NO_BROWSER_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Open `address` in the person's browser; whether one was there to, as far as what opens it says so soon.
+pub(crate) fn opens(address: &str) -> bool {
+    let Ok(mut opening) = std::process::Command::new("xdg-open")
+        .arg(address)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    let began = std::time::Instant::now();
+    while began.elapsed() < NO_BROWSER_WAIT {
+        match opening.try_wait() {
+            Ok(Some(ended)) => return ended.success(),
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(20)),
+            Err(_) => break,
+        }
+    }
+    // It stays with the browser it opened.
+    true
+}
+
+/// Sign `account` in, its tokens kept as `store_in` says, `open` being given the address to open.
+pub(crate) async fn signs_in(
+    account: &str,
+    store_in: Store,
+    open: &(dyn Fn(&oath_core::secret::Secret, Option<&str>) + Send + Sync),
+) -> Result<accounts::SignedIn, CliError> {
     let accounts = store()?;
     let host_id = accounts
         .state()
         .host_id(accounts::new_host_id)
         .map_err(account_error)?;
-    let open = move |url: &oath_core::secret::Secret, page: Option<&str>| {
-        show(url, page, !no_browser);
-    };
     let issuer = issuer();
     let transport = transport()?;
     let request = SignInRequest {
         account: account.to_owned(),
         place: store_in.place(),
     };
-    let signed = crate::block_on_multi(async move {
-        accounts::sign_in(
-            &accounts,
-            &issuer,
-            transport.as_ref(),
-            &oath_core::time::SystemClock,
-            &host_id,
-            &request,
-            &open,
-        )
-        .await
-        .map_err(account_error)
-    })?;
+    accounts::sign_in(
+        &accounts,
+        &issuer,
+        transport.as_ref(),
+        &oath_core::time::SystemClock,
+        &host_id,
+        &request,
+        open,
+    )
+    .await
+    .map_err(account_error)
+}
+
+/// `oath model login`.
+pub(crate) fn login(account: &str, no_browser: bool, store_in: Store) -> Result<(), CliError> {
+    let open = move |url: &oath_core::secret::Secret, page: Option<&str>| {
+        show(url, page, !no_browser);
+    };
+    let signed = crate::block_on_multi(async move { signs_in(account, store_in, &open).await })?;
     let who = signed.record.email.as_deref().unwrap_or("your account");
     println!(
         "Signed in to ChatGPT as {who}, as account {}.",

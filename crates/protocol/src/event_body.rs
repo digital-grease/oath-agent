@@ -153,6 +153,24 @@ pub fn join_window(event: &DomainEvent, body: &mut Value, context_limit: u64) {
     }
 }
 
+/// `body`, a task's state's, with what its agent says of its work, as it is when the frame is made: each such frame has
+/// the whole of it, so the last is what is so.
+pub fn join_progress(body: &mut Value, progress: &crate::dto::ProgressSummary) {
+    if let Value::Object(fields) = body {
+        fields.insert("progress".to_owned(), json!(progress));
+    }
+}
+
+/// `body`, a completed call's, with what it was served by: its `model`, by the name its person configured, and how
+/// hard that was asked to think, which a client shows of a worker it shows apart.
+pub fn join_served(body: &mut Value, model: &str, level: oath_core::inference::ReasoningIntensity) {
+    if let Value::Object(fields) = body {
+        fields.insert("model".to_owned(), json!(model));
+        let level = crate::dto::ReasoningEffort::from(level);
+        fields.insert("reasoning".to_owned(), json!(level));
+    }
+}
+
 /// How full a window of `context_limit` a call left; none for one that sent nothing, or of no known
 /// window.
 #[must_use]
@@ -192,6 +210,22 @@ pub fn join_program(
         if matches!(event, DomainEvent::ProgramTaskCreated(_)) {
             fields.insert("objective".to_owned(), json!(objective));
         }
+    }
+}
+
+/// `body`, the beginning of a worker's, a child agent's or an agent program's, with what it was given to do,
+/// the `profile` a child was made from, and the `folder` of its own, where it has one: what a client shows it
+/// by, apart from the agent that gave it its task. The caller reads them, since this function reads nothing.
+pub fn join_assignment(
+    body: &mut Value,
+    assignment: &crate::dto::AssignmentSummary,
+    profile: Option<&str>,
+    folder: Option<&str>,
+) {
+    if let Value::Object(fields) = body {
+        fields.insert("assignment".to_owned(), json!(assignment));
+        fields.extend(profile.map(|profile| ("profile".to_owned(), json!(profile))));
+        fields.extend(folder.map(|folder| ("folder".to_owned(), json!(folder))));
     }
 }
 
@@ -726,12 +760,13 @@ pub fn body(event: &DomainEvent) -> Option<Value> {
         DomainEvent::MemoryScopeQuestionWithdrawn(withdrawn) => Some(json!({
             "question_id": withdrawn.question_id,
         })),
-        // That compaction happened, and how far it reaches; not what the
-        // checkpoint holds, which a client reads through `context.inspect`.
+        // That compaction happened, how far it reaches, and the artifact that holds
+        // what was kept of the conversation, which its person may read.
         DomainEvent::ContextCheckpointCreated(created) => Some(json!({
             "checkpoint_id": created.checkpoint_id,
             "sequence": created.sequence,
             "covered_through_event_id": created.covered_through_event_id,
+            "body_artifact_id": created.body_artifact_id,
         })),
         // That a child started and where it sits; its contract and budget are
         // read through `agent.inspect`. A restart names the lost child it

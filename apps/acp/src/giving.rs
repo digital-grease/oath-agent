@@ -311,7 +311,7 @@ struct PasswordAsked<'a> {
 
 impl<'a> PasswordAsked<'a> {
     async fn open(called: &str, asks: &'a dyn Asks) -> std::io::Result<Self> {
-        let page = Page::open(called).await?;
+        let page = Page::open(called, PASSWORD_WAIT).await?;
         let address = page.address()?;
         let id = format!("password_{}", oath_core::ids::ArtifactId::generate());
         let message = format!(
@@ -343,6 +343,7 @@ impl<'a> PasswordAsked<'a> {
             typed.right().await;
         }
         asks.page_over(&self.id).await;
+        self.page.ends();
     }
 }
 

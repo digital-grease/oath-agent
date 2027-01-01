@@ -149,7 +149,7 @@ impl Start {
             .zip(stream.local_addr().ok())
             .and_then(|(theirs, ours)| {
                 let table = std::fs::read_to_string("/proc/net/tcp").ok()?;
-                owner_in(&table, theirs, ours)
+                oath_core::address::owner_in(&table, theirs, ours)
             });
         let me = oath_execution::account::this_person();
         Some(if owner == Some(me) {
@@ -163,28 +163,6 @@ impl Start {
 fn getrandom(bytes: &mut [u8]) -> std::io::Result<()> {
     use std::io::Read as _;
     std::fs::File::open("/dev/urandom")?.read_exact(bytes)
-}
-
-/// Whose process holds the end `theirs` of the connection to `ours`, as the kernel's `table` of
-/// connections says; nothing where no row is that end, which this process's own end is not.
-fn owner_in(table: &str, theirs: std::net::SocketAddr, ours: std::net::SocketAddr) -> Option<u32> {
-    let written = |at: std::net::SocketAddr| {
-        let std::net::IpAddr::V4(ip) = at.ip() else {
-            return None;
-        };
-        Some(format!(
-            "{:08X}:{:04X}",
-            u32::from_ne_bytes(ip.octets()),
-            at.port()
-        ))
-    };
-    let (theirs, ours) = (written(theirs)?, written(ours)?);
-    table.lines().skip(1).find_map(|row| {
-        let columns: Vec<&str> = row.split_whitespace().collect();
-        let is_theirs =
-            columns.get(1) == Some(&theirs.as_str()) && columns.get(2) == Some(&ours.as_str());
-        is_theirs.then(|| columns.get(7)?.parse().ok()).flatten()
-    })
 }
 
 /// As [`wait_for_callback`], a browser that asks for `start`'s page sent on to sign in.

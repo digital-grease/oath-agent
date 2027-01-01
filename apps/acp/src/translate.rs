@@ -669,6 +669,16 @@ fn turn_error(
         .map(|ending| ending.detail.trim())
         .filter(|detail| !detail.is_empty())
         .unwrap_or(otherwise);
+    // Where every deployment that was tried refused who was calling, or none was for having done so before, which the
+    // host says by this word, signing in is what helps.
+    let attempts = ending.map_or(&[][..], |ending| &ending.attempts);
+    let signed_out = if attempts.is_empty() {
+        message.contains("CREDENTIAL_FAILED")
+    } else {
+        (attempts.iter()).all(|attempt| {
+            attempt.error_class == oath_protocol::dto::ProviderErrorClass::Authentication
+        })
+    };
     let mut data = serde_json::json!({
         "outcome": outcome,
         "attempts": ending.map(|ending| ending.attempts.as_slice()).unwrap_or_default(),
@@ -676,7 +686,12 @@ fn turn_error(
     if let Some(alive) = ending.and_then(|ending| ending.host_last_alive_at) {
         data["hostLastAliveAt"] = serde_json::json!(alive);
     }
-    RpcError::internal(message).with_data(data)
+    let code = if signed_out {
+        crate::rpc::code::AUTH_REQUIRED
+    } else {
+        crate::rpc::code::INTERNAL_ERROR
+    };
+    RpcError::new(code, message).with_data(data)
 }
 
 /// Every answer an editor may offer its person: once, for the task, for the session, or no. A

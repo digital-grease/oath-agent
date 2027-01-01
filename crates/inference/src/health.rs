@@ -19,8 +19,8 @@
 //!
 //! Only an availability failure counts against a deployment: a refusal, a
 //! cancellation or a request that was wrong anywhere says nothing about it.
-//! A rejected credential is not a state but a mark the deployment keeps for
-//! the host's life. A model or endpoint the provider says does not exist opens
+//! A rejected credential is not a state but a mark the deployment keeps until
+//! another is in its place, or for the host's life. A model or endpoint the provider says does not exist opens
 //! the circuit at once, for [`NOT_FOUND_HOLD`], and is recorded as every change
 //! is: the deployment's own fault, unlike a credential's, and often a passing
 //! one. An account that cannot pay opens it the same way, for [`BILLING_HOLD`]:
@@ -418,11 +418,62 @@ impl Track {
     }
 }
 
+/// How soon it is looked at again whether a credential that was refused is another by now, where nobody says so.
+/// **Provisional**: each look may ask a keyring, and every routing decision would otherwise.
+const LOOKED_AT_AGAIN: Duration = Duration::from_secs(5);
+
+/// The credential a deployment has now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CredentialRead {
+    /// It is there: a number that tells it from another on this host and says nothing of either.
+    There(u64),
+    /// There is none.
+    Absent,
+    /// It cannot be told, as where a keyring could not be reached.
+    Unread,
+}
+
+/// How a deployment's credential is read.
+#[derive(Clone)]
+pub struct CredentialNow(std::sync::Arc<dyn Fn() -> CredentialRead + Send + Sync>);
+
+impl CredentialNow {
+    /// As `read` finds it.
+    pub fn new(read: impl Fn() -> CredentialRead + Send + Sync + 'static) -> Self {
+        Self(std::sync::Arc::new(read))
+    }
+
+    /// Read it.
+    #[must_use]
+    pub fn read(&self) -> CredentialRead {
+        (self.0)()
+    }
+}
+
+/// A credential that was refused.
+#[derive(Debug, Clone, Copy)]
+struct RefusedCredential {
+    /// Which it was; none where none was there by then, as where what was refused ended its sign-in.
+    was: Option<u64>,
+    /// When it was last looked at whether another is there.
+    looked: Timestamp,
+}
+
+impl std::fmt::Debug for CredentialNow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CredentialNow")
+    }
+}
+
 #[derive(Debug, Default)]
 struct Book {
     tracks: BTreeMap<DeploymentId, Track>,
     /// Deployments whose credential its provider rejected.
     credential_failed: BTreeSet<DeploymentId>,
+    /// What was refused of each, held or marked for it.
+    refused: BTreeMap<DeploymentId, RefusedCredential>,
+    /// How each deployment's credential is read, where it is one a person gives or signs in to.
+    credentials: BTreeMap<DeploymentId, CredentialNow>,
     /// The state each lease's deployment was in as the lease began.
     lease_began: BTreeMap<RouteLeaseId, HealthState>,
     /// The largest ratio of a provider's count to the host's estimate an
@@ -593,6 +644,7 @@ impl Health {
     /// elsewhere or the call said nothing of the deployment, and a claim older
     /// than [`TRIAL_HOLD`] lapses.
     pub fn admit(&self, deployment: DeploymentId, now: Timestamp) -> Admission {
+        self.lift_replaced(deployment, now);
         let mut book = self.book();
         if let Some(account) = book.plans.get(&deployment)
             && book.paused.get(account).is_some_and(|until| now < *until)
@@ -605,7 +657,7 @@ impl Health {
         if book.credential_failed.contains(&deployment) {
             return Admission::Refused(
                 "CREDENTIAL_FAILED: its provider rejected its credential, and it is not routed \
-                 to again until the host restarts"
+                 to again until another is given or the host restarts"
                     .to_owned(),
             );
         }
@@ -630,8 +682,8 @@ impl Health {
                     .to_owned(),
             ),
             HealthState::OpenCircuit if !passed && track.opened_by == Some(OpenedBy::Credential) => Admission::Refused(
-                "OPEN_CIRCUIT: its credential was refused or could not be had, and it is tried \
-                 again within minutes; `oath model key status` says what is held"
+                "OPEN_CIRCUIT: its credential was refused or could not be had, and it is tried again \
+                 once there is another, or within minutes; `oath model key status` says what is held"
                     .to_owned(),
             ),
             HealthState::OpenCircuit
@@ -722,17 +774,98 @@ impl Health {
         }
     }
 
-    /// Note that `deployment` is served on `account`'s ChatGPT plan, so its
-    /// limit pauses the account's every deployment and a refused credential
-    /// holds it for a while rather than for good.
-    pub fn mark_plan(&self, deployment: DeploymentId, account: &str) {
-        self.book().plans.insert(deployment, account.to_owned());
+    /// Note what `deployment` is reached by, as it is configured now, in place of what it was before: the `plan`'s
+    /// account, whose limit pauses its every deployment; whether its credential is `renewed` as it runs out; and how
+    /// what it has is read. A refused one of the first two holds it for a while, and any until another is there.
+    pub fn reached_by(
+        &self,
+        deployment: DeploymentId,
+        plan: Option<&str>,
+        renewed: bool,
+        now: Option<CredentialNow>,
+    ) {
+        let mut book = self.book();
+        let takes_none = plan.is_none() && !renewed && now.is_none();
+        let mut took_one = match plan {
+            Some(account) => book.plans.insert(deployment, account.to_owned()),
+            None => book.plans.remove(&deployment),
+        }
+        .is_some();
+        took_one |= if renewed {
+            !book.renewed.insert(deployment)
+        } else {
+            book.renewed.remove(&deployment)
+        };
+        took_one |= match now {
+            Some(now) => book.credentials.insert(deployment, now),
+            None => book.credentials.remove(&deployment),
+        }
+        .is_some();
+        // One that takes none any more has none to hold against it.
+        if takes_none && took_one {
+            Self::lift(&mut book, deployment);
+        }
     }
 
-    /// Note that `deployment`'s credential is got again as it runs out, so
-    /// one refused holds it for a while rather than for good.
-    pub fn mark_renewed(&self, deployment: DeploymentId) {
-        self.book().renewed.insert(deployment);
+    /// The credential `deployment` has, where that is read. Nothing of this is held meanwhile, since a keyring may
+    /// take its time.
+    fn credential_of(&self, deployment: DeploymentId) -> Option<CredentialRead> {
+        let now = self.book().credentials.get(&deployment).cloned()?;
+        Some(now.read())
+    }
+
+    /// Hold nothing against `deployment` for a credential that was refused, where another is there at `now`: looked at
+    /// every so often, and not for each decision.
+    fn lift_replaced(&self, deployment: DeploymentId, now: Timestamp) {
+        let refused = {
+            let mut book = self.book();
+            let Some(refused) = book.refused.get_mut(&deployment) else {
+                return;
+            };
+            if now < refused.looked.saturating_add(LOOKED_AT_AGAIN) {
+                return;
+            }
+            refused.looked = now;
+            *refused
+        };
+        if let Some(CredentialRead::There(is)) = self.credential_of(deployment)
+            && refused.was != Some(is)
+        {
+            Self::lift(&mut self.book(), deployment);
+        }
+    }
+
+    /// Somebody has signed in, or given a key: nothing that was refused before is held against any deployment,
+    /// and each is tried again.
+    pub fn signed_in_again(&self) {
+        let mut book = self.book();
+        let refused: Vec<DeploymentId> = book.refused.keys().copied().collect();
+        for deployment in refused {
+            Self::lift(&mut book, deployment);
+        }
+    }
+
+    fn lift(book: &mut Book, deployment: DeploymentId) {
+        book.refused.remove(&deployment);
+        book.credential_failed.remove(&deployment);
+        if let Some(track) = book.tracks.get_mut(&deployment)
+            && track.opened_by == Some(OpenedBy::Credential)
+        {
+            // Its next call is the trial.
+            track.until = None;
+        }
+    }
+
+    /// Whether `deployment` is held at `now` for a credential that was refused.
+    #[must_use]
+    pub fn is_signed_out(&self, deployment: DeploymentId, now: Timestamp) -> bool {
+        let book = self.book();
+        book.credential_failed.contains(&deployment)
+            || (book.tracks.get(&deployment)).is_some_and(|track| {
+                track.state == HealthState::OpenCircuit
+                    && track.opened_by == Some(OpenedBy::Credential)
+                    && track.until.is_some_and(|until| now < until)
+            })
     }
 
     /// Whether `account`'s plan is paused for its usage limit at `now`.
@@ -765,7 +898,41 @@ impl Health {
         observed: Observed,
         now: Timestamp,
     ) -> Option<Transition> {
-        Self::apply(&mut self.book(), deployment, observed, now)
+        let refused = self.refused_by(deployment, &observed, now);
+        let mut book = self.book();
+        let changed = Self::apply(&mut book, deployment, observed, now);
+        Self::refuses(&mut book, deployment, refused);
+        changed
+    }
+
+    /// What was refused, where that is what was `observed`: read as the refusal is recorded, a moment after the
+    /// call that used it.
+    fn refused_by(
+        &self,
+        deployment: DeploymentId,
+        observed: &Observed,
+        now: Timestamp,
+    ) -> Option<RefusedCredential> {
+        let refuses = matches!(
+            observed,
+            Observed::Failed {
+                class: ErrorClass::Authentication | ErrorClass::Authorization,
+                ..
+            }
+        );
+        refuses.then(|| RefusedCredential {
+            was: match self.credential_of(deployment) {
+                Some(CredentialRead::There(was)) => Some(was),
+                _ => None,
+            },
+            looked: now,
+        })
+    }
+
+    fn refuses(book: &mut Book, deployment: DeploymentId, refused: Option<RefusedCredential>) {
+        if let Some(refused) = refused {
+            book.refused.insert(deployment, refused);
+        }
     }
 
     /// [`Health::record`], with `commit` given the change it made, if any,
@@ -785,8 +952,11 @@ impl Health {
         now: Timestamp,
         commit: impl FnOnce(&Transition) -> Result<(), E>,
     ) -> Result<(), E> {
+        let refused = self.refused_by(deployment, &observed, now);
         let mut book = self.book();
-        match Self::apply(&mut book, deployment, observed, now) {
+        let changed = Self::apply(&mut book, deployment, observed, now);
+        Self::refuses(&mut book, deployment, refused);
+        match changed {
             Some(changed) => commit(&changed),
             None => Ok(()),
         }
@@ -1717,7 +1887,7 @@ mod tests {
 
     // Only an availability failure counts; a refusal, an invalid request or a
     // cancellation says nothing of the deployment, and a rejected credential
-    // marks it for the host's life.
+    // marks it until another is in its place.
     #[test]
     fn only_availability_failures_count_and_a_rejected_credential_marks_it() {
         let health = Health::new();
@@ -1751,6 +1921,86 @@ mod tests {
         assert!(
             matches!(health.admit(unpaid, at(10_000)), Admission::Refused(r) if r.starts_with("CREDENTIAL_FAILED"))
         );
+    }
+
+    // A key that was refused is held against its deployment while it is the one there, whoever asks and however often; one
+    // in its place is tried with no restart, and held too where it is refused. Whether another is there is not looked at for
+    // each decision, unless somebody says that they gave one.
+    #[test]
+    fn a_refused_key_is_held_until_another_is_in_its_place() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let health = Health::new();
+        let d = DeploymentId::generate();
+        let (key, looks) = (
+            std::sync::Arc::new(AtomicU64::new(1)),
+            std::sync::Arc::new(AtomicU64::new(0)),
+        );
+        let (reads, counts) = (std::sync::Arc::clone(&key), std::sync::Arc::clone(&looks));
+        let now = CredentialNow::new(move || {
+            counts.fetch_add(1, Ordering::Relaxed);
+            match reads.load(Ordering::Relaxed) {
+                0 => CredentialRead::Absent,
+                key => CredentialRead::There(key),
+            }
+        });
+        health.reached_by(d, None, false, Some(now));
+        let refused = |second| matches!(health.admit(d, at(second)), Admission::Refused(r) if r.starts_with("CREDENTIAL_FAILED"));
+        // By the way a turn records what a call came to.
+        let fails = |second| {
+            health
+                .record_then(d, failed(ErrorClass::Authentication), at(second), |_| {
+                    Ok::<_, ()>(())
+                })
+                .unwrap();
+        };
+        fails(1);
+        assert!(refused(2) && refused(3) && refused(1_000) && health.is_signed_out(d, at(1_000)));
+        assert_eq!(
+            looks.load(Ordering::Relaxed),
+            2,
+            "as it was refused, and once since"
+        );
+        // None at all is no other.
+        key.store(0, Ordering::Relaxed);
+        assert!(refused(1_010));
+        key.store(2, Ordering::Relaxed);
+        assert!(refused(1_011), "looked at a second ago");
+        assert!(!refused(1_020) && !health.is_signed_out(d, at(1_020)));
+        fails(1_021);
+        assert!(refused(1_030));
+        health.signed_in_again();
+        assert!(!refused(1_030), "its person says that they gave another");
+        // One that is set up to take none any more.
+        fails(1_040);
+        health.reached_by(d, None, false, None);
+        assert!(!refused(1_040));
+        // And one that takes none and is refused all the same stays so, however often it is read anew.
+        fails(1_050);
+        health.reached_by(d, None, false, None);
+        assert!(refused(1_051));
+    }
+
+    // A plan whose sign-in ended is held for a while, and no longer once its person has signed in again.
+    #[test]
+    fn a_plan_is_tried_as_soon_as_its_person_has_signed_in_again() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let health = Health::new();
+        let d = DeploymentId::generate();
+        let signed_in = std::sync::Arc::new(AtomicBool::new(false));
+        let is = std::sync::Arc::clone(&signed_in);
+        let now = CredentialNow::new(move || {
+            if is.load(Ordering::Relaxed) {
+                CredentialRead::There(1)
+            } else {
+                CredentialRead::Absent
+            }
+        });
+        health.reached_by(d, Some("chatgpt"), false, Some(now));
+        health.record(d, failed(ErrorClass::Authentication), at(1));
+        let admits = |second| matches!(health.admit(d, at(second)), Admission::Admitted(_));
+        assert!(!admits(60) && health.is_signed_out(d, at(60)));
+        signed_in.store(true, Ordering::Relaxed);
+        assert!(admits(70), "ten minutes were not over");
     }
 
     // A lease remembers how its deployment was as it began.

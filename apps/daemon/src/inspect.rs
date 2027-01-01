@@ -231,15 +231,11 @@ fn change(
         Some(id) => oath_store::repository::workspace::get(&reader, id)?,
         None => None,
     };
-    let copy = (workspace.filter(|workspace| !workspace.is_root())).map(|workspace| {
-        state_dir.map_or_else(
-            || workspace.id.to_string(),
-            |state| {
-                let at = oath_execution::isolation::workspace_directory(state, &workspace);
-                at.to_string_lossy().into_owned()
-            },
-        )
-    });
+    let copy = match workspace.filter(|workspace| !workspace.is_root()) {
+        Some(workspace) => crate::snapshot::own_folder(db, state_dir, Some(workspace.id))?
+            .or_else(|| Some(workspace.id.to_string())),
+        None => None,
+    };
     Ok(Some(ApprovalChange {
         path: asked.path.clone(),
         named: asked.named.clone(),

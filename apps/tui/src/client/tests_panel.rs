@@ -36,6 +36,7 @@ fn snapshot() -> oath_protocol::dto::SessionSnapshot {
             held: None,
         },
         root_task: None,
+        progress: None,
         active_tasks: Vec::new(),
         agents: Vec::new(),
         current_turn_id: None,

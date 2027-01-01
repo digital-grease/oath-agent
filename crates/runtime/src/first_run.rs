@@ -375,6 +375,90 @@ pub fn key_status(directories: &ExtensionDirectories) -> (Vec<KeyStatus>, Vec<(S
     (statuses, refused)
 }
 
+/// How the calls of some deployments are let in, as the files declare it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelAccess {
+    /// The credential binding.
+    pub binding: String,
+    /// The deployments it is for, by name.
+    pub deployments: Vec<String>,
+    /// What it is.
+    pub by: AccessBy,
+}
+
+/// What lets a deployment's calls in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AccessBy {
+    /// A plan of the account so named here, which its person signs in to.
+    Plan {
+        /// The account.
+        account: String,
+    },
+    /// A key, kept in the keyring entry named.
+    Key {
+        /// Its service.
+        service: String,
+        /// Its account.
+        account: String,
+    },
+    /// A key that is read from where this host keeps none, as a variable of its environment.
+    KeyElsewhere,
+    /// An identity something else vouches for.
+    Identity,
+}
+
+/// What the deployments the system's and the person's `models.toml` declare are reached by, each credential once, in
+/// the order they come. Whether it is there is its host's to say, which makes the calls.
+///
+/// # Errors
+///
+/// Returns why the files could not be read.
+pub fn models_access(directories: &ExtensionDirectories) -> crate::RuntimeResult<Vec<ModelAccess>> {
+    let declared = crate::models::read_declarations(directories)?.deployments;
+    let bindings = oath_extensions::discover_credentials(directories)
+        .credentials
+        .bindings;
+    let mut access: Vec<ModelAccess> = Vec::new();
+    for deployment in &declared {
+        let Some(name) = &deployment.credential else {
+            continue;
+        };
+        if let Some(known) = access.iter_mut().find(|known| known.binding == *name) {
+            known.deployments.push(deployment.name.clone());
+            continue;
+        }
+        let binding = bindings.iter().find(|binding| binding.name == *name);
+        let by = match binding.map(|b| (b.credential_type, b.storage_ref.as_slice())) {
+            Some((CredentialType::Subscription, [CredentialSource::Account { account }])) => {
+                AccessBy::Plan {
+                    account: account.clone(),
+                }
+            }
+            Some((CredentialType::CloudIdentity, _)) => AccessBy::Identity,
+            Some((_, sources)) => (sources.iter())
+                .find_map(|source| match source {
+                    CredentialSource::Keyring { service, account } => Some(AccessBy::Key {
+                        service: service.clone(),
+                        account: account.clone(),
+                    }),
+                    _ => None,
+                })
+                .unwrap_or(AccessBy::KeyElsewhere),
+            // Named and not declared: a key for it is kept under its conventional entry.
+            None => AccessBy::Key {
+                service: KEYRING_SERVICE.to_owned(),
+                account: name.clone(),
+            },
+        };
+        access.push(ModelAccess {
+            binding: name.clone(),
+            deployments: vec![deployment.name.clone()],
+            by,
+        });
+    }
+    Ok(access)
+}
+
 /// A key already kept for a deployment, which `oath model add` offers to
 /// another deployment of the same provider at the same address.
 ///

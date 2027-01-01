@@ -304,13 +304,49 @@ impl Editor {
 
     /// One whose person's put-off things are kept in `put_off`.
     pub(crate) fn keeping(endpoint: &Endpoint, put_off: Option<PathBuf>) -> Self {
+        Self::through(Arc::new(Direct(endpoint.clone(), put_off)))
+    }
+
+    /// One that runs `command`, `oath acp`, as an editor does.
+    pub(crate) fn of_program(command: std::process::Command) -> Self {
+        let mut adapter = tokio::process::Command::from(command)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let (mut writes, mut reads) = (
+            adapter.stdin.take().unwrap(),
+            adapter.stdout.take().unwrap(),
+        );
+        let (editor, agent) = tokio::io::duplex(4 << 20);
+        let (mut agent_in, mut agent_out) = tokio::io::split(agent);
+        let served = tokio::spawn(async move {
+            let typed = async move {
+                let typed = tokio::io::copy(&mut agent_in, &mut writes).await;
+                drop(writes);
+                typed
+            };
+            let (typed, said) = tokio::join!(typed, tokio::io::copy(&mut reads, &mut agent_out));
+            typed.and(said)?;
+            adapter.wait().await.map(|_| ())
+        });
+        Self::over(editor, served)
+    }
+
+    /// One whose adapter reaches the host, and its person, through `connector`.
+    pub(crate) fn through(connector: Arc<dyn oath_acp::Connector>) -> Self {
         let (editor, agent) = tokio::io::duplex(4 << 20);
         let (agent_in, agent_out) = tokio::io::split(agent);
-        let served = tokio::spawn(oath_acp::serve(
-            agent_in,
-            agent_out,
-            Arc::new(Direct(endpoint.clone(), put_off)),
-        ));
+        let served = tokio::spawn(oath_acp::serve(agent_in, agent_out, connector));
+        Self::over(editor, served)
+    }
+
+    fn over(
+        editor: tokio::io::DuplexStream,
+        served: tokio::task::JoinHandle<std::io::Result<()>>,
+    ) -> Self {
         let (from_agent, input) = tokio::io::split(editor);
         let (tx, output) = tokio::sync::mpsc::unbounded_channel();
         tokio::spawn(async move {

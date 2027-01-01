@@ -52,6 +52,7 @@ pub fn build(
     events: &dyn EventStore,
     artifacts: &dyn oath_store::artifact::ArtifactStore,
     session_id: SessionId,
+    state_dir: Option<&std::path::Path>,
     now: oath_core::Timestamp,
 ) -> DaemonResult<SessionSnapshot> {
     // First, per the module note.
@@ -61,12 +62,16 @@ pub fn build(
     let session =
         session_repo::get(&reader, session_id)?.ok_or(DaemonError::SessionNotFound(session_id))?;
 
+    let mut progress = None;
     let root_task = match session.current_task_id {
         Some(task_id) => match (
             task_repo::get(&reader, task_id)?,
             task_repo::get_state(&reader, task_id)?,
         ) {
-            (Some(task), Some(state)) => Some(task_summary(db, &task, &state)?),
+            (Some(task), Some(state)) => {
+                progress = Some(oath_protocol::dto::ProgressSummary::from_domain(&state));
+                Some(task_summary(db, &task, &state)?)
+            }
             _ => None,
         },
         None => None,
@@ -86,8 +91,16 @@ pub fn build(
     // included, with their status and lineage.
     let agents = agent_repo::list_for_session(&reader, session_id)?
         .iter()
-        .map(AgentSummary::from_domain)
-        .collect();
+        .map(|agent| {
+            let profile = agent_repo::get_profile(&reader, agent.profile_id)?;
+            let task = task_repo::get(&reader, agent.task_id)?;
+            Ok(AgentSummary::from_domain(agent).given(
+                profile.map(|profile| profile.name),
+                task.map(|task| oath_runtime::inspect::first_words(&task.objective)),
+                own_folder(db, state_dir, agent.workspace_id)?,
+            ))
+        })
+        .collect::<DaemonResult<_>>()?;
 
     // The most recent turn that has not reached a terminal state, not the first
     // one whose row says RUNNING. A turn a lost process left running is
@@ -141,6 +154,7 @@ pub fn build(
         // The folder it works in, which an editor reopening it is shown.
         session: summary,
         root_task,
+        progress,
         active_tasks,
         agents,
         current_turn_id,
@@ -160,8 +174,13 @@ pub fn build(
             .collect(),
         program_tasks: oath_runtime::inspect::program_tasks(db, events, session_id, Some(now))?
             .iter()
-            .map(program_task_summary)
-            .collect(),
+            .map(|found| {
+                Ok(oath_protocol::dto::ProgramTaskSummary {
+                    folder: own_folder(db, state_dir, found.task.workspace_id)?,
+                    ..program_task_summary(found)
+                })
+            })
+            .collect::<DaemonResult<_>>()?,
         changesets: oath_runtime::inspect::session_changesets(db, session_id)?
             .into_iter()
             .map(
@@ -226,6 +245,40 @@ pub fn build(
     })
 }
 
+/// The folder of its own that the worker in `workspace` has, a copy of its person's, as this host's state directory
+/// `state_dir` holds it: none for one that works in the session's, or of a host that keeps none.
+///
+/// # Errors
+///
+/// Returns the store's error.
+pub fn own_folder(
+    db: &Database,
+    state_dir: Option<&std::path::Path>,
+    workspace: Option<oath_core::ids::WorkspaceId>,
+) -> DaemonResult<Option<String>> {
+    let (Some(state), Some(id)) = (state_dir, workspace) else {
+        return Ok(None);
+    };
+    let found = oath_store::repository::workspace::get(&db.reader()?, id)?;
+    Ok(found.filter(|found| !found.is_root()).map(|found| {
+        let at = oath_execution::isolation::workspace_directory(state, &found);
+        at.to_string_lossy().into_owned()
+    }))
+}
+
+/// What the worker of the task `id` was given to do.
+///
+/// # Errors
+///
+/// Returns the store's error.
+pub fn assignment(
+    db: &Database,
+    id: oath_core::ids::TaskId,
+) -> DaemonResult<Option<oath_protocol::dto::AssignmentSummary>> {
+    Ok(task_repo::get(&db.reader()?, id)?
+        .map(|task| oath_protocol::dto::AssignmentSummary::from_domain(&task)))
+}
+
 /// A task given to an agent program as a client is shown it: the one projection
 /// of it, the snapshot's and `oath agents list`'s.
 #[must_use]
@@ -241,6 +294,7 @@ pub fn program_task_summary(
         given_by: task.requested_by_agent_id,
         role: task.role.into(),
         objective: found.objective.clone(),
+        folder: None,
         state: match (task.ending, task.pause) {
             (Some(ending), _) => ending.into(),
             (None, Some(_)) => ProgramTaskState::Paused,
@@ -303,6 +357,7 @@ pub fn pending_approval(
         .transpose()?
         .flatten();
     drop(reader);
+    let program = oath_runtime::inspect::program_of(db, request.task_id)?;
     let requested = request
         .operation_id
         .map(|operation| requested_call(db, events, operation))
@@ -311,6 +366,10 @@ pub fn pending_approval(
     let shown = PendingApproval::from_domain_with(request, extension.as_ref())
         .with_taint(request, taint.as_ref(), source.as_ref())
         .with_arguments(request, requested.as_ref());
+    let shown = PendingApproval {
+        program_task_id: program.map(|whose| whose.program_task_id),
+        ..shown
+    };
     // What each answer reaches, the standing rule's scope read by the
     // function the approval desk makes that rule. A scope that cannot be read
     // leaves the reach absent, and a client then offers no answer but `deny`,

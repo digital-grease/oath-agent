@@ -107,6 +107,7 @@ async fn a_snapshot_names_the_session_its_conversation_continues_in() {
             &events,
             artifacts.as_ref(),
             session,
+            None,
             oath_core::Timestamp::UNIX_EPOCH,
         )
         .unwrap()

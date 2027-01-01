@@ -19,6 +19,17 @@
         }
       ]
     },
+    "progress": {
+      "description": "What its own agent says of its work, as it is now: where the session's history is another's before its own, as a\nfork's is, its events alone do not tell. Additive.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ProgressSummary"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "active_tasks": {
       "description": "Tasks currently in flight.",
       "type": "array",
@@ -687,8 +698,42 @@
       "type": "string",
       "pattern": "^operation_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
     },
+    "ProgressSummary": {
+      "description": "What an agent says of its work as it does it, each a line of its own words.",
+      "type": "object",
+      "properties": {
+        "completed": {
+          "description": "What is done. Absent when nothing, as each of these.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "current": {
+          "description": "What it is at.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "blocked": {
+          "description": "What cannot go on.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "unresolved": {
+          "description": "What is not settled yet.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
     "AgentSummary": {
-      "description": "An agent as a client sees it.\n\nBoth list the session's agents among what a snapshot carries. What a client\nneeds is which agents exist, what each is doing, and how they are related;\nthe grant, the budget and the workspace are host concerns and are not here.",
+      "description": "An agent as a client sees it.\n\nBoth list the session's agents among what a snapshot carries. What a client\nneeds is which agents exist, what each is doing and for what, how they are related,\nand where the files it shows of one are; the grant, the budget and the rest of the\nworkspace are host concerns and are not here.",
       "type": "object",
       "properties": {
         "agent_id": {
@@ -719,6 +764,27 @@
           "type": "integer",
           "format": "uint32",
           "minimum": 0
+        },
+        "profile": {
+          "description": "The name of the profile it was made from. Additive.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "objective": {
+          "description": "What its task is for, its first words. Additive.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "folder": {
+          "description": "The folder it works in, where that is a copy of its own and not the session's. Additive.",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
@@ -1000,6 +1066,17 @@
           "description": "The agent it is for, as `approval.requested` names it.",
           "$ref": "#/$defs/AgentId"
         },
+        "program_task_id": {
+          "description": "The agent program's task it is for, where one asks, as `approval.requested` names it. Additive.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProgramTaskId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "capability": {
           "description": "The capability asked for, in its textual form.",
           "type": "string"
@@ -1086,6 +1163,11 @@
       "description": "Opaque durable identifier of the form `approval_<uuid>`.",
       "type": "string",
       "pattern": "^approval_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "ProgramTaskId": {
+      "description": "Opaque durable identifier of the form `program_task_<uuid>`.",
+      "type": "string",
+      "pattern": "^program_task_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
     },
     "ApprovalRiskLevel": {
       "description": "How much a question puts at stake (risk, in the protocol's own spelling).\nExplanatory only; it authorizes nothing.",
@@ -1504,6 +1586,13 @@
           "description": "What the task is for, its first words.",
           "type": "string"
         },
+        "folder": {
+          "description": "The folder it works in, where that is a copy of its own and not the session's. Additive.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "state": {
           "description": "Where it is.",
           "$ref": "#/$defs/ProgramTaskState"
@@ -1625,11 +1714,6 @@
         "limits",
         "created_at"
       ]
-    },
-    "ProgramTaskId": {
-      "description": "Opaque durable identifier of the form `program_task_<uuid>`.",
-      "type": "string",
-      "pattern": "^program_task_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
     },
     "ProgramRoleName": {
       "description": "What an agent program was asked to be (converted role).",

@@ -44,6 +44,8 @@ pub(crate) mod code {
     pub(crate) const INTERNAL_ERROR: i64 = -32603;
     /// What the request names does not exist.
     pub(crate) const RESOURCE_NOT_FOUND: i64 = -32002;
+    /// Somebody has to sign in first.
+    pub(crate) const AUTH_REQUIRED: i64 = -32000;
     /// The request was cancelled, by the editor or for what it was part of.
     pub(crate) const REQUEST_CANCELLED: i64 = -32800;
 }

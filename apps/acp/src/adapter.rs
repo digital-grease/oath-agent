@@ -13,6 +13,8 @@
 //! `session/load`. What is held of it here is the followed session's, and every
 //! update the editor is sent names the editor's.
 
+mod signing_in;
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
@@ -40,6 +42,7 @@ use crate::commands::OfSession;
 use crate::giving::Gift;
 use crate::options::Chosen;
 use crate::rpc::{Peer, RpcError, code};
+use crate::session::children::{Child, Place};
 use crate::session::{self, Effect, Looks, Prompt, Question, Replay, Session, Step};
 use crate::translate;
 use crate::waiting::{Answered, PutOff, Said, Shows, Waits};
@@ -218,13 +221,24 @@ pub(crate) struct Adapter {
     connector: Arc<dyn Connector>,
     state: std::sync::Mutex<State>,
     /// The connection to the daemon, while there is one.
-    host: tokio::sync::Mutex<Option<Arc<Client>>>,
+    host: tokio::sync::Mutex<Option<Met>>,
     /// The page an agent's browser is watched on, served for as long as this is
     /// held.
     watched: std::sync::Mutex<Option<tokio::sync::watch::Sender<bool>>>,
     /// Held as a session's options, its title or its commands are looked up and told, so that what is told last
     /// is what was read last.
     telling: tokio::sync::Mutex<()>,
+    /// Each session being attached, its lock held until what it replays is read: two at once would each take what the
+    /// other waits for.
+    attaching: std::sync::Mutex<HashMap<SessionId, Arc<tokio::sync::Mutex<()>>>>,
+}
+
+/// A connection to the daemon.
+#[derive(Debug)]
+struct Met {
+    client: Arc<Client>,
+    /// Ends once every session there was as it was made is attached by it.
+    attaches: tokio::sync::watch::Receiver<()>,
 }
 
 /// Which of the editor's requests, for as long as it is not answered.
@@ -276,6 +290,8 @@ pub(crate) enum Meant {
     Session(SessionId),
     /// One prompt of a session's.
     Prompt(SessionId, Ticket),
+    /// A child of a session's, and nothing else.
+    Child(SessionId, Child),
 }
 
 #[derive(Debug, Default)]
@@ -301,6 +317,21 @@ struct State {
     proposals: oath_protocol::proposal_words::Printed,
     /// Whether what extensions offer is to be looked up, for every session that is open.
     offers: bool,
+    /// Whether the editor shows the agents and programs a session's agent gave tasks to as sessions.
+    subagents: bool,
+    /// Whether it tells plans apart by their names.
+    names_plans: bool,
+    /// Whether it shows that a conversation was made shorter.
+    compactions: bool,
+    /// Who was signed in, as it was last told.
+    told_access: Option<crate::wire::AuthStatus>,
+}
+
+impl State {
+    /// The session shown at `place`: one that is open, or a child of one's.
+    fn at(&mut self, place: Place) -> Option<&mut Session> {
+        (self.sessions.get_mut(&place.session)).and_then(|session| session.within(place.child))
+    }
 }
 
 impl Adapter {
@@ -317,6 +348,7 @@ impl Adapter {
             host: tokio::sync::Mutex::new(None),
             watched: std::sync::Mutex::default(),
             telling: tokio::sync::Mutex::default(),
+            attaching: std::sync::Mutex::default(),
         })
     }
 
@@ -335,6 +367,12 @@ impl Adapter {
             ));
         }
         let named = params.get("sessionId").filter(|id| id.is_string()).cloned();
+        if (named.as_ref().and_then(Value::as_str)).is_some_and(|id| id.parse::<Child>().is_ok()) {
+            return Reply::error(RpcError::invalid_params(
+                "a session within another takes a cancel and nothing else: it is spoken to by the \
+                 agent that gave it its task, and by you with `/tell`",
+            ));
+        }
         let answered = match method {
             "initialize" => self.initialize(params),
             "session/new" => self.new_session(params).await,
@@ -350,8 +388,8 @@ impl Adapter {
             "session/set_config_option" => self.set_config_option(ticket, params).await,
             "session/options" => self.options(params).await,
             "session/set_title" => self.set_title(params).await,
-            // No method is offered in `authMethods`, so none is answered:
-            // the person is the operating system's user.
+            "authenticate" => self.authenticate(ticket, params).await,
+            "auth/status" => Ok(Reply::of(&self.auth_status().await)),
             _ => Err(RpcError::new(
                 code::METHOD_NOT_FOUND,
                 format!("{method} is not offered"),
@@ -402,7 +440,14 @@ impl Adapter {
         let mut state = self.state();
         match method {
             "session/cancel" => {
-                let session = params.get("sessionId")?.as_str()?.parse().ok()?;
+                let named = params.get("sessionId")?.as_str()?;
+                // A child's, which has no prompt of the editor's: what it does, and nothing of its giver's.
+                if let Ok(child) = named.parse::<Child>() {
+                    return (state.sessions.values())
+                        .find(|session| session.may_cancel(child))
+                        .map(|session| Meant::Child(session.id, child));
+                }
+                let session = named.parse().ok()?;
                 for arrived in state.arrived.values() {
                     if arrived.what == Arrival::Prompt && arrived.session == Some(session) {
                         arrived.cancelled.send_replace(true);
@@ -564,10 +609,11 @@ impl Adapter {
                 session.told_options = Some(options);
             }
             drop(answering);
-            if reply.then.is_none()
-                && let Ok(client) = self.host(None).await
-            {
-                self.show_settings(&client, session_id).await;
+            if reply.then.is_none() {
+                self.is_known(session_id).await;
+                if let Ok(client) = self.host(None).await {
+                    self.show_settings(&client, session_id).await;
+                }
             }
         }
         let Some(Opened {
@@ -620,7 +666,7 @@ impl Adapter {
             let client = self.host(None).await.ok();
             for effect in untold {
                 match (&client, effect) {
-                    (Some(client), effect) => self.apply(client, session_id, effect).await,
+                    (Some(client), effect) => self.apply(client, session_id.into(), effect).await,
                     // With no host there what needs one is let go of: questions are put to the
                     // editor once one is again.
                     (None, Effect::Update(update)) => self.update(session_id, update).await,
@@ -713,8 +759,8 @@ impl Adapter {
     /// The editor has gone: close the connection, and leave every session
     /// running as it was.
     pub(crate) async fn leave(&self) {
-        if let Some(client) = self.host.lock().await.take()
-            && let Ok(client) = Arc::try_unwrap(client)
+        if let Some(met) = self.host.lock().await.take()
+            && let Ok(client) = Arc::try_unwrap(met.client)
         {
             client.close().await;
         }
@@ -726,19 +772,22 @@ impl Adapter {
         let request: InitializeRequest = parse(by_this_versions_names(params))?;
         // One whose newest is the next shows a notice without saying so.
         let is_newer = request.protocol_version > u64::from(PROTOCOL_VERSION);
+        let in_a_terminal;
         {
             let mut state = self.state();
             state.initialized = true;
             state.client_name = Some(client_name(request.client_info.as_ref()));
             let ways = request.client_capabilities.elicitation.unwrap_or_default();
             let has = |way: Option<Value>| way.is_some_and(|way| !way.is_null());
+            state.subagents = has(request.client_capabilities.subagents);
+            state.names_plans = has(request.client_capabilities.plan);
             state.opens_pages = has(ways.url);
             state.forms = has(ways.form);
-            state.notices = is_newer
-                || request
-                    .client_capabilities
-                    .session
-                    .is_some_and(|session| session.notices.is_some());
+            let shows = request.client_capabilities.session.unwrap_or_default();
+            state.notices = is_newer || shows.notices.is_some();
+            state.compactions = has(shows.compaction);
+            in_a_terminal =
+                (request.client_capabilities.auth).is_some_and(|auth| auth.terminal == Some(true));
         }
         // The editor asked for its newest; this is the one this adapter
         // speaks, whatever it asked for, and an editor that cannot speak it
@@ -764,13 +813,14 @@ impl Adapter {
                     options: Marker {},
                     title: Marker {},
                 },
+                auth: crate::wire::AuthCapabilities { status: Marker {} },
             },
             agent_info: Implementation {
                 name: "oath".to_owned(),
                 version: env!("CARGO_PKG_VERSION").to_owned(),
                 title: Some("Oath".to_owned()),
             },
-            auth_methods: Vec::new(),
+            auth_methods: self.auth_methods(in_a_terminal),
         }))
     }
 
@@ -782,9 +832,10 @@ impl Adapter {
         let servers = servers(&request.mcp_servers)?;
         well_formed(&request.config_options)?;
         let client = self.host(Some(&cwd)).await?;
+        self.can_be_answered(&client).await?;
         // Created at once, its objective naming where it works; the folder is
         // the session's, refused by the host if it may not be.
-        let Response::SessionCreate(created) = client
+        let created = client
             .call(Request::SessionCreate(SessionCreateParams {
                 principal_id: None,
                 objective: format!(
@@ -793,10 +844,11 @@ impl Adapter {
                 ),
                 workspace: Some(request.cwd.clone()),
             }))
-            .await
-            .map_err(host_error)?
-        else {
-            return Err(mismatched("session.create"));
+            .await;
+        let created = match created {
+            Ok(Response::SessionCreate(created)) => created,
+            Ok(_) => return Err(mismatched("session.create")),
+            Err(error) => return Err(self.refused_unset(&client, host_error(error)).await),
         };
         let session_id = created.session.session_id;
         let snapshot = self.attach(&client, session_id, cwd, None, false).await?;
@@ -988,6 +1040,13 @@ impl Adapter {
             waits.extend(servers);
         }
         let config_options = self.set_as_opened(client, session_id, given).await;
+        // How each child of its is now, after the answer: what a load showed of them was so then. What comes of
+        // it from here on comes after that.
+        if let Some(session) = self.state().sessions.get_mut(&session_id)
+            && session.untold.is_none()
+        {
+            session.untold = Some(session.children_now());
+        }
         let opened = Opened {
             session_id,
             notices,
@@ -1008,10 +1067,36 @@ impl Adapter {
         cursor: Option<EventCursor>,
         show: bool,
     ) -> Result<SessionSnapshot, RpcError> {
+        let alone = self.alone(session_id).await;
+        self.attach_alone(alone, client, session_id, cwd, cursor, show)
+            .await
+    }
+
+    /// Until this is the one that attaches `session_id`.
+    async fn alone(&self, session_id: SessionId) -> tokio::sync::OwnedMutexGuard<()> {
+        let one = {
+            let mut attaching =
+                (self.attaching.lock()).unwrap_or_else(std::sync::PoisonError::into_inner);
+            attaching.retain(|_, one| Arc::strong_count(one) > 1);
+            Arc::clone(attaching.entry(session_id).or_default())
+        };
+        one.lock_owned().await
+    }
+
+    /// [`Self::attach`], `alone` being this session's.
+    async fn attach_alone(
+        self: &Arc<Self>,
+        alone: tokio::sync::OwnedMutexGuard<()>,
+        client: &Arc<Client>,
+        session_id: SessionId,
+        cwd: PathBuf,
+        cursor: Option<EventCursor>,
+        show: bool,
+    ) -> Result<SessionSnapshot, RpcError> {
         let (done, replayed) = oneshot::channel();
-        let (held, host) = {
+        let (held, host, again) = {
             let mut state = self.state();
-            let forms = state.forms;
+            let (forms, subagents) = (state.forms, state.subagents);
             let held = state.sessions.contains_key(&session_id);
             let session = state
                 .sessions
@@ -1019,12 +1104,16 @@ impl Adapter {
                 .or_insert_with(|| Session::new(session_id, cwd.clone()));
             session.cwd = cwd;
             session.forms = forms;
+            session.shows_children(subagents);
             if show && cursor == Some(EventCursor::BEGINNING) {
                 // Its replay is shown as it comes, before the load is answered, and holds what was
                 // to be told.
                 session.forget_untold();
             }
+            let mut again = Vec::new();
             if show && cursor == Some(EventCursor::BEGINNING) {
+                // What is asked for a child is asked anew once that is shown again.
+                again = session.childrens_requests();
                 session.show_again();
             }
             session.replay = Some(Replay {
@@ -1032,8 +1121,11 @@ impl Adapter {
                 show,
                 done: Some(done),
             });
-            (held, session.host)
+            (held, session.host, again)
         };
+        for request in again {
+            self.withdraw(request).await;
+        }
         // The session the editor's works.
         let attached = client
             .call(Request::SessionAttach(SessionAttachParams {
@@ -1060,6 +1152,14 @@ impl Adapter {
                         .find(|agent| agent.parent_agent_id.is_none())
                         .map(|agent| agent.agent_id),
                 );
+                // What comes after this is what it may miss, where it is told of nothing before it.
+                if cursor.is_none()
+                    && session
+                        .cursor
+                        .is_none_or(|at| at.is_before(snapshot.cursor))
+                {
+                    session.cursor = Some(snapshot.cursor);
+                }
                 session.settle(&snapshot);
                 session.seed_turn(snapshot.current_turn_id);
                 session.seed(&snapshot.pending_approvals);
@@ -1069,8 +1169,27 @@ impl Adapter {
         replayed
             .await
             .map_err(|_| RpcError::internal("the connection to the host was lost"))?;
-        if let Some(session) = self.state().sessions.get_mut(&session_id) {
-            session.spent.take(&snapshot);
+        drop(alone);
+        let children = {
+            let mut state = self.state();
+            (state.sessions.get_mut(&session_id)).map_or_else(Vec::new, |session| {
+                session.spent.take(&snapshot);
+                let mut news = session.knows(&snapshot);
+                let progress = snapshot.progress.as_ref();
+                news.extend(
+                    progress.and_then(|progress| session.means(progress, Some(snapshot.cursor))),
+                );
+                match &mut session.untold {
+                    Some(untold) => {
+                        untold.extend(news);
+                        Vec::new()
+                    }
+                    None => news,
+                }
+            })
+        };
+        for effect in children {
+            self.apply(client, session_id.into(), effect).await;
         }
         Ok(snapshot)
     }
@@ -1804,6 +1923,7 @@ impl Adapter {
         if let Ok(client) = self.host(None).await {
             self.offer_commands(&client, session_id).await;
         }
+        self.learns_access(ending.as_ref().map(|_| ()));
         ending.map(|stop_reason| PromptResponse { stop_reason })
     }
 
@@ -1887,6 +2007,7 @@ impl Adapter {
     /// Do what a cancel of the editor's, already marked, asks of the host.
     pub(crate) async fn cancel(self: &Arc<Self>, meant: Meant) {
         let session_id = match meant {
+            Meant::Child(session_id, child) => return self.cancel_child(session_id, child).await,
             Meant::Session(session_id) => {
                 let going = {
                     let mut state = self.state();
@@ -1933,6 +2054,29 @@ impl Adapter {
         };
         if let Some(session) = self.state().sessions.get_mut(&session_id) {
             session.cancelling = session.cancelling.saturating_sub(1);
+        }
+    }
+
+    /// Have the host stop what `child`, of `session_id`'s, does: its state says so once it has.
+    async fn cancel_child(self: &Arc<Self>, session_id: SessionId, child: Child) {
+        let request = match child {
+            Child::Agent(agent_id) => {
+                Request::AgentCancel(oath_protocol::command::AgentCancelParams {
+                    session_id: self.host_of(session_id),
+                    agent_id,
+                })
+            }
+            Child::Program(program_task_id) => {
+                Request::ProgramTaskCancel(oath_protocol::command::ProgramTaskCancelParams {
+                    program_task_id,
+                })
+            }
+        };
+        let Ok(client) = self.host(None).await else {
+            return;
+        };
+        if let Err(error) = client.call(request).await {
+            tracing::warn!(%child, %error, "the host did not take the editor's cancel");
         }
     }
 
@@ -1988,12 +2132,23 @@ impl Adapter {
     /// The connection to the daemon, made if there is none: the daemon
     /// started near `near`, the folder the first session works in, if none
     /// serves. A connection made again attaches every held session from the
-    /// last position it was shown.
+    /// last position it was shown, which every other request waits for: one of a
+    /// session that is not attached yet would be told of what is new of it ahead of
+    /// what it missed.
     async fn host(self: &Arc<Self>, near: Option<&Path>) -> Result<Arc<Client>, RpcError> {
-        let mut held = self.host.lock().await;
-        if let Some(client) = held.as_ref() {
-            return Ok(Arc::clone(client));
-        }
+        let mut held = loop {
+            let held = self.host.lock().await;
+            let Some(met) = held.as_ref() else {
+                break held;
+            };
+            let (client, mut attaches) = (Arc::clone(&met.client), met.attaches.clone());
+            if attaches.has_changed().is_err() {
+                return Ok(client);
+            }
+            drop(held);
+            while attaches.changed().await.is_ok() {}
+            // It may have been lost meanwhile.
+        };
         let name = self
             .state()
             .client_name
@@ -2004,19 +2159,39 @@ impl Adapter {
                 RpcError::internal(format!("the host could not be reached: {why}"))
             })?;
         let client = Arc::new(client);
-        *held = Some(Arc::clone(&client));
-        drop(held);
-        tokio::spawn(pump(Weak::clone(&self.me), Arc::clone(&client), events));
-        let again: Vec<(SessionId, PathBuf, Option<EventCursor>)> = self
-            .state()
-            .sessions
-            .values_mut()
+        let again: Vec<SessionId> = (self.state().sessions.values_mut())
             .map(|session| {
                 session.meets_a_host();
-                (session.id, session.cwd.clone(), session.cursor)
+                session.id
             })
             .collect();
-        for (session_id, cwd, cursor) in again {
+        let (attaching, mut attaches) = tokio::sync::watch::channel(());
+        *held = Some(Met {
+            client: Arc::clone(&client),
+            attaches: attaches.clone(),
+        });
+        drop(held);
+        tokio::spawn(pump(Weak::clone(&self.me), Arc::clone(&client), events));
+        // Of its own, so that it is done also where whoever connected is cancelled.
+        let (me, by) = (Arc::clone(self), Arc::clone(&client));
+        tokio::spawn(async move {
+            me.attach_again(&by, again).await;
+            drop(attaching);
+        });
+        while attaches.changed().await.is_ok() {}
+        Ok(client)
+    }
+
+    /// Attach each of `again`, the sessions there were, by `client`, a connection just made.
+    async fn attach_again(self: &Arc<Self>, client: &Arc<Client>, again: Vec<SessionId>) {
+        for session_id in again {
+            let alone = self.alone(session_id).await;
+            let of_before = (self.state().sessions.get(&session_id))
+                .map(|session| (session.cwd.clone(), session.cursor));
+            // One that was closed since is not.
+            let Some((cwd, cursor)) = of_before else {
+                continue;
+            };
             // What happened while the connection was down is history the
             // editor has not seen, so it is shown, and shown before the
             // request that connected again goes on: a prompt sent while its
@@ -2024,7 +2199,7 @@ impl Adapter {
             // taken for history and shown again (found, whose extra listener on
             // the daemon's ledger moved the race's timing). Its questions are
             // put to the editor after.
-            let attached = self.attach(&client, session_id, cwd, cursor, true).await;
+            let attached = (self.attach_alone(alone, client, session_id, cwd, cursor, true)).await;
             let shown = attached.is_ok();
             // Where it ends before what was shown of it, it was put back to an earlier time with the host's store.
             if let (Ok(snapshot), Some(cursor)) = (&attached, cursor)
@@ -2048,16 +2223,24 @@ impl Adapter {
             let servers = (self.state().sessions.get(&session_id))
                 .and_then(|session| Some((session.host, session.servers.clone()?)));
             if shown && let Some((host, servers)) = servers {
-                let _ = self.offer(&client, host, servers).await;
+                let _ = self.offer(client, host, servers).await;
             }
             // Followed again: a restore made while the connection was down
             // continues the conversation elsewhere.
-            if shown && let Err(error) = self.refollow(&client, session_id).await {
+            if shown && let Err(error) = self.refollow(client, session_id).await {
                 tracing::warn!(%session_id, error = %error.message, "the session's continuation could not be read");
             }
             if shown {
+                // How each child is, which nobody could say meanwhile.
+                let now = (self.state().sessions.get_mut(&session_id))
+                    .filter(|session| session.untold.is_none())
+                    .map(Session::children_now)
+                    .unwrap_or_default();
+                for effect in now {
+                    self.apply(client, session_id.into(), effect).await;
+                }
                 let me = Arc::clone(self);
-                let client = Arc::clone(&client);
+                let client = Arc::clone(client);
                 tokio::spawn(async move {
                     me.show_settings(&client, session_id).await;
                     me.present_waiting(&client, session_id).await;
@@ -2066,32 +2249,42 @@ impl Adapter {
                 });
             }
         }
-        Ok(client)
     }
 
     /// The connection was lost: every prompt in flight ends in an error, as
     /// does any replay being waited for; the next request connects again.
-    async fn lost(&self, client: &Arc<Client>) {
+    async fn lost(self: &Arc<Self>, client: &Arc<Client>) {
         // What it was replaying comes no more, whichever connection is the one now.
         let by = Arc::as_ptr(client) as usize;
         for session in self.state().sessions.values_mut() {
             session.replay.take_if(|replay| replay.by == by);
         }
-        {
+        let unknown: Vec<(SessionId, Effect)> = {
+            // Held until what waited for this one has ended: a request that connects again meanwhile begins what it
+            // waits for over the next, which is not to end with this.
             let mut held = self.host.lock().await;
             // One that was let go of already, or that another took the place of, ends nothing more.
-            if !held.as_ref().is_some_and(|c| Arc::ptr_eq(c, client)) {
+            if !(held.as_ref()).is_some_and(|met| Arc::ptr_eq(&met.client, client)) {
                 return;
             }
             *held = None;
-        }
-        let mut state = self.state();
-        for session in state.sessions.values_mut() {
-            session.finish_all(&Err(RpcError::internal(
-                "the connection to the host was lost; the turn goes on there",
-            )));
-            session.replay = None;
-            session.nothing_is_presented();
+            let mut state = self.state();
+            for session in state.sessions.values_mut() {
+                session.finish_all(&Err(RpcError::internal(
+                    "the connection to the host was lost; the turn goes on there",
+                )));
+                session.replay = None;
+                session.nothing_is_presented();
+            }
+            (state.sessions.values())
+                .filter(|session| session.untold.is_none())
+                .flat_map(|session| {
+                    (session.children_unknown().into_iter()).map(|effect| (session.id, effect))
+                })
+                .collect()
+        };
+        for (session_id, effect) in unknown {
+            self.apply(client, session_id.into(), effect).await;
         }
     }
 
@@ -2106,6 +2299,7 @@ impl Adapter {
         }
         if frame.event == oath_protocol::event_name::PublicEvent::DaemonConfigurationChanged {
             self.configuration_changed(client, &frame).await;
+            self.access_changed();
             return;
         }
         // What an integration offers a person is offered, or no more, as it is let run, stopped or asked.
@@ -2141,7 +2335,7 @@ impl Adapter {
         };
         for (session_id, effects) in effects {
             for effect in effects {
-                self.apply(client, session_id, effect).await;
+                self.apply(client, session_id.into(), effect).await;
             }
         }
     }
@@ -2190,7 +2384,7 @@ impl Adapter {
     /// it is opened under, by which its end is told. Whether they opened it or not, whoever asked goes on.
     async fn open_a_page(
         self: &Arc<Self>,
-        session_id: SessionId,
+        place: impl Into<Place>,
         address: &str,
         message: &str,
     ) -> Option<String> {
@@ -2199,7 +2393,7 @@ impl Adapter {
         }
         let id = oath_core::ids::EventId::generate().to_string();
         let page = json!({
-            "sessionId": session_id,
+            "sessionId": place.into().to_string(),
             "mode": "url",
             "elicitationId": id,
             "url": address,
@@ -2216,9 +2410,22 @@ impl Adapter {
         self.peer.notify("elicitation/complete", over).await;
     }
 
-    async fn apply(self: &Arc<Self>, client: &Arc<Client>, session_id: SessionId, effect: Effect) {
+    async fn apply(self: &Arc<Self>, client: &Arc<Client>, place: Place, effect: Effect) {
+        // One of a child's is shown in that one, and is of the session in all else.
+        let (place, effect) = match effect {
+            Effect::Of(child, effect) => (
+                Place {
+                    child: Some(child),
+                    ..place
+                },
+                *effect,
+            ),
+            effect => (place, effect),
+        };
+        let session_id = place.session;
         match effect {
-            Effect::Update(update) => self.update(session_id, update).await,
+            Effect::Of(..) => tracing::error!("a child of a child's is shown by its own name"),
+            Effect::Update(update) => self.update(place, update).await,
             Effect::Settings => self.show_settings(client, session_id).await,
             Effect::Called {
                 operation,
@@ -2235,9 +2442,11 @@ impl Adapter {
                 let read = read_whole(client, arguments, most).await;
                 let size = read.as_ref().map_or(0, Vec::len);
                 let read = read.and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
-                let call = match (read, self.state().sessions.get_mut(&session_id)) {
+                if let Some(session) = self.state().sessions.get_mut(&session_id) {
+                    session.gives_back(size as u64);
+                }
+                let call = match (read, self.state().at(place)) {
                     (Some(arguments), Some(session)) => {
-                        session.gives_back(size as u64);
                         let call = session.describe(operation, &tool, Some(arguments), &whose);
                         ToolCall {
                             raw_input: call.raw_input.filter(|_| size <= MOST_EMBEDDED),
@@ -2246,7 +2455,7 @@ impl Adapter {
                     }
                     _ => otherwise,
                 };
-                self.update(session_id, SessionUpdate::ToolCall(call)).await;
+                self.update(place, SessionUpdate::ToolCall(call)).await;
             }
             Effect::Completed {
                 tool_call_id,
@@ -2256,11 +2465,7 @@ impl Adapter {
                 whole,
                 raw_output,
             } => {
-                let cwd = self
-                    .state()
-                    .sessions
-                    .get(&session_id)
-                    .map(|s| s.cwd.clone());
+                let cwd = self.state().at(place).map(|s| s.cwd.clone());
                 let mut changed = Vec::new();
                 if let Some(cwd) = cwd {
                     for artifact in artifacts {
@@ -2292,7 +2497,7 @@ impl Adapter {
                     });
                 }
                 self.update(
-                    session_id,
+                    place,
                     SessionUpdate::ToolCallUpdate(ToolCallUpdate {
                         tool_call_id,
                         status: Some(ToolCallStatus::Completed),
@@ -2330,7 +2535,7 @@ impl Adapter {
                     session::rest_of(&text, &streamed, message_id)
                 };
                 if let Some(update) = update {
-                    self.update(session_id, update).await;
+                    self.update(place, update).await;
                 }
             }
             Effect::Display {
@@ -2361,12 +2566,11 @@ impl Adapter {
                 };
                 let all = self
                     .state()
-                    .sessions
-                    .get_mut(&session_id)
+                    .at(place)
                     .and_then(|session| session.displayed(operation, content));
                 if let Some(all) = all {
                     self.update(
-                        session_id,
+                        place,
                         SessionUpdate::ToolCallUpdate(ToolCallUpdate {
                             tool_call_id,
                             status: None,
@@ -2377,10 +2581,26 @@ impl Adapter {
                     .await;
                 }
             }
-            Effect::Present(question) => self.present(client, session_id, question).await,
-            Effect::PresentSignIn(ask) => self.present_sign_in(client, session_id, ask).await,
+            Effect::Present(question) => self.present(client, place, question).await,
+            Effect::PresentSignIn(ask) => self.present_sign_in(client, place, ask).await,
             Effect::Withdraw(request) => self.withdraw(request).await,
             Effect::Over(prompt, ending) => prompt.ends(ending),
+            Effect::Shortened { id, kept } => {
+                if !self.state().compactions {
+                    return;
+                }
+                let kept = read_whole(client, kept, MOST_ARGUMENTS).await;
+                let summary = kept
+                    .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+                    .map(|kept| vec![ContentBlock::text(kept_words(&kept))])
+                    .unwrap_or_default();
+                let update = SessionUpdate::CompactionUpdate {
+                    compaction_id: id,
+                    status: "completed",
+                    summary,
+                };
+                self.update(place, update).await;
+            }
             Effect::Ask(ask) => Arc::clone(self).asking(session_id, ask).await,
             Effect::Tell(title) => {
                 let notice = Notice {
@@ -2388,7 +2608,7 @@ impl Adapter {
                     title,
                     description: None,
                 };
-                self.tell(session_id, notice).await;
+                self.tell(place, notice).await;
             }
             Effect::PageOver(id) => self.page_is_over(&id).await,
             Effect::Look => {
@@ -2410,7 +2630,7 @@ impl Adapter {
                     session.given_back += size;
                 }
                 self.update(
-                    session_id,
+                    place,
                     SessionUpdate::UserMessageChunk {
                         content,
                         message_id: Some(message_id),
@@ -2422,15 +2642,30 @@ impl Adapter {
     }
 
     /// Tell the editor `update` of a session it has open; nothing of one it has closed.
-    async fn update(&self, session_id: SessionId, update: SessionUpdate) {
-        if !self.state().sessions.contains_key(&session_id) {
-            return;
-        }
+    async fn update(&self, place: impl Into<Place>, update: SessionUpdate) {
+        let place = place.into();
+        let names_plans = {
+            let state = self.state();
+            if !state.sessions.contains_key(&place.session) {
+                return;
+            }
+            state.names_plans
+        };
+        let update = match update {
+            SessionUpdate::Plan { entries } if names_plans => SessionUpdate::PlanUpdate {
+                plan: crate::wire::NamedPlan {
+                    kind: "items",
+                    plan_id: "plan",
+                    entries,
+                },
+            },
+            update => update,
+        };
         self.peer
             .notify(
                 "session/update",
                 to_value(&SessionNotification {
-                    session_id: session_id.to_string(),
+                    session_id: place.to_string(),
                     update,
                 }),
             )
@@ -2438,8 +2673,9 @@ impl Adapter {
     }
 
     /// Tell the person what is so: as a notice where the editor shows one, and else in a message.
-    async fn tell(&self, session_id: SessionId, notice: Notice) {
-        tracing::info!(%session_id, title = %notice.title, description = ?notice.description, "notice");
+    async fn tell(&self, place: impl Into<Place>, notice: Notice) {
+        let place = place.into();
+        tracing::info!(session_id = %place, title = %notice.title, description = ?notice.description, "notice");
         let update = if self.state().notices {
             SessionUpdate::Notice {
                 severity: notice.severity.to_owned(),
@@ -2453,7 +2689,7 @@ impl Adapter {
                 message_id: None,
             }
         };
-        self.update(session_id, update).await;
+        self.update(place, update).await;
     }
 
     /// Put each of `waits` to the session's person that they were not told of and did not put off, and
@@ -3182,23 +3418,22 @@ impl Adapter {
 
     /// Put a session's waiting questions to the editor that are not yet.
     async fn present_waiting(self: &Arc<Self>, client: &Arc<Client>, session_id: SessionId) {
-        let questions = self
-            .state()
-            .sessions
-            .get_mut(&session_id)
-            .map(Session::unpresented)
+        let places = (self.state().sessions.get(&session_id))
+            .map(Session::childrens_places)
             .unwrap_or_default();
-        for question in questions {
-            self.present(client, session_id, question).await;
-        }
-        let sign_ins = self
-            .state()
-            .sessions
-            .get_mut(&session_id)
-            .map(Session::unpresented_sign_ins)
-            .unwrap_or_default();
-        for ask in sign_ins {
-            self.present_sign_in(client, session_id, ask).await;
+        for place in std::iter::once(Place::from(session_id)).chain(places) {
+            let questions = (self.state().at(place))
+                .map(Session::unpresented)
+                .unwrap_or_default();
+            for question in questions {
+                self.present(client, place, question).await;
+            }
+            let sign_ins = (self.state().at(place))
+                .map(Session::unpresented_sign_ins)
+                .unwrap_or_default();
+            for ask in sign_ins {
+                self.present_sign_in(client, place, ask).await;
+            }
         }
     }
 
@@ -3400,7 +3635,7 @@ impl Adapter {
     async fn present_sign_in(
         self: &Arc<Self>,
         client: &Arc<Client>,
-        session_id: SessionId,
+        place: Place,
         mut ask: session::SignInAsk,
     ) {
         // A wait learned from its frame names the integration by its
@@ -3421,21 +3656,20 @@ impl Adapter {
                 .map(|entry| entry.name);
             let mut state = self.state();
             if let Some(asked) = state
-                .sessions
-                .get_mut(&session_id)
+                .at(place)
                 .and_then(|session| session.sign_ins.get_mut(&ask.integration_id))
                 && asked.ask.integration.is_none()
             {
                 asked.ask.integration.clone_from(&ask.integration);
             }
         }
-        self.update(session_id, session::sign_in_call(&ask)).await;
+        self.update(place, session::sign_in_call(&ask)).await;
         let (request, answer) = self
             .peer
             .request(
                 "session/request_permission",
                 to_value(&RequestPermission {
-                    session_id: session_id.to_string(),
+                    session_id: place.to_string(),
                     tool_call: PermissionToolCall {
                         tool_call_id: ask.tool_call_id(),
                         title: format!("Sign in to {}?", ask.name()),
@@ -3452,8 +3686,7 @@ impl Adapter {
         let still_asked = {
             let mut state = self.state();
             state
-                .sessions
-                .get_mut(&session_id)
+                .at(place)
                 .and_then(|session| session.sign_ins.get_mut(&ask.integration_id))
                 .map(|asked| asked.request = Some(request))
                 .is_some()
@@ -3466,7 +3699,7 @@ impl Adapter {
         let client = Arc::clone(client);
         tokio::spawn(async move {
             let answered = answer.await.ok().and_then(Result::ok);
-            me.signed_in_or_declined(&client, session_id, ask, answered)
+            me.signed_in_or_declined(&client, place, ask, answered)
                 .await;
         });
     }
@@ -3476,11 +3709,11 @@ impl Adapter {
     async fn signed_in_or_declined(
         self: &Arc<Self>,
         client: &Client,
-        session_id: SessionId,
+        place: Place,
         ask: session::SignInAsk,
         answer: Option<Value>,
     ) {
-        if let Some(session) = self.state().sessions.get_mut(&session_id)
+        if let Some(session) = self.state().at(place)
             && let Some(asked) = session.sign_ins.get_mut(&ask.integration_id)
         {
             asked.request = None;
@@ -3507,9 +3740,9 @@ impl Adapter {
                         .map(|line| ToolCallContent::text(line.clone()))
                         .collect();
                     let page = self
-                        .open_a_page(session_id, &started.address, &started.consent.join("\n"))
+                        .open_a_page(place, &started.address, &started.consent.join("\n"))
                         .await;
-                    if let Some(session) = self.state().sessions.get_mut(&session_id)
+                    if let Some(session) = self.state().at(place)
                         && let Some(asked) = session.sign_ins.get_mut(&ask.integration_id)
                     {
                         asked.page = page;
@@ -3539,7 +3772,7 @@ impl Adapter {
                 .call(Request::IntegrationSignInDecline(
                     oath_protocol::command::IntegrationSignInDeclineParams {
                         integration_id: ask.integration_id,
-                        session_id: Some(self.host_of(session_id)),
+                        session_id: Some(self.host_of(place.session)),
                     },
                 ))
                 .await
@@ -3563,7 +3796,7 @@ impl Adapter {
             }
         };
         self.update(
-            session_id,
+            place,
             SessionUpdate::ToolCallUpdate(ToolCallUpdate {
                 tool_call_id: ask.tool_call_id(),
                 status: Some(content.0),
@@ -3576,15 +3809,10 @@ impl Adapter {
 
     /// Put a question to the editor, offering once, for the task or no, and say
     /// so to the host.
-    async fn present(
-        self: &Arc<Self>,
-        client: &Arc<Client>,
-        session_id: SessionId,
-        question: Question,
-    ) {
+    async fn present(self: &Arc<Self>, client: &Arc<Client>, place: Place, question: Question) {
         let shown = {
             let mut state = self.state();
-            let Some(session) = state.sessions.get_mut(&session_id) else {
+            let Some(session) = state.at(place) else {
                 return;
             };
             question
@@ -3592,8 +3820,7 @@ impl Adapter {
                 .is_some_and(|operation| session.shown(operation))
         };
         if !shown {
-            self.update(session_id, session::question_call(&question))
-                .await;
+            self.update(place, session::question_call(&question)).await;
         }
         // Everything its call does, as the host has it now.
         let inspects = Request::ApprovalInspect(oath_protocol::command::ApprovalInspectParams {
@@ -3604,10 +3831,15 @@ impl Adapter {
             _ => None,
         };
         let (cwd, call) = {
-            let state = self.state();
-            let session = state.sessions.get(&session_id);
-            let call = session.and_then(|s| s.call(question.operation_id?).cloned());
-            (session.map(|s| s.cwd.clone()).unwrap_or_default(), call)
+            let mut state = self.state();
+            let session = state.at(place);
+            let found = session.map(|s| {
+                let call = question
+                    .operation_id
+                    .and_then(|operation| s.call(operation));
+                (s.cwd.clone(), call.cloned())
+            });
+            found.unwrap_or_default()
         };
         let mut content = vec![ToolCallContent::text(question.text())];
         match &inspected {
@@ -3642,7 +3874,7 @@ impl Adapter {
             .request(
                 "session/request_permission",
                 to_value(&RequestPermission {
-                    session_id: session_id.to_string(),
+                    session_id: place.to_string(),
                     tool_call: PermissionToolCall {
                         tool_call_id: question.tool_call_id(),
                         // The call's own, which this is about; the question is in its content.
@@ -3663,8 +3895,7 @@ impl Adapter {
         let still_asked = {
             let mut state = self.state();
             state
-                .sessions
-                .get_mut(&session_id)
+                .at(place)
                 .and_then(|session| session.asked.get_mut(&question.approval_id))
                 .map(|asked| asked.request = Some(request))
                 .is_some()
@@ -3685,8 +3916,7 @@ impl Adapter {
         let me = Arc::clone(self);
         tokio::spawn(async move {
             let answered = answer.await.ok().and_then(Result::ok);
-            me.answered(session_id, question.approval_id, answered)
-                .await;
+            me.answered(place, question.approval_id, answered).await;
         });
     }
 
@@ -3697,15 +3927,14 @@ impl Adapter {
     /// again puts waiting questions to the editor, whose answers come here.
     fn answered(
         self: Arc<Self>,
-        session_id: SessionId,
+        place: Place,
         approval_id: ApprovalRequestId,
         answer: Option<Value>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
         Box::pin(async move {
             let question = self
                 .state()
-                .sessions
-                .get_mut(&session_id)
+                .at(place)
                 .and_then(|session| session.asked.get_mut(&approval_id))
                 .map(|asked| {
                     asked.request = None;
@@ -3736,7 +3965,7 @@ impl Adapter {
                 &question.reach,
             ) else {
                 tracing::warn!(%option_id, "the editor chose an answer it was not offered");
-                self.ask_again(&client, session_id, approval_id).await;
+                self.ask_again(&client, place, approval_id).await;
                 return;
             };
             if let Err(error) = client
@@ -3747,7 +3976,7 @@ impl Adapter {
                 .await
             {
                 tracing::warn!(%approval_id, %error, "the host did not take the editor's answer");
-                self.ask_again(&client, session_id, approval_id).await;
+                self.ask_again(&client, place, approval_id).await;
             }
         })
     }
@@ -3760,13 +3989,12 @@ impl Adapter {
     async fn ask_again(
         self: &Arc<Self>,
         client: &Arc<Client>,
-        session_id: SessionId,
+        place: Place,
         approval_id: ApprovalRequestId,
     ) {
         let still_waiting = self
             .state()
-            .sessions
-            .get_mut(&session_id)
+            .at(place)
             .and_then(|session| session.asked.get_mut(&approval_id))
             .map(|asked| {
                 if asked.request.is_none() {
@@ -3775,7 +4003,7 @@ impl Adapter {
             })
             .is_some();
         if still_waiting {
-            self.present_waiting(client, session_id).await;
+            self.present_waiting(client, place.session).await;
         }
     }
 
@@ -4668,6 +4896,24 @@ pub(crate) enum Saying {
     ToTurn { now: bool },
     /// As a prompt, once the turn at work has ended.
     Next,
+}
+
+/// What was kept of a conversation that was made shorter, as its person reads it.
+fn kept_words(kept: &oath_core::checkpoint::CheckpointBody) -> String {
+    let mut words = format!("**{}**\n\n{}", kept.goal.trim(), kept.current_state.trim());
+    for (name, lines) in [
+        ("Done", &kept.completed_work),
+        ("To do", &kept.pending_work),
+        ("Not settled", &kept.unresolved),
+        ("Held to", &kept.active_constraints),
+        ("Files changed", &kept.files_changed),
+    ] {
+        if !lines.is_empty() {
+            let lines: Vec<String> = lines.iter().map(|line| format!("- {line}")).collect();
+            words.push_str(&format!("\n\n{name}:\n\n{}", lines.join("\n")));
+        }
+    }
+    oath_core::text::reveal_keeping_lines(&words).into_owned()
 }
 
 /// As long as it takes: what is waited for ends by itself.

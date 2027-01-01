@@ -432,7 +432,7 @@ impl Workload {
 }
 
 /// `oath setup`'s arguments.
-#[derive(Debug, clap::Args)]
+#[derive(Debug, Default, clap::Args)]
 pub(crate) struct SetupArgs {
     /// The kind of provider.
     #[arg(long, value_enum)]

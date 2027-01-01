@@ -136,11 +136,34 @@ CodeCompanion.nvim, and any other ACP client, can run the same command,
   whose answer was cut off at its length ends "max tokens".
 - **Why a turn failed.** A failed turn's error says why, in the same words
   the shell prints, and its data holds each deployment the turn tried.
-- **Agent programs.** A task your agent gives an [agent
-  program](agent-programs.md) is a tool call of its own, under the program's
-  name, showing what it says and does as it works. `/tell <words>` speaks to it,
-  or answers what it asked. `/programs` says what each is at, `/programs resume`
-  has a paused one go on and `/programs cancel` ends one.
+- **Signing in to a model.** Your editor offers each way in that your configuration
+  names, where it shows any: ChatGPT's own sign-in page, or a page of this
+  computer's that takes an API key and keeps it in your keyring. Your editor opens
+  the page, or oath does in your browser, and the editor is given nothing of what you type. An
+  editor that runs a command in a terminal offers `oath setup` there, and in
+  any other you run that yourself. It sees who is signed in by the names in your
+  configuration, and is told when that changes. A session that nobody
+  could answer is refused as needing a sign-in, and so is a prompt whose provider
+  refuses your key. Give another key, or sign in again, and the next prompt is
+  answered: nothing is restarted. Signing out is `oath model logout` or `oath model key remove`, which
+  say of which.
+- **The agents your agent puts to work.** Where your editor shows sessions within a
+  session, each agent yours gives a task to is one, and so is each [agent
+  program](agent-programs.md): what it was given to do, the copy of your folder it
+  works in, what it says and does, the model it uses, what it costs, and the
+  permission questions asked for it, under its own name rather than your agent's.
+  You see when it waits for you and how it ended, and may cancel it alone. An
+  editor that shows none has their calls among your agent's, and an agent program
+  as a tool call of its own that shows what it says and does.
+
+  `/tell <words>` speaks to a program, or answers what it asked. `/programs` says
+  what each is at, `/programs resume` has a paused one go on and `/programs
+  cancel` ends one.
+- **What your agent is at.** What it says it has done, what it is doing, and what is
+  in its way is shown as its plan, where your editor shows one. So is a program's.
+- **A long conversation** is made shorter for your agent as it grows. An editor that
+  shows this says where, with what was kept. Nothing is taken from the session: all
+  of it stays in your editor and in the history.
 - **The browser your agent has.** `/browser` opens a page in your own that shows
   it live, where you can [take it over](browser.md#watching-it-and-taking-it-over)
   by hand and give it back. Where your editor opens the page itself, its address

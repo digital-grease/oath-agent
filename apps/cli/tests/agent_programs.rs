@@ -115,6 +115,36 @@ impl Lab {
             .any(|view| view.unwrap().path().join(file).exists())
     }
 
+    /// A daemon at work in `repo` by `script`, once it serves.
+    fn serves(&self, repo: &str, script: &str) -> Started {
+        let socket = self.at("run/s");
+        let daemon = Started::new(
+            self.command(&["--socket", &socket.display().to_string()])
+                .args(["daemon", "run", "--workspace", repo])
+                .args(["--model-script", script])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        self.until("the daemon never served", &|| {
+            std::os::unix::net::UnixStream::connect(&socket).is_ok()
+        });
+        daemon
+    }
+
+    fn until(&self, what: &str, done: &dyn Fn() -> bool) {
+        let began = Instant::now();
+        while !done() {
+            assert!(
+                began.elapsed() < Duration::from_secs(60),
+                "{what}: {}",
+                String::from_utf8_lossy(&self.oath(&["agents", "list"]).stdout)
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
     fn sign_in(&self, word: &str) -> Output {
         let mut child = self
             .command(&["agents", "sign-in", "own", "--store", "file"])
@@ -560,29 +590,8 @@ fn a_program_at_work_in_a_daemon_is_seen_spoken_to_and_ended() {
         ],
     );
     let socket = lab.at("run/s");
-    let _daemon = Started::new(
-        lab.command(&["--socket", &socket.display().to_string()])
-            .args(["daemon", "run", "--workspace", &repo])
-            .args(["--model-script", &script])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
-    let until = |what: &str, done: &dyn Fn() -> bool| {
-        let began = Instant::now();
-        while !done() {
-            assert!(
-                began.elapsed() < Duration::from_secs(60),
-                "{what}: {}",
-                String::from_utf8_lossy(&lab.oath(&["agents", "list"]).stdout)
-            );
-            std::thread::sleep(Duration::from_millis(50));
-        }
-    };
-    until("the daemon never served", &|| {
-        std::os::unix::net::UnixStream::connect(&socket).is_ok()
-    });
+    let _daemon = lab.serves(&repo, &script);
+    let until = |what: &str, done: &dyn Fn() -> bool| lab.until(what, done);
     let session = lab
         .asks(&["session", "new", "--objective", "a note"])
         .trim()
@@ -638,4 +647,122 @@ fn a_program_at_work_in_a_daemon_is_seen_spoken_to_and_ended() {
     ]);
     let refused = String::from_utf8_lossy(&refused.stderr).into_owned();
     assert!(refused.contains("has ended"), "{refused}");
+}
+
+// In an editor that shows sessions within one, an agent program is one: told of with the folder it works in, what it does
+// shown in it, its person's words to it among that, and its own cancel ends it alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_program_is_a_session_within_its_givers_in_an_editor() {
+    use crate::acp::{Editor, updates};
+    let lab = Lab::new();
+    assert!(lab.sign_in("open").status.success());
+    lab.enable();
+    let repo = lab.at("repo").display().to_string();
+    let join = json!({
+        "kind": "RESPOND", "finish_reason": "TOOL_CALL",
+        "items": [{ "kind": "TOOL_CALL", "call_id": "2", "name": "agents.join",
+                    "arguments": "{}" }]
+    });
+    let script = lab.script(
+        "editor.json",
+        &[
+            delegate("Write a note.\nDO write note.txt one\nDO wait"),
+            join,
+            answer("it was ended"),
+        ],
+    );
+    let _daemon = lab.serves(&repo, &script);
+    let mut editor = Editor::start(&oath_protocol::transport::Endpoint::unix(lab.at("run/s")));
+    editor
+        .call(
+            "initialize",
+            json!({ "protocolVersion": 1,
+                    "clientCapabilities": { "subagents": {}, "plan": {} } }),
+            &mut Vec::new(),
+        )
+        .await
+        .unwrap();
+    let session = editor.open(&lab.at("repo")).await;
+    let prompt =
+        |text: &str| json!({ "sessionId": session, "prompt": [{ "type": "text", "text": text }] });
+    let turn = editor
+        .ask("session/prompt", prompt("have it written"))
+        .await;
+    let asked = editor
+        .until(|m| m["method"] == "session/request_permission")
+        .await;
+    assert_eq!(
+        asked["params"]["sessionId"],
+        session.as_str(),
+        "whether there is to be one is its giver's: {asked}"
+    );
+    editor
+        .send(json!({ "jsonrpc": "2.0", "id": asked["id"], "result": {
+            "outcome": { "outcome": "selected", "optionId": "allow-session" } } }))
+        .await;
+    let announced = editor
+        .until(|m| m["params"]["update"]["sessionUpdate"] == "subagent_update")
+        .await;
+    let update = &announced["params"]["update"];
+    let program = update["sessionId"].as_str().unwrap().to_owned();
+    assert!(program.starts_with("program_task_"), "{update}");
+    assert_eq!(update["title"], "own: Write a note.");
+    assert!(
+        update["description"]
+            .as_str()
+            .unwrap()
+            .starts_with("Write a note.\nDO"),
+        "{update}"
+    );
+    let copy = update["cwd"].as_str().unwrap().to_owned();
+    lab.until("it never wrote", &|| {
+        Path::new(&copy).join("note.txt").exists()
+    });
+    // What it is told is shown in it as its person's words, whenever the command is answered.
+    let tells = editor
+        .ask(
+            "session/prompt",
+            prompt("/tell And more.\nDO write more.txt two\nDO wait"),
+        )
+        .await;
+    let heard = editor
+        .until(|m| {
+            m["params"]["sessionId"] == program.as_str()
+                && m["params"]["update"]["sessionUpdate"] == "user_message_chunk"
+        })
+        .await;
+    assert!(heard.to_string().contains("more.txt"), "{heard}");
+    let mut seen = Vec::new();
+    let told = editor.answer(tells, &mut seen).await.unwrap();
+    assert_eq!(told["stopReason"], "end_turn");
+    lab.until("it never heard it", &|| {
+        Path::new(&copy).join("more.txt").exists()
+    });
+    editor
+        .send(json!({ "jsonrpc": "2.0", "method": "session/cancel",
+                      "params": { "sessionId": program } }))
+        .await;
+    let ended = editor.answer(turn, &mut seen).await.unwrap();
+    assert_eq!(ended["stopReason"], "end_turn", "its giver goes on");
+    let state = updates(&seen, "subagent_update")
+        .filter_map(|m| m["params"]["update"].get("state"))
+        .last()
+        .cloned();
+    assert_eq!(
+        state,
+        Some(json!({ "state": "idle", "stopReason": "cancelled" }))
+    );
+    let its = |kind: &'static str| {
+        updates(&seen, kind).any(|m| m["params"]["sessionId"] == program.as_str())
+    };
+    assert!(its("tool_call") || its("agent_message_chunk"), "{seen:?}");
+    for call in updates(&seen, "tool_call").filter(|m| m["params"]["sessionId"] == session.as_str())
+    {
+        let name = call["params"]["update"]["name"].as_str();
+        assert!(
+            name.is_none_or(|name| name.starts_with("agents.")),
+            "what the program does is its own: {call}"
+        );
+    }
+    editor.close().await;
 }
