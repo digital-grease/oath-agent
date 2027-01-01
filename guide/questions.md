@@ -167,10 +167,11 @@ on. `oath config show` says which file set each.
 Yes: "why can't you reach github.com", "what is my spending limit", "how do I
 add another model". It reads this guide, what is set on your machine and what
 set it, what was refused in your session and why, and what `oath doctor` finds.
-It cannot change a setting, and is told only that one is set where its value is
-private: a program's arguments, headers, an address on your own network. Leave
-`settings.read` out of `[grants] default` for an agent that should not know.
-[Configuration](configuration.md)
+It can also [propose a change](proposals.md), which only you apply. It is told
+only that a setting is set where its value is private: a program's arguments,
+headers, an address on your own network. Leave `settings.read` out of `[grants]
+default` for an agent that should not know.
+[Changing settings by asking](proposals.md)
 
 ### Something is wrong. Where do I look?
 

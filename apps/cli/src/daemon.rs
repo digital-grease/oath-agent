@@ -928,11 +928,12 @@ fn status(cli: &Cli, endpoint: &Endpoint) -> Result<(), CliError> {
             let listed = client
                 .call(Request::SessionList(crate::held::every_session()))
                 .await;
+            let proposed = client.call(crate::proposals::those_waiting()).await;
             client.close().await;
-            Ok((negotiated, inspected, listed))
+            Ok((negotiated, inspected, listed, proposed))
         })
     };
-    let (negotiated, inspected, listed) = match reached {
+    let (negotiated, inspected, listed, proposed) = match reached {
         Ok(negotiated) => negotiated,
         Err(error) => {
             // Not reachable is an answer, not a crash: asking whether a
@@ -1005,6 +1006,12 @@ fn status(cli: &Cli, endpoint: &Endpoint) -> Result<(), CliError> {
             });
         }
         Err(error) => println!("held      not asked ({error})"),
+    }
+    // An older daemon has none to tell of.
+    if let Ok(Response::SettingProposals(found)) = proposed
+        && let Some(line) = crate::proposals::status_line(found.proposals.len())
+    {
+        println!("{line}");
     }
     for capability in &negotiated.capabilities {
         println!("offers   {capability:?}");

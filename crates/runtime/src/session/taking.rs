@@ -27,6 +27,70 @@ impl InProcessSessionRuntime {
                 "this host reads no configuration files".to_owned(),
             ));
         };
+        self.take_up_from(files, None)
+    }
+
+    /// Go by the three files `layers` are, and by whatever else is held as it is held.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::take_up_files`].
+    pub(super) fn take_up_texts(
+        &self,
+        layers: &crate::layers::Layers,
+    ) -> RuntimeResult<Vec<String>> {
+        let state = (self.config.state_dir.as_deref()).ok_or_else(|| {
+            RuntimeError::Refused("this host has no folder of its own".to_owned())
+        })?;
+        let laid = super::proposals::Laid::of(state, layers)
+            .map_err(|e| RuntimeError::Refused(format!("it could not be read again: {e}")))?;
+        let config = |system: bool| Some(laid.folder(system).join(crate::first_run::CONFIG_FILE));
+        let files = crate::instructions::ConfigFiles {
+            system: config(true),
+            user: config(false),
+        };
+        let directories = oath_extensions::ExtensionDirectories {
+            system: Some(laid.folder(true)),
+            user: Some(laid.folder(false)),
+            project: false,
+        };
+        self.take_up_from(&files, Some(&directories))
+    }
+
+    /// Go by what `harness.toml` says now, and by whatever else is held as it is held.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::take_up_files`], for it alone.
+    pub(super) fn take_up_harness(&self) -> RuntimeResult<()> {
+        let Some(files) = &self.config.harness_files else {
+            return Ok(());
+        };
+        let read = crate::harness::load(files);
+        if let Some(refusal) = read.notices.first() {
+            return Err(RuntimeError::Configuration(refusal.clone()));
+        }
+        self.go_by_harness(&read.policy);
+        self.config.held.take(|now| now.harness = read.policy);
+        Ok(())
+    }
+
+    fn go_by_harness(&self, harness: &oath_core::harness::HarnessPolicy) {
+        if let Some(extensions) = &self.extensions {
+            extensions.take_tool_policy(harness.tools);
+        }
+        self.memory
+            .recalls
+            .take(crate::memory::Recalls::by(harness));
+    }
+
+    /// Go by `files`, and by the models and bindings in `declared`, or, with none, by those of the
+    /// host's own folders and everything else a person has in them.
+    fn take_up_from(
+        &self,
+        files: &crate::instructions::ConfigFiles,
+        declared: Option<&oath_extensions::ExtensionDirectories>,
+    ) -> RuntimeResult<Vec<String>> {
         // One at a time: two would each judge what the other was replacing.
         let _one = self
             .taking
@@ -42,14 +106,22 @@ impl InProcessSessionRuntime {
         if let Some(refusal) = loaded.refusal.as_ref().or(aside) {
             return Err(RuntimeError::Configuration(refusal.to_string()));
         }
-        let harness = (self.config.harness_files.as_ref()).map(crate::harness::load);
+        let harness = (self.config.harness_files.as_ref())
+            .filter(|_| declared.is_none())
+            .map(crate::harness::load);
         if let Some(refusal) = harness.as_ref().and_then(|read| read.notices.first()) {
             return Err(RuntimeError::Configuration(refusal.clone()));
         }
         // Everything is read before anything is held.
-        let next = crate::models::with_host_credentials(
+        let mut next = crate::models::with_host_credentials(
             RuntimeConfig::clone(&self.config).following(&loaded)?,
         );
+        if let Some(declared) = declared {
+            next.extension_directories = declared.clone();
+            if let crate::config::ModelSource::Declared(of) = &mut next.model {
+                of.directories = declared.clone();
+            }
+        }
         crate::models::judge(&next)?;
         let embedder = next
             .embedding
@@ -64,7 +136,15 @@ impl InProcessSessionRuntime {
             .or_else(|| Some(Arc::new(next.toolchain.as_ref()?.judge(&reserved))));
         // The person's own rules, profiles and extensions, and with these the bindings a
         // deployment names; put back where no deployment can be built by them after all.
-        let (notices, before) = self.roots.take_own()?;
+        let own = match declared {
+            None => Some(self.roots.take_own()?),
+            // The bindings alone, which a deployment beside them may name.
+            Some(declared) => self.roots.take_credentials(declared)?,
+        };
+        let (notices, before) = own.map_or_else(
+            || (crate::roots::Notices::default(), None),
+            |(notices, before)| (notices, Some(before)),
+        );
         let models = crate::models::load(
             &self.db,
             &self.writer,
@@ -75,7 +155,7 @@ impl InProcessSessionRuntime {
         match models {
             Ok(models) => self.models.take(models),
             Err(error) => {
-                if let Err(also) = self.roots.hold(before) {
+                if let Some(Err(also)) = before.map(|before| self.roots.hold(before)) {
                     tracing::warn!(error = %also, "what was held before was not wholly put back");
                 }
                 return Err(error);
@@ -95,12 +175,7 @@ impl InProcessSessionRuntime {
         if let Some(harness) = harness {
             held.harness = harness.policy;
         }
-        if let Some(extensions) = &self.extensions {
-            extensions.take_tool_policy(held.harness.tools);
-        }
-        self.memory
-            .recalls
-            .take(crate::memory::Recalls::by(&held.harness));
+        self.go_by_harness(&held.harness);
         self.config.held.take(|now| *now = held);
         Ok(told
             .into_iter()

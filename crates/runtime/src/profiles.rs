@@ -209,6 +209,20 @@ impl Profiles {
         profiles
     }
 
+    /// These, with the one named `name` as `now` has it, and every other as it is held.
+    #[must_use]
+    pub fn with_one(mut self, now: &Self, name: &str) -> Self {
+        match now.by_name.get(name) {
+            Some(profile) => self.by_name.insert(name.to_owned(), profile.clone()),
+            None => self.by_name.remove(name),
+        };
+        match now.above.get(name) {
+            Some(above) => self.above.insert(name.to_owned(), above.clone()),
+            None => self.above.remove(name),
+        };
+        self
+    }
+
     /// The same, with the project's in `project` over them.
     #[must_use]
     pub fn with_project(

@@ -11,7 +11,8 @@
 //! - `refused`: what was refused in this session, by the decision that refused it;
 //! - `machine`: what `oath doctor` finds of this machine, in the form it has for showing others.
 //!
-//! It changes nothing. What it says is the host's own words, not a file's or a stranger's,
+//! And it proposes a change of settings ([`crate::proposals`]), which its person alone applies: it
+//! changes nothing itself. What it says is the host's own words, not a file's or a stranger's,
 //! but for the values a person set, each cut and with nothing in it hidden. A value the table
 //! says is not shown ([`Seen::ThatItIsSet`]) is said to be set and no more: whoever
 //! serves the model reads whatever an agent is told.
@@ -33,7 +34,8 @@ use oath_inference::contract::ToolDescriptor;
 use oath_store::{Database, EventStore};
 use serde::Deserialize;
 
-use crate::effective::{FileKind, Shared, ValueSource, Watch};
+use crate::effective::{FileKind, Shared, Watch};
+use crate::layers::{By, Layers};
 
 use crate::options::{self, Offered, Place};
 use crate::whose::Seen;
@@ -61,10 +63,14 @@ const MOST_OF_A_VALUE: usize = 200;
 #[serde(deny_unknown_fields)]
 pub struct Request {
     /// What to read.
-    pub read: Read,
+    #[serde(default)]
+    pub read: Option<Read>,
     /// What of it.
     #[serde(default)]
     pub about: String,
+    /// A change of settings for its person to apply, in place of reading.
+    #[serde(default)]
+    pub propose: Option<serde_json::Value>,
 }
 
 /// What a call reads.
@@ -88,9 +94,12 @@ impl Request {
     ///
     /// Returns [`CapabilityError::InvalidArguments`] for anything else.
     pub fn parse(arguments: &str) -> Result<Self, CapabilityError> {
-        serde_json::from_str(arguments).map_err(|e| CapabilityError::InvalidArguments {
-            detail: e.to_string(),
-        })
+        let invalid = |detail: String| CapabilityError::InvalidArguments { detail };
+        let request: Self = serde_json::from_str(arguments).map_err(|e| invalid(e.to_string()))?;
+        if request.read.is_some() == request.propose.is_some() {
+            return Err(invalid("one of `read` and `propose`".to_owned()));
+        }
+        Ok(request)
     }
 }
 
@@ -102,16 +111,22 @@ pub fn descriptor() -> ToolDescriptor {
         description: "What oath, the program you run in, is and how it is set up here: for what \
                       your person asks of oath, never for their project. `guide` is its guide; \
                       `settings` what holds in this session and why; `refused` why something \
-                      was refused; `machine` what oath lacks on this machine. It changes nothing."
+                      was refused; `machine` what oath lacks on this machine. `propose` shows \
+                      your person a change of settings, which only they apply."
             .into(),
         input_schema: serde_json::json!({
-            "type": "object", "required": ["read"], "additionalProperties": false,
+            "type": "object", "additionalProperties": false,
             "properties": {
                 "read": { "type": "string", "enum": ["guide", "settings", "refused", "machine"] },
                 "about": {
                     "type": "string",
                     "description": "A guide page (`shell`, `shell#themes`), a setting's key, or \
                                     words to look for. Leave out for an overview."
+                },
+                "propose": {
+                    "type": "object",
+                    "description": "`{\"changes\": [{\"key\": \"shell.theme\", \"to\": \"nord\"}], \
+                                    \"why\": \"...\"}`; the guide's `proposals` says the rest."
                 }
             }
         }),
@@ -131,6 +146,8 @@ pub struct AboutOath {
     pub(crate) directories: oath_extensions::ExtensionDirectories,
     /// What the host goes by.
     pub(crate) held: crate::held::Held,
+    /// What holds the changes proposed.
+    pub(crate) proposals: Option<crate::proposals::Proposals>,
 }
 
 /// An answer: what the model reads, and the same as a value.
@@ -147,7 +164,21 @@ impl AboutOath {
         require_read(authorization)?;
         let about = request.about.trim();
         let session = authorization.context().session_id;
-        match request.read {
+        if let Some(propose) = &request.propose {
+            let proposals =
+                (self.proposals.as_ref()).ok_or_else(|| CapabilityError::UnsupportedOperation {
+                    detail: "this host was given no configuration files to change".to_owned(),
+                })?;
+            let proposed = crate::proposing::Proposed::read(propose)
+                .map_err(|detail| CapabilityError::InvalidArguments { detail })?;
+            return proposals.propose(authorization.context(), &proposed);
+        }
+        let Some(read) = request.read else {
+            return Err(CapabilityError::InvalidArguments {
+                detail: "one of `read` and `propose`".to_owned(),
+            });
+        };
+        match read {
             Read::Guide => read_guide(about),
             Read::Settings => {
                 let session = {
@@ -556,116 +587,49 @@ fn known() -> Vec<Known> {
         .collect()
 }
 
-/// Whether nothing set it, or what did.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum By {
-    Default,
-    File(ConfigLayer, String),
-    Command,
-}
-
-impl By {
-    fn in_words(&self) -> String {
-        match self {
-            Self::Default => "the default".to_owned(),
-            Self::File(ConfigLayer::System, file) => format!("set for this machine, in {file}"),
-            Self::File(_, file) => format!("set by your person, in {file}"),
-            Self::Command => {
-                "set by the command oath was started with, whatever a file says".to_owned()
-            }
-        }
-    }
-}
-
-/// One value of a setting: whose entry it is of, where a file has several, and what set it.
+/// One value of a setting, as it is said: whose entry it is of, where a file has several, and what
+/// set it.
 struct Value {
     of: Option<String>,
     shown: String,
     by: By,
 }
 
-/// The values of `setting` that `watch` holds: one of a setting of the machine's, and one for
-/// each deployment, model or binding that has one of its own.
-fn values(watch: &Watch, setting: &Offered) -> Vec<Value> {
-    let (place, key) = setting.place();
-    let shown = |value: &toml::Value| match setting.seen {
-        Seen::ThatItIsSet => "set (not shown)".to_owned(),
-        Seen::Value => plain(&cut(
-            &person_files::shown(setting.takes, value),
-            MOST_OF_A_VALUE,
-        )),
-    };
-    let (kind, section) = match place {
-        Place::Config => {
-            return config_value(watch, key)
-                .map(|(value, by)| Value {
-                    of: None,
-                    shown: shown(&value),
-                    by,
-                })
-                .into_iter()
-                .collect();
-        }
-        Place::Deployment => (FileKind::Models, "deployments"),
-        Place::Model => (FileKind::Models, "models"),
-        Place::Routing => (FileKind::Models, "routing"),
-        Place::Credential => (FileKind::Credentials, "credentials"),
-    };
-    let mut seen = std::collections::BTreeSet::new();
-    let mut out = Vec::new();
-    for (path, layer, text) in watch.held_files(kind) {
-        let Some(toml::Value::Table(entries)) = person_files::held_in(text, &[section.to_owned()])
-        else {
-            continue;
-        };
-        let by = || By::File(layer, homely(path));
-        // The routing is one, a person's in the place of the system's whole.
-        if place == Place::Routing {
-            out.extend(entries.get(key).map(|value| Value {
-                of: None,
-                shown: shown(value),
-                by: by(),
-            }));
-            break;
-        }
-        for (name, entry) in &entries {
-            if seen.insert(name.clone())
-                && let Some(value) = entry.get(key)
-            {
-                out.push(Value {
-                    of: Some(plain(name)),
-                    shown: shown(value),
-                    by: by(),
-                });
-            }
-        }
-    }
-    out
+/// The values of `setting` that `layers` come to, as they may be shown.
+fn values(layers: &Layers, setting: &Offered) -> Vec<Value> {
+    (layers.values(setting).into_iter())
+        .map(|one| Value {
+            of: one.of.map(|name| plain(&name)),
+            shown: match setting.seen {
+                Seen::ThatItIsSet => "set (not shown)".to_owned(),
+                Seen::Value => plain(&cut(
+                    &person_files::shown(setting.takes, &one.value),
+                    MOST_OF_A_VALUE,
+                )),
+            },
+            by: one.by,
+        })
+        .collect()
 }
 
-/// The value of `key` in `config.toml`, and what set it, a default counting as one.
-fn config_value(watch: &Watch, key: &str) -> Option<(toml::Value, By)> {
-    let file = |system: bool| {
-        (watch.held_files(FileKind::Config))
-            .find(|(_, layer, _)| (*layer == ConfigLayer::System) == system)
-            .map(|(path, layer, _)| By::File(layer, homely(path)))
+/// What set a value of `setting`, in words.
+fn set_by(watch: &Watch, setting: &Offered, by: By) -> String {
+    let kind = match setting.place().0 {
+        Place::Config => FileKind::Config,
+        Place::Credential => FileKind::Credentials,
+        _ => FileKind::Models,
     };
-    if let Some(value) = watch.started().values.iter().find(|one| one.key == key) {
-        let by = match value.layers.last().map(|(source, _)| *source) {
-            Some(ValueSource::Flag) => By::Command,
-            Some(ValueSource::Person) => file(false)?,
-            Some(ValueSource::System) => file(true)?,
-            Some(ValueSource::Default) | None => By::Default,
-        };
-        return Some((toml::Value::try_from(&value.effective).ok()?, by));
+    let file = |system: bool| {
+        (watch.held_files(kind).iter())
+            .find(|(_, layer, _)| (*layer == ConfigLayer::System) == system)
+            .map_or_else(String::new, |(path, _, _)| format!(", in {}", homely(path)))
+    };
+    match by {
+        By::Default => "the default".to_owned(),
+        By::System => format!("set for this machine{}", file(true)),
+        By::Person => format!("set by your person{}", file(false)),
+        By::Command => "set by the command oath was started with, whatever a file says".to_owned(),
     }
-    let path: Vec<String> = key.split('.').map(str::to_owned).collect();
-    (watch.held_files(FileKind::Config)).find_map(|(file, layer, text)| {
-        Some((
-            person_files::held_in(text, &path)?,
-            By::File(layer, homely(file)),
-        ))
-    })
 }
 
 /// What a session has of its own that a setting would otherwise decide, by the setting's key.
@@ -711,11 +675,12 @@ fn of_the_session(session: Option<&Session>) -> Vec<(&'static str, String)> {
 /// What `watch` holds of the settings `about` speaks of, or of all that something set.
 fn read_settings(watch: &Watch, session: Option<&Session>, about: &str) -> Answer {
     let all = known();
+    let held = Layers::held(watch);
     let own = of_the_session(session);
     let waits = watch.differs().0;
     let (whole, named) = if about.is_empty() {
         let set = |one: &&Known| {
-            values(watch, one.setting)
+            values(&held, one.setting)
                 .iter()
                 .any(|value| value.by != By::Default)
                 || own.iter().any(|(key, _)| *key == one.setting.key)
@@ -727,7 +692,7 @@ fn read_settings(watch: &Watch, session: Option<&Session>, about: &str) -> Answe
     let mut text = String::new();
     let mut out = Vec::new();
     for one in &whole {
-        describe(watch, one, &own, &waits, &mut text);
+        describe(watch, &held, one, &own, &waits, &mut text);
         out.push(one.setting.key);
     }
     if !named.is_empty() {
@@ -737,7 +702,7 @@ fn read_settings(watch: &Watch, session: Option<&Session>, about: &str) -> Answe
             "Also:\n"
         });
         for one in named.iter().take(MOST_NAMED) {
-            let held: Vec<String> = values(watch, one.setting)
+            let held: Vec<String> = values(&held, one.setting)
                 .into_iter()
                 .map(|value| match value.of {
                     Some(of) => format!("{} for `{of}`", cut(&value.shown, 60)),
@@ -768,8 +733,8 @@ fn read_settings(watch: &Watch, session: Option<&Session>, about: &str) -> Answe
         text.push_str("`about` a key, or words, says what one does and what holds.\n");
     }
     text.push_str(
-        "You cannot change a setting. Your person does, with `oath setup` or in the file, and \
-         `oath config reload` then takes it up.",
+        "You cannot change a setting. You may `propose` one, which your person applies; or they \
+         change it with `oath setup` or in the file, and `oath config reload` takes that up.",
     );
     Ok((
         text,
@@ -842,26 +807,27 @@ fn last_of(setting: &Offered) -> (&'static str, &'static str) {
 /// `one` whole: what holds and why, what waits, what it does and takes.
 fn describe(
     watch: &Watch,
+    layers: &Layers,
     one: &Known,
     own: &[(&'static str, String)],
     waits: &[crate::effective::Differs],
     text: &mut String,
 ) {
     let setting = one.setting;
-    let held = values(watch, setting);
+    let held = values(layers, setting);
     match held.as_slice() {
         [] => {
             let _ = writeln!(text, "`{}`: not set, so {}", setting.key, setting.unset);
         }
         [value] if value.of.is_none() => {
-            let by = value.by.in_words();
+            let by = set_by(watch, setting, value.by);
             let _ = writeln!(text, "`{}`: {} ({by})", setting.key, value.shown);
         }
         several => {
             let _ = writeln!(text, "`{}`:", setting.key);
             for value in several.iter().take(MOST_WHOLE) {
                 let of = value.of.as_deref().unwrap_or_default();
-                let by = value.by.in_words();
+                let by = set_by(watch, setting, value.by);
                 let _ = writeln!(text, "  {} for `{of}` ({by})", value.shown);
             }
             if several.len() > MOST_WHOLE {
@@ -896,6 +862,7 @@ fn describe(
         let _ = write!(takes, ", such as {}", setting.example);
     }
     let _ = writeln!(text, "  what it is: {}\n  it takes {takes}", setting.about);
+    let _ = writeln!(text, "  to change it: {}", setting.change.in_words());
     if !held.is_empty() {
         let _ = writeln!(text, "  without it: {}", setting.unset);
     }
@@ -1012,10 +979,10 @@ mod tests {
 
     const TWO: &str = "[models.big]\nfamily = \"scripted\"\nversion = \"1\"\n\
                        context_limit = 128000\noutput_limit = 8192\n\
-                       [deployments.work]\nprovider = \"openai-compatible\"\nmodel = \"big\"\n\
+                       [deployments.work]\nprovider = \"openai_compatible\"\nmodel = \"big\"\n\
                        endpoint = \"http://127.0.0.1:1/v1\"\n\
                        headers = { \"x-team\" = \"MADE_UP_TEAM\" }\ntimeout_seconds = 90\n\
-                       [deployments.home]\nprovider = \"openai-compatible\"\nmodel = \"big\"\n\
+                       [deployments.home]\nprovider = \"openai_compatible\"\nmodel = \"big\"\n\
                        endpoint = \"http://127.0.0.1:2/v1\"\n";
 
     fn said(watch: &Watch, session: Option<&Session>, about: &str) -> String {

@@ -48,6 +48,7 @@ pub mod runtime_checkpoint;
 pub mod sandbox;
 pub mod session;
 pub mod session_deletion;
+pub mod setting_proposal;
 pub mod taint;
 pub mod task;
 pub mod trust;

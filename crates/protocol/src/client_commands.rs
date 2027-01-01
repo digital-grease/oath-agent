@@ -484,6 +484,17 @@ pub const CLIENT_COMMANDS: &[ClientCommand] = &[
         example: ":browser",
     },
     ClientCommand {
+        name: ":proposals",
+        aliases: &[],
+        arguments: "[yes|no|undo] [<number>]",
+        help: "the changes of your settings your agent proposed: list them, show one by its \
+               number, apply it with `yes`, let it go with `no`, or see what `undo` would put back",
+        line_shell: SHELL,
+        client: CLIENT,
+        editor: EDITOR,
+        example: ":proposals yes 3",
+    },
+    ClientCommand {
         name: ":tell",
         aliases: &[],
         arguments: "[<program's task>] <words>",

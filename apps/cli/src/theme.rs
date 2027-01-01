@@ -174,6 +174,22 @@ pub(crate) fn depth(
     (Some(depth), note)
 }
 
+/// How the host reads a theme that is proposed, and which there are.
+pub(crate) const READER: oath_runtime::other_files::ThemeReader =
+    oath_runtime::other_files::ThemeReader {
+        read: |text| {
+            let read = theme::reader::read(text);
+            // A key it does not know is refused here, where nobody has written it yet.
+            let wrong = read.refusals.first().or_else(|| read.notices.first());
+            wrong.map_or(Ok(()), |why| Err(why.to_string()))
+        },
+        names: || {
+            (catalog().entries().iter())
+                .map(|entry| entry.name.clone())
+                .collect()
+        },
+    };
+
 /// `folder` written as `[shell.folder_themes]` writes it, `~` the home.
 fn expanded(folder: &str, home: Option<&Path>) -> Option<PathBuf> {
     let path = if folder == "~" {

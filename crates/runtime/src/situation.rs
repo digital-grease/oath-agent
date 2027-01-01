@@ -357,7 +357,15 @@ pub fn recent_from(
                     ),
                 }
             }
-            _ => continue,
+            // What became of a change of settings it proposed, which its person
+            // answers when they will, in no turn of its.
+            payload => match crate::proposals::what_became(payload) {
+                Some(text) => TranscriptEntry {
+                    speaker: "host",
+                    text,
+                },
+                None => continue,
+            },
         };
         messages.push((index, entry));
     }

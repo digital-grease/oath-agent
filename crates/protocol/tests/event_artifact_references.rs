@@ -43,6 +43,10 @@ const REFERENCING: &[&str] = &[
     "session.assistant_progress.recorded",
     "session.question.answered",
     "session.user_message.received",
+    // What a change of settings would be, and what undoes it.
+    "setting.applied",
+    "setting.begun",
+    "setting.proposed",
     "task.deliverable.produced",
     "tool.call.requested",
     "turn.message.received",

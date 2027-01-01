@@ -256,11 +256,27 @@ fn level_words() -> Vec<String> {
         .collect()
 }
 
+/// Every capability a person may grant: those the host can enforce but what is its own to give, the
+/// built-in tools' first.
 fn capabilities() -> Vec<String> {
-    crate::config::tool_capabilities()
+    let mut all: Vec<String> = crate::config::tool_capabilities()
         .into_iter()
         .map(str::to_owned)
-        .collect()
+        .collect();
+    let every = oath_execution::SupportedCapabilities::this_build();
+    let mut others: Vec<String> = (every.capabilities().map(ToString::to_string))
+        .filter(|one| {
+            // What is a process's or the host's own is given to no agent.
+            let own = [
+                crate::config::HOST_ONLY_CAPABILITIES,
+                oath_core::capability::PROCESS_ONLY_CAPABILITIES,
+            ];
+            !all.contains(one) && !own.iter().any(|own| own.contains(&one.as_str()))
+        })
+        .collect();
+    others.sort();
+    all.extend(others);
+    all
 }
 
 fn prices() -> Vec<String> {
@@ -364,6 +380,21 @@ const WHAT_COMMANDS_GET: Whose = Whose::Hand("it changes what every command is g
 const LESS_TO_UNDO: Whose = Whose::Hand("less of what an agent does could be undone");
 const LESS_CHECKED: Whose = Whose::Hand("less is checked before a change reaches your folder");
 const AT_ONCE_MORE: Whose = Whose::Hand("more of them work, and spend, at once");
+/// Why a change that is made by hand has the setting's name typed for it, and not a letter.
+pub(crate) const TYPED: [&str; 4] = [
+    why(PROGRAM_RUNS),
+    why(WHERE_WORDS_GO),
+    why(GIVES_MORE),
+    why(WHO_IS_FOLLOWED),
+];
+
+const fn why(whose: Whose) -> &'static str {
+    match whose {
+        Whose::Hand(why) | Whose::Said(why) => why,
+        Whose::Yes => "",
+    }
+}
+
 /// A limit on what a turn or a task may do or spend: one nobody set is as much as there is.
 const LIMIT: Change = Change::Amount {
     less: YES,
@@ -847,19 +878,46 @@ pub const GROUPS: &[Group] = &[
     },
     Group {
         title: "What an agent may do without a flag saying so",
-        settings: &[Offered {
-            key: "grants.default",
-            about: "the capabilities a turn has when no --allow names any. Fewer is safer; \
-                    none leaves it no tool",
-            takes: Takes::SomeOf(capabilities),
-            unset: "every one the built-in tools use",
-            example: "filesystem.read process.exec",
-            seen: Seen::Value,
-            change: Change::Items {
-                fewer: YES,
-                more: GIVES_MORE,
+        settings: &[
+            Offered {
+                key: "grants.default",
+                about: "the capabilities a turn has when no --allow names any. Fewer is safer; \
+                        none leaves it no tool",
+                takes: Takes::SomeOf(capabilities),
+                unset: "every one the built-in tools use",
+                example: "filesystem.read process.exec",
+                seen: Seen::Value,
+                change: Change::Items {
+                    fewer: YES,
+                    more: GIVES_MORE,
+                },
             },
-        }],
+            Offered {
+                key: "grants.also",
+                about: "the capabilities a turn has beside those, so that one more leaves the rest \
+                        as each build has them",
+                takes: Takes::SomeOf(capabilities),
+                unset: "none beside them",
+                example: "web.search",
+                seen: Seen::Value,
+                change: Change::Items {
+                    fewer: YES,
+                    more: GIVES_MORE,
+                },
+            },
+            Offered {
+                key: "grants.without",
+                about: "the capabilities a turn does not have, whichever of the two names them",
+                takes: Takes::SomeOf(capabilities),
+                unset: "it has every one they name",
+                example: "process.spawn_background",
+                seen: Seen::Value,
+                change: Change::Items {
+                    fewer: GIVES_MORE,
+                    more: YES,
+                },
+            },
+        ],
     },
     Group {
         title: "Turns: how hard a model thinks, and when a turn is stopped",
@@ -2329,6 +2387,8 @@ mod tests {
                 "grants.default",
                 "[\"a\",\"b\"]>[\"a\"] y, [\"a\"]>[] y, []>[\"a\"] h",
             ),
+            ("grants.also", "[\"a\"]>[] y, []>[\"a\"] h, >[\"a\"] h"),
+            ("grants.without", "[\"a\"]>[] h, []>[\"a\"] y, >[\"a\"] y"),
             (
                 "sandbox.toolchains",
                 "[\"/a\"]> y, >[\"/a\"] h, [\"/a\"]>[\"/b\"] h",
@@ -2359,11 +2419,12 @@ mod tests {
             ("search.searches", "3>1 y, 3>5 h"),
             (
                 "deployment.verbosity",
-                "\"high\">\"low\" y, \"low\">\"high\" s, \"high\">\"loud\" s",
+                "\"high\">\"low\" y, \"low\">\"high\" s, \"high\">\"loud\" s, \"low\"> s",
             ),
             (
                 "deployment.speed",
-                "\"fast\">\"standard\" y, \"fast\"> y, >\"fast\" h, \"fast\">\"ultrafast\" h",
+                "\"fast\">\"standard\" y, >\"standard\" y, \"fast\"> h, >\"fast\" h, \
+                 \"fast\">\"ultrafast\" h",
             ),
             ("deployment.timeout_seconds", "600>900 s, 600>60 h, >60 h"),
             ("deployment.first_event_seconds", "60>90 s, 60>10 h"),

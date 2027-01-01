@@ -573,6 +573,14 @@ fn attributes_of(payload: &DomainEvent) -> Vec<(&'static str, String)> {
             kinds.dedup();
             put("kinds", Some(kinds.join(",")));
         }
+        // Which settings are a person's own: how far a change reached, what it
+        // took and what became of it, and no key.
+        DomainEvent::SettingProposed(e) => {
+            put("reach", word(&e.reach));
+            put("needs", word(&e.needs));
+        }
+        DomainEvent::SettingApplied(e) => put("by", word(&e.by)),
+        DomainEvent::SettingDismissed(e) => put("why", word(&e.why)),
         DomainEvent::ProtectedPathAttempt(e) => {
             let mut kinds: Vec<String> = e.paths.iter().filter_map(|p| word(&p.kind)).collect();
             kinds.sort();

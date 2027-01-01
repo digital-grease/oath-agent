@@ -80,6 +80,7 @@ const OPERATIONAL: &[(i64, &str, &str)] = &[
     (59, "browsers", "30fd332d826cd03e11e8a5bc8545552c948b7e5afd7019e2aceff30cec7a7bdc"),
     (60, "signed_in_sites", "de5e4837a9ccbced5fe1ab698ecd5187da9eca08bfef95ce30201797df763019"),
     (61, "shown_by_yes", "faaafa19c1e5bdfd9b54f35383ed3d52a04fb7845b9b94aebba7c50f926ebbaf"),
+    (62, "setting_proposals", "1317b6791b9fdeb42188112029c3206e6536dd0650f7f1c17f1ac99408c353e1"),
 ];
 
 /// The evaluation store's migrations: version, name, checksum.

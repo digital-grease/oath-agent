@@ -131,6 +131,7 @@ pub mod error;
 pub mod host_lock;
 pub mod inspect;
 pub mod listing;
+pub mod proposals;
 pub mod registry;
 pub mod server;
 pub mod service;

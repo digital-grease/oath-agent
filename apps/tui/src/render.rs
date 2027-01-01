@@ -487,6 +487,11 @@ pub fn words(frame: &EventFrame) -> Option<String> {
         "sandbox.cover.changed" => {
             oath_protocol::cover_words::words(frame).map(|said| format!("  ({said})"))
         }
+        // A change of their settings, waiting for them or answered by them.
+        "setting.proposed" | "setting.applied" | "setting.undone" | "setting.dismissed" => {
+            oath_protocol::proposal_words::words(frame, oath_protocol::proposal_words::Way::Shell)
+                .map(|said| format!("  ({said})"))
+        }
         "turn.message.heard" => Some("  (your agent has read what you said)".to_owned()),
         "turn.message.withdrawn" => {
             Some("  (you took back what you said: your agent does not answer it)".to_owned())

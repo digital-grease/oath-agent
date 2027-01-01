@@ -224,6 +224,8 @@ pub struct RuntimeConfig {
     /// Every file of its person's configuration as it holds them, and what has become of each
     /// since, for its agent to be told of. `None` for a runtime given none.
     pub own_files: Option<crate::effective::Shared>,
+    /// How the client's themes are read, for one that is proposed; `None` where nobody said.
+    pub themes: Option<crate::other_files::ThemeReader>,
     /// The person's and the system's `harness.toml`, the same way.
     pub harness_files: Option<crate::harness::HarnessDirectories>,
     /// Which of its settings a command's flags set, which no file changes while it runs.
@@ -477,6 +479,7 @@ impl RuntimeConfig {
             held: crate::held::Held::default(),
             config_files: None,
             own_files: None,
+            themes: None,
             harness_files: None,
             flagged: crate::held::Flagged::default(),
             workspace_root: workspace_root.into(),

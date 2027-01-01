@@ -343,6 +343,9 @@ impl Shell {
         // each file `:show` printed, at the digest of what it printed: what
         // `:accept` accepts, and all it accepts.
         let mut folder: Option<String> = None;
+        // What was printed of each change of their settings proposed, which a
+        // yes is to.
+        let proposals_printed = oath_protocol::proposal_words::Printed::default();
         let mut shown_digests: std::collections::HashMap<String, String> =
             std::collections::HashMap::new();
         // The questions the session waits on its person for, which `:a` and
@@ -603,6 +606,18 @@ impl Shell {
                                 }
                             });
                         }
+                        // A change of their settings its agent proposes is shown
+                        // whole as it comes, so that a yes is to what stands there.
+                        let proposed = oath_protocol::proposal_words::proposed_in(&frame)
+                            .filter(|_| mine && live);
+                        if let Some(number) = proposed {
+                            self.ask_of_proposals(
+                                session_id,
+                                oath_protocol::proposal_words::OfProposals::Show(number),
+                                &proposals_printed,
+                                &said_tx,
+                            );
+                        }
                         if let Some(span) = &span
                             && span.left_out
                         {
@@ -624,7 +639,9 @@ impl Shell {
                                 outcome.cursor = Some(cursor);
                             }
                             outcome.events_seen += 1;
-                            present(renderer, &frame, span.as_ref());
+                            if proposed.is_none() {
+                                present(renderer, &frame, span.as_ref());
+                            }
                             continue;
                         }
                         if mine {
@@ -924,6 +941,22 @@ impl Shell {
                                         });
                                     }
                                 }
+                                continue;
+                            }
+                            Some(":proposals") => {
+                                let asked = match oath_protocol::proposal_words::read(rest) {
+                                    Ok(asked) => asked,
+                                    Err(how) => {
+                                        renderer.line(&format!("({how})"));
+                                        continue;
+                                    }
+                                };
+                                self.ask_of_proposals(
+                                    session_id,
+                                    asked,
+                                    &proposals_printed,
+                                    &said_tx,
+                                );
                                 continue;
                             }
                             Some(":browser") => {
@@ -1858,6 +1891,25 @@ fn present<R: Renderer>(renderer: &mut R, frame: &EventFrame, span: Option<&Span
             }
         }
         None => renderer.event(frame),
+    }
+}
+
+impl Shell {
+    /// Ask the host of the changes of their settings a person's agents proposed, or answer one, and
+    /// say what came of it.
+    fn ask_of_proposals(
+        &self,
+        session_id: SessionId,
+        asked: oath_protocol::proposal_words::OfProposals,
+        printed: &oath_protocol::proposal_words::Printed,
+        said: &tokio::sync::mpsc::Sender<Vec<String>>,
+    ) {
+        use oath_protocol::proposal_words::{Way, carry_out};
+        let (client, said, printed) = (Arc::clone(&self.client), said.clone(), printed.clone());
+        tokio::spawn(async move {
+            let lines = carry_out(&client, Some(session_id), asked, &printed, Way::Shell).await;
+            let _ = said.send(lines).await;
+        });
     }
 }
 

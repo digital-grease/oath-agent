@@ -121,8 +121,12 @@ CodeCompanion.nvim, and any other ACP client, can run the same command,
 - **The browser your agent has.** `/browser` opens a page in your own that shows
   it live, where you can [take it over](browser.md#watching-it-and-taking-it-over)
   by hand and give it back.
+- **Changes of your settings.** One your agent [proposes](proposals.md) is said as
+  it comes, and waits for you. `/proposals` lists them, `/proposals 3` shows one,
+  and `/proposals yes 3` or `no 3` answers it. oath never puts it to you as one of
+  your editor's own permission questions, which an editor may answer by itself.
 - **Commands.** `/undo`, `/undo <turn>`, `/undo before <turn>`, `/redo`,
-  `/tell`, `/programs`, `/browser`, `/now` and `/next`, and each MCP prompt as `/mcp.<integration>.<prompt>`, are offered as
+  `/tell`, `/programs`, `/browser`, `/proposals`, `/now` and `/next`, and each MCP prompt as `/mcp.<integration>.<prompt>`, are offered as
   the editor's commands.
 - **Files.** A picture, a recording or a file you put in a prompt is given to
   the agent, a file you link from outside the folder too

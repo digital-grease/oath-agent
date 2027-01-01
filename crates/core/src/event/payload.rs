@@ -24,8 +24,8 @@ use crate::ids::{
     AgentId, ApprovalRequestId, ArtifactId, ChangeSetId, ContextCheckpointId, ContextDemandId,
     ContextManifestId, DeploymentId, EventId, GrantId, InferenceIntentId, InvocationId,
     KernelEnvironmentId, KernelId, KernelSnapshotId, ModelId, OperationId, PolicyRuleId,
-    PrincipalId, ProcessId, PublishJournalId, RouteDecisionId, SandboxId, SessionId, TaskId,
-    TurnId, WorkspaceId, WorkspaceTrustId,
+    PrincipalId, ProcessId, PublishJournalId, RouteDecisionId, SandboxId, SessionId,
+    SettingProposalId, TaskId, TurnId, WorkspaceId, WorkspaceTrustId,
 };
 use crate::inference::{
     FinishReason, OutputRejectionReason, ReasoningIntensity, StructuredOutputMechanism, Usage,
@@ -2861,6 +2861,145 @@ pub struct ProtectedPathAttempt {
     pub incomplete: bool,
 }
 
+/// An agent proposed a change of its person's settings.
+///
+/// It names the settings by their keys and none of their values: what would
+/// change, the agent's reason and what its person is shown are `change_ref`'s.
+/// Nothing is changed by it, and no authority given. On the session's stream.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct SettingProposed {
+    /// The proposal.
+    pub proposal_id: SettingProposalId,
+    /// What its person calls it by.
+    pub number: u32,
+    /// The agent that proposed it.
+    pub agent_id: AgentId,
+    /// The settings it is of.
+    pub keys: Vec<String>,
+    /// How far it reaches.
+    pub reach: crate::setting::SettingReach,
+    /// What applying it takes.
+    pub needs: crate::setting::SettingNeeds,
+    /// The change, kept on this host.
+    pub change_ref: ArtifactId,
+    /// The digest of what its person is shown.
+    pub shown: ContentDigest,
+}
+
+/// One file written as a proposal was applied or undone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct SettingFileWritten {
+    /// The file, beneath its person's configuration.
+    pub name: String,
+    /// The digest of what it said before; absent where there was none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<ContentDigest>,
+    /// The digest of what it says; absent where there is none any more.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<ContentDigest>,
+}
+
+/// A proposed change's files are about to be written, applying or undoing it:
+/// recorded before the first of them is, so that a host that dies in between
+/// leaves what the next start finishes or puts back.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct SettingBegun {
+    /// The proposal.
+    pub proposal_id: SettingProposalId,
+    /// What its person calls it by.
+    pub number: u32,
+    /// Which of the two.
+    pub doing: crate::setting::SettingDoing,
+    /// What is to be written, kept on this host.
+    pub plan_ref: ArtifactId,
+}
+
+/// Nothing of what a `setting.begun` was of is written: it could not be, or what
+/// a host that died had written was put back. The proposal is as it was.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct SettingStopped {
+    /// The proposal.
+    pub proposal_id: SettingProposalId,
+    /// What its person calls it by.
+    pub number: u32,
+    /// Which of the two.
+    pub doing: crate::setting::SettingDoing,
+}
+
+/// Its person applied a proposed change, by a yes to it or by a command they
+/// typed. Never recorded for anybody else's word.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct SettingApplied {
+    /// The proposal.
+    pub proposal_id: SettingProposalId,
+    /// What its person calls it by.
+    pub number: u32,
+    /// The settings it is of.
+    pub keys: Vec<String>,
+    /// How they applied it.
+    pub by: crate::setting::SettingAct,
+    /// The client they did it from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<String>,
+    /// The files written; none for a change of the session alone.
+    pub files: Vec<SettingFileWritten>,
+    /// What undoes it, kept on this host.
+    pub undo_ref: ArtifactId,
+    /// Whether the host goes by it from the next turn on.
+    pub taken_up: bool,
+}
+
+/// A deployment that an applied proposal made, or whose address or sign-in it changed, was asked
+/// something at its person's word, to see that it answers. Why one did not is told to them alone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct SettingChecked {
+    /// The proposal.
+    pub proposal_id: SettingProposalId,
+    /// What its person calls it by.
+    pub number: u32,
+    /// The deployment, by its name.
+    pub deployment: String,
+    /// Whether it answered.
+    pub answered: bool,
+}
+
+/// Its person undid a change they had applied.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct SettingUndone {
+    /// The proposal.
+    pub proposal_id: SettingProposalId,
+    /// What its person calls it by.
+    pub number: u32,
+    /// The settings put back.
+    pub keys: Vec<String>,
+    /// The client they did it from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<String>,
+    /// The files written.
+    pub files: Vec<SettingFileWritten>,
+    /// Whether the host goes by it from the next turn on.
+    pub taken_up: bool,
+}
+
+/// A proposed change will not be applied.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct SettingDismissed {
+    /// The proposal.
+    pub proposal_id: SettingProposalId,
+    /// What its person calls it by.
+    pub number: u32,
+    /// Why.
+    pub why: crate::setting::SettingDismissal,
+}
+
 /// A path one of a sandbox's covers lies over was replaced while its process
 /// ran, or a secret came where there was none, and what became of it. On the
 /// stream of the operation that ran the process, or its task's, as
@@ -4823,6 +4962,27 @@ pub enum DomainEvent {
     /// See [`SandboxCoverChanged`].
     #[serde(rename = "sandbox.cover.changed")]
     SandboxCoverChanged(SandboxCoverChanged),
+    /// See [`SettingProposed`].
+    #[serde(rename = "setting.proposed")]
+    SettingProposed(SettingProposed),
+    /// See [`SettingBegun`].
+    #[serde(rename = "setting.begun")]
+    SettingBegun(SettingBegun),
+    /// See [`SettingStopped`].
+    #[serde(rename = "setting.stopped")]
+    SettingStopped(SettingStopped),
+    /// See [`SettingApplied`].
+    #[serde(rename = "setting.applied")]
+    SettingApplied(SettingApplied),
+    /// See [`SettingChecked`].
+    #[serde(rename = "setting.checked")]
+    SettingChecked(SettingChecked),
+    /// See [`SettingUndone`].
+    #[serde(rename = "setting.undone")]
+    SettingUndone(SettingUndone),
+    /// See [`SettingDismissed`].
+    #[serde(rename = "setting.dismissed")]
+    SettingDismissed(SettingDismissed),
     /// See [`ProtectedPathAttempt`].
     #[serde(rename = "workspace.protected_path.attempted")]
     ProtectedPathAttempt(ProtectedPathAttempt),
@@ -5336,6 +5496,13 @@ impl DomainEvent {
             Self::ProcessEnded(_) => "process.ended",
             Self::SandboxDenied(_) => "sandbox.denied",
             Self::SandboxCoverChanged(_) => "sandbox.cover.changed",
+            Self::SettingProposed(_) => "setting.proposed",
+            Self::SettingBegun(_) => "setting.begun",
+            Self::SettingStopped(_) => "setting.stopped",
+            Self::SettingApplied(_) => "setting.applied",
+            Self::SettingChecked(_) => "setting.checked",
+            Self::SettingUndone(_) => "setting.undone",
+            Self::SettingDismissed(_) => "setting.dismissed",
             Self::ProtectedPathAttempt(_) => "workspace.protected_path.attempted",
             Self::EgressDenied(_) => "egress.denied",
             Self::EgressUsed(_) => "egress.used",
@@ -5534,6 +5701,9 @@ impl DomainEvent {
                     .collect();
             }
             Self::TaskDeliverableProduced(e) => return vec![e.deliverable_ref],
+            Self::SettingProposed(e) => return vec![e.change_ref],
+            Self::SettingApplied(e) => return vec![e.undo_ref],
+            Self::SettingBegun(e) => return vec![e.plan_ref],
             Self::InferenceOutputRejected(e) => return e.raw_value_ref.into_iter().collect(),
             Self::WorkspaceCreated(e) => return e.base_manifest_artifact_id.into_iter().collect(),
             Self::KernelSnapshotCreated(e) => return vec![e.artifact_id],
@@ -5897,6 +6067,64 @@ mod tests {
                 paused_micros: 6_000,
                 reason: None,
                 kept_in: None,
+            }),
+            DomainEvent::SettingProposed(SettingProposed {
+                proposal_id: SettingProposalId::generate(),
+                number: 3,
+                agent_id: AgentId::generate(),
+                keys: vec!["shell.theme".into()],
+                reach: crate::setting::SettingReach::FromNowOn,
+                needs: crate::setting::SettingNeeds::Yes,
+                change_ref: ArtifactId::generate(),
+                shown: ContentDigest::new(crate::artifact::DigestAlgorithm::Blake3, vec![0; 32])
+                    .unwrap(),
+            }),
+            DomainEvent::SettingBegun(SettingBegun {
+                proposal_id: SettingProposalId::generate(),
+                number: 3,
+                doing: crate::setting::SettingDoing::Applying,
+                plan_ref: ArtifactId::generate(),
+            }),
+            DomainEvent::SettingStopped(SettingStopped {
+                proposal_id: SettingProposalId::generate(),
+                number: 3,
+                doing: crate::setting::SettingDoing::Undoing,
+            }),
+            DomainEvent::SettingApplied(SettingApplied {
+                proposal_id: SettingProposalId::generate(),
+                number: 3,
+                keys: vec!["shell.theme".into()],
+                by: crate::setting::SettingAct::Yes,
+                via: Some("oath shell".into()),
+                files: vec![SettingFileWritten {
+                    name: "config.toml".into(),
+                    before: None,
+                    after: Some(
+                        ContentDigest::new(crate::artifact::DigestAlgorithm::Blake3, vec![1; 32])
+                            .unwrap(),
+                    ),
+                }],
+                undo_ref: ArtifactId::generate(),
+                taken_up: true,
+            }),
+            DomainEvent::SettingChecked(SettingChecked {
+                proposal_id: SettingProposalId::generate(),
+                number: 3,
+                deployment: "ollama".into(),
+                answered: true,
+            }),
+            DomainEvent::SettingUndone(SettingUndone {
+                proposal_id: SettingProposalId::generate(),
+                number: 3,
+                keys: vec!["shell.theme".into()],
+                via: None,
+                files: Vec::new(),
+                taken_up: false,
+            }),
+            DomainEvent::SettingDismissed(SettingDismissed {
+                proposal_id: SettingProposalId::generate(),
+                number: 3,
+                why: crate::setting::SettingDismissal::SaidNo,
             }),
             DomainEvent::TaskDeliverableProduced(TaskDeliverableProduced {
                 task_id: TaskId::generate(),
@@ -7402,11 +7630,18 @@ mod tests {
                 DomainEvent::BrowserEnded(_) => 183,
                 DomainEvent::TurnMessageWithdrawn(_) => 185,
                 DomainEvent::SandboxCoverChanged(_) => 186,
+                DomainEvent::SettingProposed(_) => 187,
+                DomainEvent::SettingApplied(_) => 188,
+                DomainEvent::SettingUndone(_) => 189,
+                DomainEvent::SettingDismissed(_) => 190,
+                DomainEvent::SettingBegun(_) => 191,
+                DomainEvent::SettingStopped(_) => 192,
+                DomainEvent::SettingChecked(_) => 193,
             }
         }
         let listed: std::collections::BTreeSet<usize> =
             all_variants().iter().map(ordinal).collect();
-        assert_eq!(listed.len(), 186);
+        assert_eq!(listed.len(), 193);
     }
 
     // What a person is told of a cover that changed says what happened to which
@@ -7742,7 +7977,7 @@ mod tests {
     fn the_emitted_event_set_is_complete() {
         // `all_variants` holds one of every event in the catalog; a new event
         // joins it and raises the count.
-        assert_eq!(all_variants().len(), 186);
+        assert_eq!(all_variants().len(), 193);
     }
 
     #[test]
@@ -7986,6 +8221,13 @@ mod tests {
                 "session.speed.set",
                 "session.unarchived",
                 "session.user_message.received",
+                "setting.applied",
+                "setting.begun",
+                "setting.checked",
+                "setting.dismissed",
+                "setting.proposed",
+                "setting.stopped",
+                "setting.undone",
                 "skill.activated",
                 "skill.reference.loaded",
                 "store.restored",
@@ -8074,6 +8316,9 @@ mod tests {
                         // A runtime checkpoint is a durable object of the session's
                         // runtime, not a context checkpoint.
                         | "runtime"
+                        // A change of its person's settings that an agent proposed is a
+                        // durable object of its own.
+                        | "setting"
                         // The egress gateway's audit and a secret's reveal.
                         | "egress"
                         | "secret"

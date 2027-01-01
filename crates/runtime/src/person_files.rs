@@ -108,6 +108,8 @@ pub struct Files {
     /// `config.toml`, or why not, where the host sets it aside: a provider is set up all the
     /// same, and none of its settings are offered.
     pub config: Result<File, String>,
+    /// Those of the person's others that a change is of, each whole.
+    pub others: Vec<crate::other_files::Other>,
 }
 
 impl Files {
@@ -129,6 +131,7 @@ impl Files {
             models,
             credentials,
             config,
+            others: Vec::new(),
         })
     }
 
@@ -153,6 +156,7 @@ impl Files {
             models: file(MODELS_FILE, models),
             credentials: file(CREDENTIALS_FILE, credentials),
             config: Ok(file(CONFIG_FILE, config)),
+            others: Vec::new(),
         }
     }
 
@@ -199,10 +203,27 @@ impl Files {
             .collect()
     }
 
+    /// The other one at `name` beneath the person's configuration, read where it was not yet.
+    ///
+    /// # Errors
+    ///
+    /// Why it cannot be read.
+    pub fn other(&mut self, name: &str) -> Result<&mut crate::other_files::Other, String> {
+        let at = match self.others.iter().position(|one| one.name == name) {
+            Some(at) => at,
+            None => {
+                let one = crate::other_files::Other::at(&self.dir, name)?;
+                self.others.push(one);
+                self.others.len() - 1
+            }
+        };
+        Ok(&mut self.others[at])
+    }
+
     /// Whether any changed.
     #[must_use]
     pub fn any_changed(&self) -> bool {
-        !self.changes().is_empty()
+        !self.changes().is_empty() || self.others.iter().any(|one| one.changed())
     }
 
     /// Why the host would not read `which` as it stands, in its words.
@@ -604,13 +625,14 @@ pub fn shown(takes: Takes, value: &toml::Value) -> String {
         V::Array(items) if matches!(takes, Takes::Checks) => items
             .iter()
             .map(|entry| {
-                let folder = entry.get("folder").and_then(V::as_str).unwrap_or("");
-                let checks: Vec<&str> = entry
+                let folder = quoted(entry.get("folder").and_then(V::as_str).unwrap_or(""));
+                let checks: Vec<String> = entry
                     .get("checks")
                     .and_then(V::as_array)
                     .into_iter()
                     .flatten()
                     .filter_map(V::as_str)
+                    .map(quoted)
                     .collect();
                 format!("in {folder}, {}", checks.join("; "))
             })
@@ -627,7 +649,7 @@ pub fn shown(takes: Takes, value: &toml::Value) -> String {
             .iter()
             .map(|(name, value)| {
                 let value = value.as_str().map_or_else(|| value.to_string(), quoted);
-                format!("{name}={value}")
+                format!("{}={value}", quoted(name))
             })
             .collect::<Vec<_>>()
             .join(" "),

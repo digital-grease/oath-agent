@@ -213,6 +213,34 @@ impl OwnPolicies {
         }
         Ok(Self { files })
     }
+
+    /// These, with the person's own at `path` as it is now, and every other as it is held.
+    ///
+    /// # Errors
+    ///
+    /// As [`load`], for it alone.
+    pub fn with_one(&self, directories: &PolicyDirectories, path: &Path) -> RuntimeResult<Self> {
+        let mut files = self.files.clone();
+        files.retain(|file| file.path != path);
+        let source = own_sources(directories)
+            .into_iter()
+            .find(|source| path.parent() == Some(source.dir.as_path()));
+        if let Some(source) = source.filter(|_| path.exists()) {
+            let (text, provenance) = read_policy_file(path, &source)?;
+            files.push(OwnFile {
+                layer: source.layer,
+                path: path.to_owned(),
+                text,
+                provenance,
+            });
+        }
+        // In the order they are read: the machine's before the person's, each by name.
+        files.sort_by(|a, b| {
+            (a.layer != PolicyLayer::System, &a.path)
+                .cmp(&(b.layer != PolicyLayer::System, &b.path))
+        });
+        Ok(Self { files })
+    }
 }
 
 /// Read the policy files `directories` names for `root`, and bring the stored
@@ -1352,6 +1380,55 @@ pub fn check(directories: &PolicyDirectories, folder: Option<&Path>) -> Vec<Chec
         }
     }
     out
+}
+
+/// Whether `text` reads as a policy file of the person's at `path`, or why not. A key it does not know
+/// refuses it here, where nobody has written it yet.
+///
+/// # Errors
+///
+/// Why it does not, in words.
+pub fn read_text(path: &Path, text: &str) -> Result<(), String> {
+    rules_of(path, text).map(|_| ())
+}
+
+/// The rules of `text`, read as [`read_text`] reads it.
+///
+/// # Errors
+///
+/// As [`read_text`].
+pub fn rules_of(path: &Path, text: &str) -> Result<Vec<PolicyRule>, String> {
+    let source = Source {
+        dir: path.parent().unwrap_or(path).to_owned(),
+        layer: PolicyLayer::User,
+        scope: PolicyScope::Global,
+        trusted: true,
+        regular_only: false,
+        project: None,
+    };
+    let minting = Minting {
+        next_id: &PolicyRuleId::generate,
+        now: oath_core::Timestamp::UNIX_EPOCH,
+    };
+    let recorded =
+        |_: &str, _: IntegrationProtocol| Ok(Some(oath_core::ids::ExtensionId::generate()));
+    let mut warnings = Vec::new();
+    let read = parse_file(
+        path,
+        (text.to_owned(), path.display().to_string()),
+        &source,
+        &minting,
+        &recorded,
+        &mut warnings,
+        &mut Vec::new(),
+        (&mut Vec::new(), &mut Vec::new()),
+    );
+    match (read, warnings.into_iter().next()) {
+        (Ok(rules), None) => Ok(rules),
+        (Ok(_), Some(why)) => Err(why.to_string()),
+        (Err(Failure::File(error)), _) => Err(error.to_string()),
+        (Err(Failure::Runtime(error)), _) => Err(error.to_string()),
+    }
 }
 
 /// One policy file [`check`] read.

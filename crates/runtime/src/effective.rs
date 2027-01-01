@@ -1010,18 +1010,63 @@ impl Watch {
     /// Each file of `kind` that is held: its path, whose it is and what it says, the person's
     /// before the system's, since a deployment, a model or the routing that both have is the
     /// person's.
-    pub fn held_files(&self, kind: FileKind) -> impl Iterator<Item = (&Path, ConfigLayer, &str)> {
-        let of = move |system: bool| {
-            (self.started.files.iter())
-                .filter(move |file| {
-                    file.kind == kind && (file.layer == ConfigLayer::System) == system
-                })
-                .filter_map(|file| {
-                    let text = self.held.get(&file.path)?;
-                    Some((file.path.as_path(), file.layer, text.as_str()))
-                })
+    #[must_use]
+    pub fn held_files(&self, kind: FileKind) -> Vec<(PathBuf, ConfigLayer, String)> {
+        files_of(&self.started, &self.held, kind)
+    }
+
+    /// The same of the files as the latest look found them.
+    #[must_use]
+    pub fn latest_files(&self, kind: FileKind) -> Vec<(PathBuf, ConfigLayer, String)> {
+        files_of(&self.latest, &self.texts(), kind)
+    }
+
+    /// Hold `layers`' texts for the person's three files: the host goes by them, whatever else the
+    /// files say, which is then told as changed since.
+    pub fn hold_texts(&mut self, layers: &crate::layers::Layers) {
+        for (kind, text) in [
+            (FileKind::Config, &layers.person.config),
+            (FileKind::Models, &layers.person.models),
+            (FileKind::Credentials, &layers.person.credentials),
+        ] {
+            let of = |files: &[InspectedFile]| {
+                (files.iter())
+                    .find(|file| file.kind == kind && file.layer != ConfigLayer::System)
+                    .map(|file| file.path.clone())
+            };
+            // One that was not there as the host started is by now, where it holds something.
+            if let Some(path) = of(&self.started.files).or_else(|| of(&self.latest.files)) {
+                self.hold_file(&path, text.as_deref());
+            }
+        }
+    }
+
+    /// Hold `text` for the one file at `path`, or that there is none: the host goes by it, whatever
+    /// it says by now, which is then told as changed since. One this does not watch is left alone.
+    pub fn hold_file(&mut self, path: &Path, text: Option<&str>) {
+        let known = |files: &[InspectedFile]| files.iter().find(|file| file.path == path).cloned();
+        let Some(mut file) = known(&self.started.files).or_else(|| known(&self.latest.files))
+        else {
+            return;
         };
-        of(false).chain(of(true))
+        let digest =
+            text.map(|text| oath_store::artifact::content_digest(text.as_bytes()).to_string());
+        file.digest.clone_from(&digest);
+        file.changed = false;
+        file.status = if text.is_some() {
+            FileStatus::Found
+        } else {
+            FileStatus::Absent
+        };
+        match text {
+            Some(text) => self.held.insert(path.to_owned(), text.to_owned()),
+            None => self.held.remove(path),
+        };
+        self.started.files.retain(|one| one.path != path);
+        if let Some(latest) = (self.latest.files.iter_mut()).find(|one| one.path == path) {
+            latest.changed = latest.digest != digest;
+        }
+        self.started.files.push(file);
     }
 
     /// Hold what the latest look read: the host has taken it up, and what changes from now on is
@@ -1042,6 +1087,26 @@ impl Watch {
     pub fn changed(&self) -> Vec<&InspectedFile> {
         self.latest.files.iter().filter(|f| f.changed).collect()
     }
+}
+
+/// The files of `kind` that `found` lists and `texts` has the words of, the person's first.
+fn files_of(
+    found: &Inspection,
+    texts: &std::collections::BTreeMap<PathBuf, String>,
+    kind: FileKind,
+) -> Vec<(PathBuf, ConfigLayer, String)> {
+    let mut out: Vec<_> = (found.files.iter())
+        .filter(|file| file.kind == kind)
+        .filter_map(|file| {
+            Some((
+                file.path.clone(),
+                file.layer,
+                texts.get(&file.path)?.clone(),
+            ))
+        })
+        .collect();
+    out.sort_by_key(|(_, layer, _)| *layer == ConfigLayer::System);
+    out
 }
 
 /// Every ordinary value of `config.toml`: its compiled default, each file's

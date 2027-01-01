@@ -25,6 +25,9 @@ idle_consolidation_minutes = 30
 # process it runs inside its sandbox. Left out, every capability the
 # built-in tools use; `[]` grants none.
 default = ["filesystem.read", "filesystem.write", "process.exec"]
+# One more or one fewer, with the rest as each version of oath has them:
+# also = ["web.search"]
+# without = ["process.spawn_background"]
 
 [shell]
 # Prompts and commands kept for the shell's history; 0 keeps none.

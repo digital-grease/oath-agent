@@ -520,9 +520,91 @@ impl WorkspaceRoots {
         self.hold(next)
     }
 
-    /// Hold `these` in every root this host has opened.
+    /// Hold the credential bindings `directories` declare, and everything else as it is held: what
+    /// that warned about and what was held before, or `None` where they are those that are held.
+    ///
+    /// # Errors
+    ///
+    /// As [`WorkspaceRoots::reload`].
+    pub(crate) fn take_credentials(
+        &self,
+        directories: &oath_extensions::ExtensionDirectories,
+    ) -> RuntimeResult<Option<(Notices, HeldBefore)>> {
+        let Some(held) = self.extensions.as_ref().and_then(ExtensionHost::held_own) else {
+            return Ok(None);
+        };
+        let credentials = oath_extensions::discover_credentials(directories).credentials;
+        if held.credentials == credentials {
+            return Ok(None);
+        }
+        let next = HeldBefore {
+            own: Some(self.own()?),
+            extensions: Some(Arc::new(oath_extensions::Discovery {
+                credentials,
+                ..oath_extensions::Discovery::clone(&held)
+            })),
+        };
+        self.hold(next).map(Some)
+    }
+
+    /// Read again the one file of the person's own at `path`, a policy, a profile or an integration
+    /// by the folder it is in, and hold it in every root this host has opened, every other as it is
+    /// held.
+    ///
+    /// # Errors
+    ///
+    /// For one that is not read, everything then held as it was; and as [`WorkspaceRoots::reload`].
+    pub(crate) fn take_one(&self, path: &std::path::Path) -> RuntimeResult<Notices> {
+        let held = self.own()?;
+        let folder = path.parent().and_then(|folder| folder.file_name());
+        let stem = path.file_stem().and_then(|stem| stem.to_str());
+        let mut next = Own {
+            policies: held.policies.clone(),
+            profiles: held.profiles.clone(),
+        };
+        let mut extensions = (self.extensions.as_ref()).and_then(ExtensionHost::held_own);
+        match folder.and_then(|folder| folder.to_str()) {
+            Some("policies") => next.policies = next.policies.with_one(&self.policy, path)?,
+            Some("profiles") => {
+                let now = crate::profiles::Profiles::own(&self.profile_directories);
+                next.profiles = next.profiles.with_one(&now, stem.unwrap_or_default());
+            }
+            _ => {
+                extensions = self.extensions.as_ref().map(|extensions| {
+                    extensions.own_with(&format!("integrations/{}.toml", stem.unwrap_or_default()))
+                });
+            }
+        }
+        let next = HeldBefore {
+            own: Some(Arc::new(next)),
+            extensions,
+        };
+        self.hold(next).map(|(notices, _)| notices)
+    }
+
+    /// Hold `these` in every root this host has opened, or, where one of them cannot be read with these,
+    /// go on by what was held in all of them.
+    ///
+    /// # Errors
+    ///
+    /// Why one could not be.
     pub(crate) fn hold(&self, these: HeldBefore) -> RuntimeResult<(Notices, HeldBefore)> {
-        let before = HeldBefore {
+        let before = self.put(these);
+        match self.read_opened() {
+            Ok(notices) => Ok((notices, before)),
+            Err(error) => {
+                self.put(before);
+                if let Err(also) = self.read_opened() {
+                    tracing::warn!(error = %also, "what was held before was not wholly put back");
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Hold `these` from the next read of a root on: what was held.
+    fn put(&self, these: HeldBefore) -> HeldBefore {
+        HeldBefore {
             extensions: (self.extensions.as_ref())
                 .and_then(|extensions| extensions.hold_own(these.extensions)),
             own: std::mem::replace(
@@ -532,7 +614,11 @@ impl WorkspaceRoots {
                     .unwrap_or_else(std::sync::PoisonError::into_inner),
                 these.own,
             ),
-        };
+        }
+    }
+
+    /// Read every root this host has opened by what it holds.
+    fn read_opened(&self) -> RuntimeResult<Notices> {
         let opened: Vec<Arc<OpenedRoot>> = self
             .opened
             .lock()
@@ -546,7 +632,7 @@ impl WorkspaceRoots {
             all.policy.extend(notices.policy);
             all.extensions.extend(notices.extensions);
         }
-        Ok((all, before))
+        Ok(all)
     }
 
     /// The same roots, each with the profiles `directories` declare in

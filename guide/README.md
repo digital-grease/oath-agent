@@ -12,27 +12,29 @@ How to install oath, set it up and use it day to day.
    Google Cloud, Microsoft Foundry, and OpenAI with no key.
 5. [Configuration](configuration.md): every file oath reads, every key,
    its default and its layers, and where an error says it is.
-6. [The shell](shell.md): the full-screen client, its keys and commands.
-7. [Your editor](editor.md): Neovim through ACP, and Fresh.
-8. [Pictures, documents and recordings](files.md): what an agent can look
+6. [Changing settings by asking](proposals.md): what your agent may propose,
+   and how you say yes, no, or put it back.
+7. [The shell](shell.md): the full-screen client, its keys and commands.
+8. [Your editor](editor.md): Neovim through ACP, and Fresh.
+9. [Pictures, documents and recordings](files.md): what an agent can look
    at, and what of it leaves your computer.
-9. [Searching the web](web-search.md): who searches for your agents, what you
+10. [Searching the web](web-search.md): who searches for your agents, what you
    are asked, and what each costs.
-10. [A browser for your agents](browser.md): what they do in it, what you are
+11. [A browser for your agents](browser.md): what they do in it, what you are
    asked, and what a page may do.
-11. [Agent programs as workers](agent-programs.md): giving tasks to
+12. [Agent programs as workers](agent-programs.md): giving tasks to
    Antigravity, on the plan you have, or to any other agent you run.
-12. [Models on your own machine](local-models.md): Ollama, LM Studio,
+13. [Models on your own machine](local-models.md): Ollama, LM Studio,
    llama.cpp, vLLM, and how much of a prompt they read.
-13. [The sandbox](sandbox.md): what an agent's commands can see, your
+14. [The sandbox](sandbox.md): what an agent's commands can see, your
    toolchain, kernels, and answering what they ask.
-14. [Data](data.md): every place oath writes, backup, restore and
+15. [Data](data.md): every place oath writes, backup, restore and
    uninstall.
-15. [Headless use](headless.md): exit codes, JSON lines, `--no-wait` and
+16. [Headless use](headless.md): exit codes, JSON lines, `--no-wait` and
    standard input.
-16. [Troubleshooting](troubleshooting.md): where every file lives, what
+17. [Troubleshooting](troubleshooting.md): where every file lives, what
    doctor finds and what each provider failure means.
-17. [Common questions](questions.md): short answers, in the words people ask
+18. [Common questions](questions.md): short answers, in the words people ask
    in.
 
 An installed oath has all of it: `oath guide` lists the pages, and `oath guide

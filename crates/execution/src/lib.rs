@@ -217,6 +217,7 @@ pub mod scrub;
 pub mod secret_paths;
 pub mod setting;
 pub mod supervisor;
+pub mod swapping;
 pub mod taint;
 pub mod token_command;
 pub mod workspace;

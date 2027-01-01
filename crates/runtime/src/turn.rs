@@ -1217,6 +1217,21 @@ impl<'a> TurnRunner<'a> {
         } else {
             (failure, None)
         };
+        // One that failed first after a change of its person's settings says so, whatever
+        // else it says cut to leave room for it.
+        let failure = failure.map(|said| {
+            let after = (matches!(
+                outcome,
+                LoopOutcome::Failed | LoopOutcome::BudgetExhausted | LoopOutcome::PolicyBlocked
+            ) && !self.catalog.is_childs())
+            .then(|| crate::proposals::failed_after(self.writer.database(), turn_id))
+            .flatten();
+            let Some(after) = after else { return said };
+            let room = oath_core::session::TurnEnding::DETAIL_CHARS
+                .saturating_sub(after.chars().count() + 2);
+            let said: String = said.chars().take(room).collect();
+            format!("{said}; {after}")
+        });
         // The ending's words: the loop's, or for a cancel and a refusal,
         // which gave none, their own. The outcome's `failure` is not given
         // them: a refusal is no failure.

@@ -879,6 +879,14 @@ impl ExtensionHost {
         self.hold_own(None);
     }
 
+    /// The person's own as this host holds them; none where it has found none yet.
+    pub(crate) fn held_own(&self) -> Option<Arc<oath_extensions::Discovery>> {
+        self.own
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
     /// Hold `own` as the system's and the person's own, or find them again at the next
     /// [`Self::reload`] for `None`: at the person's word. What was held is given back.
     pub(crate) fn hold_own(
@@ -892,6 +900,23 @@ impl ExtensionHost {
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
             own,
         )
+    }
+
+    /// The person's own extensions as this host holds them, with the integration shown as `display` as
+    /// it is now.
+    pub(crate) fn own_with(&self, display: &str) -> Arc<oath_extensions::Discovery> {
+        let supported: std::collections::BTreeSet<_> =
+            oath_execution::SupportedCapabilities::this_build()
+                .capabilities()
+                .cloned()
+                .collect();
+        let now = oath_extensions::discover_own(&self.directories, &supported);
+        let held = self.held_own();
+        // One that found nothing yet finds all of it as it is.
+        Arc::new(match held {
+            Some(held) => oath_extensions::Discovery::clone(&held).with_one(now, display),
+            None => now,
+        })
     }
 
     /// Find and record again, as when a root's trust changes, for `project`'s

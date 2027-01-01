@@ -312,6 +312,27 @@ pub fn body(event: &DomainEvent) -> Option<Value> {
         DomainEvent::SandboxCoverChanged(changed) => {
             serde_json::to_value(crate::dto::CoverChanged::from(changed)).ok()
         }
+        DomainEvent::SettingProposed(proposed) => Some(json!({
+            "proposal": proposed.number,
+            "keys": proposed.keys,
+            "reach": crate::dto::SettingReach::from(proposed.reach),
+            "needs": crate::dto::SettingNeeds::from(proposed.needs),
+        })),
+        DomainEvent::SettingApplied(applied) => Some(json!({
+            "proposal": applied.number,
+            "keys": applied.keys,
+            "by": crate::dto::SettingAct::from(applied.by),
+            "taken_up": applied.taken_up,
+        })),
+        DomainEvent::SettingUndone(undone) => Some(json!({
+            "proposal": undone.number,
+            "keys": undone.keys,
+            "taken_up": undone.taken_up,
+        })),
+        DomainEvent::SettingDismissed(dismissed) => Some(json!({
+            "proposal": dismissed.number,
+            "why": crate::dto::SettingDismissal::from(dismissed.why),
+        })),
         DomainEvent::InferenceNoted(noted) => {
             use crate::dto::ServingNoteKind as Kind;
             use oath_core::inference::ServingNote as Note;

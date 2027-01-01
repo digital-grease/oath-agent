@@ -258,6 +258,17 @@ pub enum Method {
     /// person's yes to exactly these, take it up without a restart.
     #[serde(rename = "config.reload")]
     ConfigReload,
+    /// The changes of their settings that a person's agents proposed, and, of
+    /// one, what it or its undoing would do over their files as they are.
+    #[serde(rename = "setting.proposals")]
+    SettingProposals,
+    /// A person's answer to one: applied, let go of, or undone.
+    #[serde(rename = "setting.answer")]
+    SettingAnswer,
+    /// Ask each deployment an applied proposal is of something, to see that it
+    /// answers.
+    #[serde(rename = "setting.check")]
+    SettingCheck,
     /// Explain why a policy decision came out the way it did.
     #[serde(rename = "policy.explain")]
     PolicyExplain,
@@ -418,6 +429,9 @@ impl Method {
             Self::TraceInspect => "trace.inspect",
             Self::ConfigInspect => "config.inspect",
             Self::ConfigReload => "config.reload",
+            Self::SettingProposals => "setting.proposals",
+            Self::SettingAnswer => "setting.answer",
+            Self::SettingCheck => "setting.check",
             Self::PolicyExplain => "policy.explain",
             Self::PolicyRules => "policy.rules",
             Self::PolicyRuleRevoke => "policy.rule.revoke",
@@ -500,6 +514,9 @@ impl Method {
             Self::TraceInspect,
             Self::ConfigInspect,
             Self::ConfigReload,
+            Self::SettingProposals,
+            Self::SettingAnswer,
+            Self::SettingCheck,
             Self::PolicyExplain,
             Self::PolicyRules,
             Self::PolicyRuleRevoke,
@@ -576,6 +593,9 @@ impl Method {
                 | Self::ModelList
                 | Self::ConfigInspect
                 | Self::ConfigReload
+                | Self::SettingProposals
+                | Self::SettingAnswer
+                | Self::SettingCheck
                 | Self::SessionClose
                 | Self::SessionPinRoute
                 | Self::SessionUnpinRoute
@@ -1115,6 +1135,10 @@ pub struct DeletionRemoved {
     pub working_memory: u64,
     /// Questions its root put to its person.
     pub person_questions: u64,
+    /// Changes of its person's settings that its agent proposed. Additive: absent from an older
+    /// host.
+    #[serde(default)]
+    pub setting_proposals: u64,
     /// Memory proposals drawn from it.
     pub memory_proposals: u64,
     /// Memories forgotten, their identities kept, since it was all their evidence.
@@ -1159,6 +1183,7 @@ impl From<oath_core::session::DeletedRecords> for DeletionRemoved {
             kernel_saves: r.kernel_saves,
             working_memory: r.working_memory,
             person_questions: r.person_questions,
+            setting_proposals: r.setting_proposals,
             memory_proposals: r.memory_proposals,
             memories_forgotten: r.memories_forgotten,
             memory_evidence: r.memory_evidence,
@@ -1885,6 +1910,108 @@ pub struct ConfigInspectResult {
     pub values: Vec<crate::dto::ConfigValueEntry>,
     /// The directories the host uses.
     pub directories: crate::dto::ConfigDirectories,
+}
+
+/// Parameters for [`Method::SettingProposals`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct SettingProposalsParams {
+    /// Those of one session alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<SessionId>,
+    /// One alone, by what its person calls it: with what it, or undoing it, would do.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposal: Option<u32>,
+    /// Those that wait for an answer alone.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub waiting: bool,
+}
+
+/// Result of [`Method::SettingProposals`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct SettingProposalsResult {
+    /// The proposals, the latest first.
+    pub proposals: Vec<crate::dto::SettingProposalEntry>,
+    /// Of one asked for by its number: what a person is to be shown before they
+    /// answer. A client shows every line and the agent's reason apart from them, and names
+    /// `digest` in the answer. Absent for one that neither waits nor is applied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shown: Option<crate::dto::SettingProposalShown>,
+}
+
+/// A person's answer to a proposal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum SettingAnswer {
+    /// Yes, to one that a yes applies.
+    Yes,
+    /// No: it is let go.
+    No,
+    /// Applied by their own hand: a command they typed at a terminal, never a button a client
+    /// offers.
+    ByHand,
+    /// Undone.
+    Undo,
+}
+
+/// Parameters for [`Method::SettingAnswer`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct SettingAnswerParams {
+    /// Which.
+    pub proposal: u32,
+    /// What they said.
+    pub answer: SettingAnswer,
+    /// The digest of what they were shown, which every answer but a no names: one that is another
+    /// by now changes nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shown: Option<oath_core::artifact::ContentDigest>,
+}
+
+/// Result of [`Method::SettingAnswer`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct SettingAnswerResult {
+    /// The proposal as it now stands.
+    pub proposal: crate::dto::SettingProposalEntry,
+    /// Whether the host goes by the change from the next turn on.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub taken_up: bool,
+    /// What taking it up warned about, and why it was not where it was not.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notices: Vec<String>,
+    /// The settings an undoing left as their person has made them since.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left: Vec<String>,
+    /// The deployments it made, or whose address or sign-in it changed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub servers: Vec<crate::dto::SettingServer>,
+    /// Where the host reads the person's configuration and keeps its state, beside `servers`: a
+    /// client that would keep a key for one keeps it only where the host looks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directories: Option<crate::dto::ConfigDirectories>,
+}
+
+/// Parameters for [`Method::SettingCheck`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct SettingCheckParams {
+    /// Which proposal, one that is applied.
+    pub proposal: u32,
+}
+
+/// Result of [`Method::SettingCheck`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct SettingCheckResult {
+    /// Each deployment that was asked, and what came of it.
+    pub checks: Vec<SettingCheckEntry>,
+}
+
+/// What came of asking one deployment something.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct SettingCheckEntry {
+    /// The deployment.
+    pub deployment: String,
+    /// Whether it answered.
+    pub answered: bool,
+    /// What it answered, or why it did not, in a person's words.
+    pub said: String,
 }
 
 /// Parameters for [`Method::ConfigReload`].
@@ -3312,6 +3439,15 @@ pub enum Request {
     /// See [`ConfigReloadParams`].
     #[serde(rename = "config.reload")]
     ConfigReload(ConfigReloadParams),
+    /// See [`SettingProposalsParams`].
+    #[serde(rename = "setting.proposals")]
+    SettingProposals(SettingProposalsParams),
+    /// See [`SettingAnswerParams`].
+    #[serde(rename = "setting.answer")]
+    SettingAnswer(SettingAnswerParams),
+    /// See [`SettingCheckParams`].
+    #[serde(rename = "setting.check")]
+    SettingCheck(SettingCheckParams),
     /// See [`SessionCloseParams`].
     #[serde(rename = "session.close")]
     SessionClose(SessionCloseParams),
@@ -3442,6 +3578,9 @@ impl Request {
             Self::ModelList(_) => Method::ModelList,
             Self::ConfigInspect(_) => Method::ConfigInspect,
             Self::ConfigReload(_) => Method::ConfigReload,
+            Self::SettingProposals(_) => Method::SettingProposals,
+            Self::SettingAnswer(_) => Method::SettingAnswer,
+            Self::SettingCheck(_) => Method::SettingCheck,
             Self::SessionClose(_) => Method::SessionClose,
             Self::SessionPinRoute(_) => Method::SessionPinRoute,
             Self::SessionUnpinRoute(_) => Method::SessionUnpinRoute,
@@ -3711,6 +3850,15 @@ pub enum Response {
     /// See [`ConfigReloadResult`].
     #[serde(rename = "config.reload")]
     ConfigReload(ConfigReloadResult),
+    /// See [`SettingProposalsResult`].
+    #[serde(rename = "setting.proposals")]
+    SettingProposals(SettingProposalsResult),
+    /// See [`SettingAnswerResult`].
+    #[serde(rename = "setting.answer")]
+    SettingAnswer(SettingAnswerResult),
+    /// See [`SettingCheckResult`].
+    #[serde(rename = "setting.check")]
+    SettingCheck(SettingCheckResult),
     /// See [`SessionCloseResult`].
     #[serde(rename = "session.close")]
     SessionClose(SessionCloseResult),
@@ -3839,6 +3987,9 @@ impl Response {
             Self::ModelList(_) => Method::ModelList,
             Self::ConfigInspect(_) => Method::ConfigInspect,
             Self::ConfigReload(_) => Method::ConfigReload,
+            Self::SettingProposals(_) => Method::SettingProposals,
+            Self::SettingAnswer(_) => Method::SettingAnswer,
+            Self::SettingCheck(_) => Method::SettingCheck,
             Self::ApprovalPresent => Method::ApprovalPresent,
             Self::OperationResolve(_) => Method::OperationResolve,
             Self::SessionClose(_) => Method::SessionClose,

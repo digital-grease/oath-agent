@@ -820,6 +820,57 @@
       ]
     },
     {
+      "description": "See [`SettingProposalsParams`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "setting.proposals"
+        },
+        "params": {
+          "$ref": "#/$defs/SettingProposalsParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ]
+    },
+    {
+      "description": "See [`SettingAnswerParams`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "setting.answer"
+        },
+        "params": {
+          "$ref": "#/$defs/SettingAnswerParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ]
+    },
+    {
+      "description": "See [`SettingCheckParams`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "setting.check"
+        },
+        "params": {
+          "$ref": "#/$defs/SettingCheckParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ]
+    },
+    {
       "description": "See [`SessionCloseParams`].",
       "type": "object",
       "properties": {
@@ -3100,6 +3151,107 @@
       "description": "Content digest as `<algorithm>:<lowercase hex>`.",
       "type": "string",
       "pattern": "^[a-z0-9]+:[0-9a-f]+$"
+    },
+    "SettingProposalsParams": {
+      "description": "Parameters for [`Method::SettingProposals`].",
+      "type": "object",
+      "properties": {
+        "session_id": {
+          "description": "Those of one session alone.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "proposal": {
+          "description": "One alone, by what its person calls it: with what it, or undoing it, would do.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "waiting": {
+          "description": "Those that wait for an answer alone.",
+          "type": "boolean"
+        }
+      }
+    },
+    "SettingAnswerParams": {
+      "description": "Parameters for [`Method::SettingAnswer`].",
+      "type": "object",
+      "properties": {
+        "proposal": {
+          "description": "Which.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "answer": {
+          "description": "What they said.",
+          "$ref": "#/$defs/SettingAnswer"
+        },
+        "shown": {
+          "description": "The digest of what they were shown, which every answer but a no names: one that is another\nby now changes nothing.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ContentDigest"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "proposal",
+        "answer"
+      ]
+    },
+    "SettingAnswer": {
+      "description": "A person's answer to a proposal.",
+      "oneOf": [
+        {
+          "description": "Yes, to one that a yes applies.",
+          "type": "string",
+          "const": "YES"
+        },
+        {
+          "description": "No: it is let go.",
+          "type": "string",
+          "const": "NO"
+        },
+        {
+          "description": "Applied by their own hand: a command they typed at a terminal, never a button a client\noffers.",
+          "type": "string",
+          "const": "BY_HAND"
+        },
+        {
+          "description": "Undone.",
+          "type": "string",
+          "const": "UNDO"
+        }
+      ]
+    },
+    "SettingCheckParams": {
+      "description": "Parameters for [`Method::SettingCheck`].",
+      "type": "object",
+      "properties": {
+        "proposal": {
+          "description": "Which proposal, one that is applied.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "proposal"
+      ]
     },
     "SessionCloseParams": {
       "description": "Parameters for [`Method::SessionClose`].",

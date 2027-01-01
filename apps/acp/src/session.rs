@@ -1819,6 +1819,21 @@ impl Session {
                     }));
                 }
             }
+            // A change of its person's settings, waiting for them or answered by
+            // them, from whichever client.
+            PublicEvent::SettingProposed
+            | PublicEvent::SettingApplied
+            | PublicEvent::SettingUndone
+            | PublicEvent::SettingDismissed => {
+                let way = oath_protocol::proposal_words::Way::Editor;
+                if let (true, Some(said)) = (show, oath_protocol::proposal_words::words(frame, way))
+                {
+                    effects.push(Effect::Update(SessionUpdate::AgentMessageChunk {
+                        content: ContentBlock::text(format!("[{said}]")),
+                        message_id: frame.cursor.map(|cursor| cursor.to_string()),
+                    }));
+                }
+            }
             // The root's question to the person, shown as what the agent says,
             // and the prompt whose turn asked it ends, so the person's next
             // prompt, which answers it, can be sent: the editor needs nothing

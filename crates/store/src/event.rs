@@ -819,6 +819,27 @@ pub enum StateMutation {
         /// Which question.
         question_id: oath_core::ids::PersonQuestionId,
     },
+    /// Record a change of its person's settings that an agent proposed.
+    /// Commits with `setting.proposed`.
+    InsertSettingProposal(Box<oath_core::setting::SettingProposal>),
+    /// Keep what is about to be written of one, or that nothing is any more.
+    /// Commits with `setting.begun` and `setting.stopped`.
+    BeginSettingProposal {
+        /// Which.
+        proposal_id: oath_core::ids::SettingProposalId,
+        /// What is to be written; none where nothing is.
+        begun_ref: Option<oath_core::ids::ArtifactId>,
+    },
+    /// Settle one. Commits with `setting.applied`, `setting.undone` or
+    /// `setting.dismissed`.
+    SettleSettingProposal {
+        /// Which.
+        proposal_id: oath_core::ids::SettingProposalId,
+        /// What it becomes.
+        status: oath_core::setting::SettingProposalStatus,
+        /// What undoes it, of one applied.
+        undo_ref: Option<oath_core::ids::ArtifactId>,
+    },
     /// Record a runtime checkpoint at a session's quiescent point. Commits
     /// with `runtime.checkpoint.created`.
     InsertRuntimeCheckpoint(Box<oath_core::checkpoint::RuntimeCheckpoint>),
@@ -1690,8 +1711,8 @@ fn apply_mutation(
         agent, agent_message, approval, budget, catalog, changeset, constraint, context,
         credential, extension, grant, inference, instruction, kernel, kernel_environment, memory,
         operation, person_question, plugin, policy, principal, process, program_task, projection,
-        remote_task, restore, runtime_checkpoint, sandbox, session, session_deletion, taint, task,
-        trust, working_memory, workspace,
+        remote_task, restore, runtime_checkpoint, sandbox, session, session_deletion,
+        setting_proposal, taint, task, trust, working_memory, workspace,
     };
 
     match mutation {
@@ -1953,6 +1974,16 @@ fn apply_mutation(
         StateMutation::WithdrawPersonQuestion { question_id } => {
             person_question::withdraw(tx, *question_id)?
         }
+        StateMutation::InsertSettingProposal(p) => setting_proposal::insert(tx, p)?,
+        StateMutation::BeginSettingProposal {
+            proposal_id,
+            begun_ref,
+        } => setting_proposal::begin(tx, *proposal_id, *begun_ref)?,
+        StateMutation::SettleSettingProposal {
+            proposal_id,
+            status,
+            undo_ref,
+        } => setting_proposal::settle(tx, *proposal_id, *status, *undo_ref, now)?,
         StateMutation::InsertRuntimeCheckpoint(c) => runtime_checkpoint::insert(tx, c)?,
         StateMutation::InsertWorkspaceScan(scan) => restore::insert_scan(tx, scan)?,
         StateMutation::InsertRestorePoint(point) => restore::insert_point(tx, point)?,

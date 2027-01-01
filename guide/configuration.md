@@ -105,6 +105,7 @@ Yours and the system's, never a project's. Every key is optional.
 | `[memory] curator` | none | the deployment that curates memory; without one the rules curate alone |
 | `[memory] idle_consolidation_minutes` | `30` | how long a daemon is idle before it consolidates memory, 0 to 10,080; 0 never does |
 | `[grants] default` | every capability the built-in tools use | what a turn may do when no `--allow` says; `[]` grants none. A file naming `[grants]` that cannot be read stops every start rather than being set aside |
+| `[grants] also`, `without` | none | capabilities a turn has beside those, and those it does not have whichever names them: one more or one fewer, with the rest as each version of oath has them |
 | `[shell] history` | `1000` | prompts kept in the shell's history, 0 to 100,000 |
 | `[shell] mouse`, `color`, `title`, `open_wait` | `true` | the full-screen client's mouse, colour and terminal title, and whether opening a file waits for the editor |
 | `[shell] print_on_exit` | `false` | whether the full-screen client prints the conversation to the terminal's scrollback as it leaves; it always prints the `oath session show` line |

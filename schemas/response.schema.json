@@ -796,6 +796,57 @@
       ]
     },
     {
+      "description": "See [`SettingProposalsResult`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "setting.proposals"
+        },
+        "result": {
+          "$ref": "#/$defs/SettingProposalsResult"
+        }
+      },
+      "required": [
+        "method",
+        "result"
+      ]
+    },
+    {
+      "description": "See [`SettingAnswerResult`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "setting.answer"
+        },
+        "result": {
+          "$ref": "#/$defs/SettingAnswerResult"
+        }
+      },
+      "required": [
+        "method",
+        "result"
+      ]
+    },
+    {
+      "description": "See [`SettingCheckResult`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "setting.check"
+        },
+        "result": {
+          "$ref": "#/$defs/SettingCheckResult"
+        }
+      },
+      "required": [
+        "method",
+        "result"
+      ]
+    },
+    {
       "description": "See [`SessionCloseResult`].",
       "type": "object",
       "properties": {
@@ -4110,6 +4161,13 @@
           "type": "integer",
           "format": "uint64",
           "minimum": 0
+        },
+        "setting_proposals": {
+          "description": "Changes of its person's settings that its agent proposed. Additive: absent from an older\nhost.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 0
         },
         "memory_proposals": {
           "description": "Memory proposals drawn from it.",
@@ -7865,6 +7923,361 @@
       "description": "Content digest as `<algorithm>:<lowercase hex>`.",
       "type": "string",
       "pattern": "^[a-z0-9]+:[0-9a-f]+$"
+    },
+    "SettingProposalsResult": {
+      "description": "Result of [`Method::SettingProposals`].",
+      "type": "object",
+      "properties": {
+        "proposals": {
+          "description": "The proposals, the latest first.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SettingProposalEntry"
+          }
+        },
+        "shown": {
+          "description": "Of one asked for by its number: what a person is to be shown before they\nanswer. A client shows every line and the agent's reason apart from them, and names\n`digest` in the answer. Absent for one that neither waits nor is applied.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SettingProposalShown"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "proposals"
+      ]
+    },
+    "SettingProposalEntry": {
+      "description": "A change of their settings that a person's agent proposed.",
+      "type": "object",
+      "properties": {
+        "proposal": {
+          "description": "What its person calls it by.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "session_id": {
+          "description": "The session it was proposed in.",
+          "$ref": "#/$defs/SessionId"
+        },
+        "keys": {
+          "description": "The settings it is of, by their keys.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "reach": {
+          "description": "How far it reaches.",
+          "$ref": "#/$defs/SettingReach"
+        },
+        "needs": {
+          "description": "What applying it takes.",
+          "$ref": "#/$defs/SettingNeeds"
+        },
+        "status": {
+          "description": "Where it is.",
+          "$ref": "#/$defs/SettingProposalStatus"
+        },
+        "proposed_at": {
+          "description": "When it was proposed.",
+          "$ref": "#/$defs/Timestamp"
+        },
+        "settled_at": {
+          "description": "When it was applied, undone or let go, the last of them.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "proposal",
+        "session_id",
+        "keys",
+        "reach",
+        "needs",
+        "status",
+        "proposed_at"
+      ]
+    },
+    "SettingReach": {
+      "description": "How far a proposed change of settings reaches.",
+      "oneOf": [
+        {
+          "description": "The session it was proposed in, and no file.",
+          "type": "string",
+          "const": "SESSION"
+        },
+        {
+          "description": "Every session from now on.",
+          "type": "string",
+          "const": "FROM_NOW_ON"
+        }
+      ]
+    },
+    "SettingNeeds": {
+      "description": "What applying a proposed change takes.",
+      "oneOf": [
+        {
+          "description": "A yes to what its person is shown.",
+          "type": "string",
+          "const": "YES"
+        },
+        {
+          "description": "Its person's own hand: a command they type, or an edit.",
+          "type": "string",
+          "const": "HAND"
+        }
+      ]
+    },
+    "SettingProposalStatus": {
+      "description": "Where a proposed change is.",
+      "oneOf": [
+        {
+          "description": "Its person has not answered.",
+          "type": "string",
+          "const": "WAITING"
+        },
+        {
+          "description": "They applied it.",
+          "type": "string",
+          "const": "APPLIED"
+        },
+        {
+          "description": "They applied it, and undid it since.",
+          "type": "string",
+          "const": "UNDONE"
+        },
+        {
+          "description": "It will not be applied.",
+          "type": "string",
+          "const": "DISMISSED"
+        }
+      ]
+    },
+    "SettingProposalShown": {
+      "description": "What a person is shown before they answer a proposal, or undo one.",
+      "type": "object",
+      "properties": {
+        "lines": {
+          "description": "The host's words, a line each.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "words": {
+          "description": "The words in a file it would write, for an agent or their person to read, a line each: the\nagent's, which a client shows apart and says to be so.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "reason": {
+          "description": "The agent's reason, which a client shows apart and says to be the agent's; empty for none.",
+          "type": "string"
+        },
+        "beside": {
+          "description": "What others wrote that its session had read as it proposed this, in the host's words, a line\neach: a page, a server's answer, a worker's. Empty where there was nothing.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "needs": {
+          "description": "What applying it takes, by their files as they are now.",
+          "$ref": "#/$defs/SettingNeeds"
+        },
+        "changed": {
+          "description": "Whether it would do something else than when it was proposed.",
+          "type": "boolean"
+        },
+        "type_out": {
+          "description": "The setting, or the file, whose name its person types out to apply it by hand, in place of a letter:\none that names a program, or lets an agent do more, or says who reads what they say.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "undoing": {
+          "description": "Whether it is an undoing that is shown.",
+          "type": "boolean"
+        },
+        "digest": {
+          "description": "What the answer names.",
+          "$ref": "#/$defs/ContentDigest"
+        }
+      },
+      "required": [
+        "lines",
+        "needs",
+        "digest"
+      ]
+    },
+    "SettingAnswerResult": {
+      "description": "Result of [`Method::SettingAnswer`].",
+      "type": "object",
+      "properties": {
+        "proposal": {
+          "description": "The proposal as it now stands.",
+          "$ref": "#/$defs/SettingProposalEntry"
+        },
+        "taken_up": {
+          "description": "Whether the host goes by the change from the next turn on.",
+          "type": "boolean"
+        },
+        "notices": {
+          "description": "What taking it up warned about, and why it was not where it was not.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "left": {
+          "description": "The settings an undoing left as their person has made them since.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "servers": {
+          "description": "The deployments it made, or whose address or sign-in it changed.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SettingServer"
+          }
+        },
+        "directories": {
+          "description": "Where the host reads the person's configuration and keeps its state, beside `servers`: a\nclient that would keep a key for one keeps it only where the host looks.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ConfigDirectories"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "proposal"
+      ]
+    },
+    "SettingServer": {
+      "description": "A deployment a change of settings made, or whose address or sign-in it changed.",
+      "type": "object",
+      "properties": {
+        "deployment": {
+          "description": "Its name.",
+          "type": "string"
+        },
+        "goes_to": {
+          "description": "The host its requests go to, or its provider's name where that is its own.",
+          "type": "string"
+        },
+        "binding": {
+          "description": "The way it signs in, by its name; absent for one asked without.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "key": {
+          "description": "Where its key is.",
+          "$ref": "#/$defs/SettingServerKey"
+        },
+        "said": {
+          "description": "What is to be said of that; absent where nothing is.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "deployment",
+        "goes_to",
+        "key"
+      ]
+    },
+    "SettingServerKey": {
+      "description": "Where the key a deployment is asked with is.",
+      "oneOf": [
+        {
+          "description": "It is asked with none.",
+          "type": "string",
+          "const": "NONE_NEEDED"
+        },
+        {
+          "description": "It is kept where it is read from.",
+          "type": "string",
+          "const": "KEPT"
+        },
+        {
+          "description": "It is kept nowhere yet, and its person has to give it.",
+          "type": "string",
+          "const": "WANTED"
+        },
+        {
+          "description": "It is an account or an identity that is signed in to and no key.",
+          "type": "string",
+          "const": "SIGNED_IN_TO"
+        },
+        {
+          "description": "It cannot be read, for the reason beside.",
+          "type": "string",
+          "const": "UNREAD"
+        }
+      ]
+    },
+    "SettingCheckResult": {
+      "description": "Result of [`Method::SettingCheck`].",
+      "type": "object",
+      "properties": {
+        "checks": {
+          "description": "Each deployment that was asked, and what came of it.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SettingCheckEntry"
+          }
+        }
+      },
+      "required": [
+        "checks"
+      ]
+    },
+    "SettingCheckEntry": {
+      "description": "What came of asking one deployment something.",
+      "type": "object",
+      "properties": {
+        "deployment": {
+          "description": "The deployment.",
+          "type": "string"
+        },
+        "answered": {
+          "description": "Whether it answered.",
+          "type": "boolean"
+        },
+        "said": {
+          "description": "What it answered, or why it did not, in a person's words.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "deployment",
+        "answered",
+        "said"
+      ]
     },
     "SessionCloseResult": {
       "description": "Result of [`Method::SessionClose`].",

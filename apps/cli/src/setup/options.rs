@@ -264,6 +264,16 @@ fn remark(files: &Files, subject: Option<Subject<'_>>, setting: &Offered) {
                 }
             }
         }
+        ("grants.default", Some(toml::Value::Array(listed)))
+            if !listed
+                .iter()
+                .any(|one| one.as_str() == Some("settings.read")) =>
+        {
+            println!(
+                "  Without `settings.read` your agent cannot tell you how oath is set up nor \
+                 propose a change of it."
+            );
+        }
         ("memory.embedding", Some(toml::Value::Table(source))) if source.contains_key("local") => {
             println!("  Fetch the model with `oath memory install-embedder`.");
         }

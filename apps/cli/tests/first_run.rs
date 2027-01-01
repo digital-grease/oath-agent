@@ -2299,7 +2299,7 @@ fn setup_shows_every_setting_and_writes_those_changed_with_the_rest() {
             "one of off, minimal, low, medium, high, xhigh, max is needed",
             "turn.reasoning is now: high, set by you",
             "a folder's full path is needed",
-            "verify.required is now: in /home/me/project, cargo test; cargo clippy -- -D warnings",
+            "verify.required is now: in /home/me/project, 'cargo test'; 'cargo clippy -- -D warnings'",
             "memory.embedding is now: ",
             "a file in integrations/, then `oath extension list`",
             "+ timeout_seconds = 900",

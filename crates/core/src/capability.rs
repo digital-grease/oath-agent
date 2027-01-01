@@ -1795,6 +1795,15 @@ pub struct PolicyRule {
 }
 
 impl PolicyRule {
+    /// The setting it speaks about; none for one about a capability.
+    #[must_use]
+    pub const fn setting(&self) -> Option<PolicySetting> {
+        match self.matcher {
+            PolicyMatcher::Setting { setting } => Some(setting),
+            PolicyMatcher::Capability { .. } => None,
+        }
+    }
+
     /// Whether the rule takes part in evaluation at `now`.
     ///
     /// A withdrawal dated in the future has not happened yet, for the reason

@@ -255,7 +255,7 @@ pub(crate) fn read_secret(prompt: &str) -> Result<String, CliError> {
 /// A line typed at `prompt`, with the terminal's echo off where standard
 /// input is a terminal, restored however the read ends; read as a line
 /// where it is not. None at its end.
-fn read_unseen(prompt: &str) -> Result<Option<String>, CliError> {
+pub(crate) fn read_unseen(prompt: &str) -> Result<Option<String>, CliError> {
     use rustix::termios::{LocalModes, OptionalActions, tcgetattr, tcsetattr};
     print!("{prompt}");
     let _ = std::io::stdout().flush();

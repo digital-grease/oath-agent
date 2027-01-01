@@ -28,6 +28,7 @@ const FILES: &[(&str, &str)] = built_in![
     "anthropic-without-a-key" => "guide/anthropic-without-a-key.md",
     "clouds" => "guide/clouds.md",
     "configuration" => "guide/configuration.md",
+    "proposals" => "guide/proposals.md",
     "shell" => "guide/shell.md",
     "editor" => "guide/editor.md",
     "files" => "guide/files.md",

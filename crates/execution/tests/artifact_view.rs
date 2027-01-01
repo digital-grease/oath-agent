@@ -204,8 +204,9 @@ fn a_sessions_image_is_viewed_whole_with_what_its_bytes_are() {
     };
     assert_eq!(facts.media_type, "image/png");
     assert_eq!((facts.width, facts.height), (1, 1));
+    // As a list of bytes is written, and not one number, which its identity may hold.
     assert!(
-        !format!("{viewed:?}").contains("137"),
+        !format!("{viewed:?}").contains("137, 80, 78"),
         "no bytes in a log line"
     );
 }

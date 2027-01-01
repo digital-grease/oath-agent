@@ -542,7 +542,7 @@ fn repair(cli: &Cli, data_dir: &Path) -> Result<Repaired, CliError> {
 
 /// The host's arguments as a command with none given would have them: a
 /// host that runs no turn needs no model and grants nothing.
-fn host_only() -> RunArgs {
+pub(crate) fn host_only() -> RunArgs {
     #[derive(clap::Parser)]
     struct Defaults {
         #[command(flatten)]

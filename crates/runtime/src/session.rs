@@ -66,6 +66,7 @@ mod restore_plan;
 mod said;
 pub use said::Said;
 pub(crate) use said::{as_it_stands, heard_in, said_to, taken_back_unheard};
+pub mod proposals;
 mod sign_in_waits;
 mod taking;
 mod waits;
@@ -197,6 +198,11 @@ impl InitialTask {
         self.result_schema = Some(schema);
         self
     }
+}
+
+/// Why a host that reads no files of its person's has no change of them.
+fn no_files() -> RuntimeError {
+    RuntimeError::Refused("this host reads no configuration files".to_owned())
 }
 
 /// A running agent session.
@@ -579,6 +585,117 @@ pub trait SessionRuntime: Send + Sync + std::fmt::Debug {
     /// For a file that would refuse a start, nothing taken up then, and on a host that reads
     /// none.
     fn take_files(&self) -> RuntimeResult<Vec<String>>;
+
+    /// Let go of each change proposed to this host's person that their files say by now, once they
+    /// were taken up.
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn let_go_of_made(&self) -> RuntimeResult<()> {
+        Ok(())
+    }
+
+    /// The changes of their settings that agents proposed to this host's person, of `session` or
+    /// of any, those that wait for an answer alone or every one kept, the latest first.
+    ///
+    /// # Errors
+    ///
+    /// On a host that reads no files of its person's, and the store's.
+    fn setting_proposals(
+        &self,
+        session: Option<SessionId>,
+        waiting: bool,
+    ) -> RuntimeResult<Vec<oath_core::setting::SettingProposal>> {
+        let _ = (session, waiting);
+        Err(no_files())
+    }
+
+    /// What proposal `number` would do over their files as they are now, for `by` to be shown,
+    /// and whether that is another thing than when it was proposed.
+    ///
+    /// # Errors
+    ///
+    /// [`RuntimeError::NotFound`] for one there is none of, and [`RuntimeError::Refused`] for one that
+    /// waits no more or no longer fits the files.
+    fn look_at_proposal(
+        &self,
+        by: PrincipalId,
+        number: u32,
+    ) -> RuntimeResult<crate::proposals::Looked> {
+        let _ = (by, number);
+        Err(no_files())
+    }
+
+    /// Apply it as `by`, whose act it is, having been shown what `shown` is the digest of.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::look_at_proposal`]; for one that would do something else by now; for a yes to one
+    /// that is theirs to apply by hand; and where their files could not be written, nothing being
+    /// changed then.
+    fn apply_proposal(
+        &self,
+        by: PrincipalId,
+        number: u32,
+        shown: &str,
+        act: oath_core::setting::SettingAct,
+        via: Option<String>,
+    ) -> RuntimeResult<proposals::Settled> {
+        let _ = (by, number, shown, act, via);
+        Err(no_files())
+    }
+
+    /// Let it go: its person said no.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::look_at_proposal`].
+    fn refuse_proposal(&self, number: u32) -> RuntimeResult<()> {
+        let _ = number;
+        Err(no_files())
+    }
+
+    /// What undoing one that was applied would do, for its person to be shown.
+    ///
+    /// # Errors
+    ///
+    /// [`RuntimeError::Refused`] for one that is not applied.
+    fn look_at_undoing(&self, number: u32) -> RuntimeResult<proposals::Undoing> {
+        let _ = number;
+        Err(no_files())
+    }
+
+    /// Undo it as `by`, having been shown what `shown` is the digest of.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::apply_proposal`].
+    fn undo_proposal(
+        &self,
+        by: PrincipalId,
+        number: u32,
+        shown: &str,
+        via: Option<String>,
+    ) -> RuntimeResult<proposals::Settled> {
+        let _ = (by, number, shown, via);
+        Err(no_files())
+    }
+
+    /// Ask each deployment that proposal `number`, once applied, made or changed something, as `by`,
+    /// to see that it answers.
+    ///
+    /// # Errors
+    ///
+    /// For one that is not applied, on a host that reads no files of its person's, and the store's.
+    async fn check_proposal(
+        &self,
+        by: PrincipalId,
+        number: u32,
+    ) -> RuntimeResult<Vec<proposals::Checked>> {
+        let _ = (by, number);
+        Err(no_files())
+    }
 
     /// How often a serving host looks for idle kernels, `None` for a
     /// runtime that runs none.
@@ -1263,6 +1380,8 @@ pub struct InProcessSessionRuntime {
     programs: Arc<crate::program_worker::AtWork>,
     /// Held while its person's files are taken up, one time after another.
     taking: Arc<std::sync::Mutex<()>>,
+    /// Held while a change an agent proposed is applied or undone.
+    proposing: Arc<std::sync::Mutex<()>>,
 }
 
 /// A person's message, about to be recorded.
@@ -2332,6 +2451,7 @@ impl InProcessSessionRuntime {
                     events: Arc::new(SqliteEventStore::from_writer(&self.writer)),
                     directories: self.config.extension_directories.clone(),
                     held: self.config.held.clone(),
+                    proposals: self.proposals(),
                 },
             );
         }
@@ -4578,6 +4698,7 @@ impl InProcessSessionRuntime {
             restoring: Arc::default(),
             programs: Arc::default(),
             taking: Arc::default(),
+            proposing: Arc::default(),
         };
         built.python = built.python_host().map(Arc::new);
         built.launch_local_servers();
@@ -5982,6 +6103,64 @@ impl SessionRuntime for InProcessSessionRuntime {
 
     fn take_files(&self) -> RuntimeResult<Vec<String>> {
         self.take_up_files()
+    }
+
+    fn let_go_of_made(&self) -> RuntimeResult<()> {
+        self.proposals()
+            .map_or(Ok(()), |proposals| proposals.let_go_of_made())
+    }
+
+    fn setting_proposals(
+        &self,
+        session: Option<SessionId>,
+        waiting: bool,
+    ) -> RuntimeResult<Vec<oath_core::setting::SettingProposal>> {
+        self.own_proposals()?.list(session, waiting)
+    }
+
+    fn look_at_proposal(
+        &self,
+        by: PrincipalId,
+        number: u32,
+    ) -> RuntimeResult<crate::proposals::Looked> {
+        self.own_proposals()?.look(by, number)
+    }
+
+    fn apply_proposal(
+        &self,
+        by: PrincipalId,
+        number: u32,
+        shown: &str,
+        act: oath_core::setting::SettingAct,
+        via: Option<String>,
+    ) -> RuntimeResult<proposals::Settled> {
+        self.apply_proposed(by, number, shown, act, via)
+    }
+
+    fn refuse_proposal(&self, number: u32) -> RuntimeResult<()> {
+        self.refuse_proposed(number)
+    }
+
+    fn look_at_undoing(&self, number: u32) -> RuntimeResult<proposals::Undoing> {
+        self.undoing_of(number)
+    }
+
+    async fn check_proposal(
+        &self,
+        by: PrincipalId,
+        number: u32,
+    ) -> RuntimeResult<Vec<proposals::Checked>> {
+        self.check_proposed(by, number).await
+    }
+
+    fn undo_proposal(
+        &self,
+        by: PrincipalId,
+        number: u32,
+        shown: &str,
+        via: Option<String>,
+    ) -> RuntimeResult<proposals::Settled> {
+        self.undo_proposed(by, number, shown, via)
     }
 
     fn idle_kernel_look(&self) -> Option<std::time::Duration> {

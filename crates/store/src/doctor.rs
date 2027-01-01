@@ -237,6 +237,9 @@ pub enum FindingKind {
     /// Nobody can search the web for the person's agents, or whoever they named
     /// cannot be asked.
     SearchUnanswered,
+    /// The person's agents cannot be asked about oath itself: the capabilities their person lists
+    /// leave out reading its settings.
+    SettingsUnread,
     /// The person's agents have no browser: none is installed, or the one named
     /// is not one that runs.
     BrowserUnready,
@@ -331,6 +334,7 @@ impl FindingKind {
             Self::CredentialSourceMissing => "credential_source_missing",
             Self::ModelTakesMore => "model_takes_more",
             Self::SearchUnanswered => "search_unanswered",
+            Self::SettingsUnread => "settings_unread",
             Self::BrowserUnready => "browser_unready",
             Self::ModelLeaving => "model_leaving",
             Self::WindowServedShorter => "window_served_shorter",
@@ -415,6 +419,7 @@ impl FindingKind {
             | Self::CredentialSourceMissing
             | Self::ModelTakesMore
             | Self::SearchUnanswered
+            | Self::SettingsUnread
             | Self::BrowserUnready
             | Self::ModelLeaving
             | Self::WindowServedShorter

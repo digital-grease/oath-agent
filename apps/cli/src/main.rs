@@ -157,6 +157,7 @@ mod namespaces;
 mod open;
 mod profile;
 mod program_sign_in;
+mod proposals;
 mod python_packages;
 mod reference;
 mod sandbox;
@@ -342,6 +343,19 @@ enum Command {
     /// shell themes` one part of it, and `oath guide --find <words>` says where
     /// something is said. A command's own options are in its `--help`.
     Guide(guide::GuideArgs),
+
+    /// The changes of your settings that your agents proposed: list them, and
+    /// apply, refuse or undo one.
+    ///
+    /// Ask your agent for a change of how oath is set up, "no more than two
+    /// dollars a turn", and it proposes one. Nothing changes until you say so,
+    /// here, in the shell with `:proposals`, or in your editor with
+    /// `/proposals`. One that lets an agent do more, names a program or says
+    /// where your words go is applied here alone, by `oath proposal apply`.
+    Proposal {
+        #[command(subcommand)]
+        command: Option<proposals::ProposalCommand>,
+    },
 
     /// What this host is doing for you: its daemon, the harness policy in
     /// effect, mining's last pass and the drafts that wait for you.
@@ -2254,6 +2268,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             // their person.
             let mut changes = None;
             let mut held_tasks = None;
+            let mut proposed = None;
             let daemon = default_endpoint(cli).map_or_else(
                 |error| format!("not running ({error})"),
                 |endpoint| match block_on_multi(async move {
@@ -2269,10 +2284,11 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                             held::every_session(),
                         ))
                         .await;
+                    let waiting = client.call(proposals::those_waiting()).await;
                     client.close().await;
-                    Ok((inspected, listed))
+                    Ok((inspected, listed, waiting))
                 }) {
-                    Ok((inspected, listed)) => {
+                    Ok((inspected, listed, waiting)) => {
                         if let Ok(oath_protocol::command::Response::ConfigInspect(result)) =
                             inspected
                         {
@@ -2280,6 +2296,11 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                         }
                         if let Ok(oath_protocol::command::Response::SessionList(result)) = listed {
                             held_tasks = Some(held::held(result.sessions));
+                        }
+                        if let Ok(oath_protocol::command::Response::SettingProposals(result)) =
+                            waiting
+                        {
+                            proposed = Some(result.proposals.len());
                         }
                         "running".to_owned()
                     }
@@ -2309,6 +2330,10 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                 None => held::from_store(cli)?,
             };
             for line in held::lines(&held_tasks) {
+                println!("{line}");
+            }
+            let proposed = proposed.map_or_else(|| proposals::waiting_in_store(cli), Ok)?;
+            if let Some(line) = proposals::status_line(proposed) {
                 println!("{line}");
             }
             let harness =
@@ -4256,6 +4281,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                 &flag_overrides(run, *idle_consolidation_minutes),
             ));
             runtime.own_files = Some(watch.clone());
+            runtime.themes = Some(theme::READER);
             let mut config = oath_daemon::DaemonConfig::new(endpoint.clone(), data_dir, runtime);
             // The flag over `[memory] idle_consolidation_minutes`, read by
             // the function every host reads its settings through.
@@ -4364,6 +4390,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
         Command::Profile(command) => profile::run(cli, command),
         Command::Theme(command) => theme::run(command),
         Command::Guide(args) => guide::run(args),
+        Command::Proposal { command } => proposals::run(cli, command.as_ref()),
         Command::Config(command) => configuration::run(cli, command),
         Command::Sandbox(command) => sandbox::run(command),
 
@@ -5454,6 +5481,7 @@ fn build_host(
     config.own_files = Some(oath_runtime::effective::Shared::new(
         configuration::watch_here(cli, &flag_overrides(run, None)),
     ));
+    config.themes = Some(theme::READER);
 
     // Before any session runs, as the daemon does, in the order a host
     // recovers; a command records its recovery only when it changes something.
@@ -6956,6 +6984,7 @@ fn print_deleted(result: &oath_protocol::command::SessionDeleteResult) {
         (r.kernel_saves, "kernel saves"),
         (r.working_memory, "working-memory notes"),
         (r.person_questions, "questions to you"),
+        (r.setting_proposals, "changes of your settings it proposed"),
         (r.memory_proposals, "memory proposals"),
         (
             r.memories_forgotten,

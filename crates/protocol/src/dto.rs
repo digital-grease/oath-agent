@@ -5060,6 +5060,220 @@ pub enum CoverOutcome {
     SetAside,
 }
 
+/// How far a proposed change of settings reaches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum SettingReach {
+    /// The session it was proposed in, and no file.
+    Session,
+    /// Every session from now on.
+    FromNowOn,
+}
+
+impl From<oath_core::setting::SettingReach> for SettingReach {
+    fn from(of: oath_core::setting::SettingReach) -> Self {
+        use oath_core::setting::SettingReach as Of;
+        match of {
+            Of::Session => Self::Session,
+            Of::FromNowOn => Self::FromNowOn,
+        }
+    }
+}
+
+/// What applying a proposed change takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum SettingNeeds {
+    /// A yes to what its person is shown.
+    Yes,
+    /// Its person's own hand: a command they type, or an edit.
+    Hand,
+}
+
+impl From<oath_core::setting::SettingNeeds> for SettingNeeds {
+    fn from(of: oath_core::setting::SettingNeeds) -> Self {
+        use oath_core::setting::SettingNeeds as Of;
+        match of {
+            Of::Yes => Self::Yes,
+            Of::Hand => Self::Hand,
+        }
+    }
+}
+
+/// Where a proposed change is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum SettingProposalStatus {
+    /// Its person has not answered.
+    Waiting,
+    /// They applied it.
+    Applied,
+    /// They applied it, and undid it since.
+    Undone,
+    /// It will not be applied.
+    Dismissed,
+}
+
+impl From<oath_core::setting::SettingProposalStatus> for SettingProposalStatus {
+    fn from(of: oath_core::setting::SettingProposalStatus) -> Self {
+        use oath_core::setting::SettingProposalStatus as Of;
+        match of {
+            Of::Waiting => Self::Waiting,
+            Of::Applied => Self::Applied,
+            Of::Undone => Self::Undone,
+            Of::Dismissed => Self::Dismissed,
+        }
+    }
+}
+
+/// Why a proposed change will not be applied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum SettingDismissal {
+    /// Its person said no.
+    SaidNo,
+    /// Another of the same session took its place.
+    Replaced,
+    /// Nobody answered it in the time one is kept, or too many waited.
+    Lapsed,
+    /// Its person's files say it already.
+    MadeElsewhere,
+}
+
+impl From<oath_core::setting::SettingDismissal> for SettingDismissal {
+    fn from(of: oath_core::setting::SettingDismissal) -> Self {
+        use oath_core::setting::SettingDismissal as Of;
+        match of {
+            Of::SaidNo => Self::SaidNo,
+            Of::Replaced => Self::Replaced,
+            Of::Lapsed => Self::Lapsed,
+            Of::MadeElsewhere => Self::MadeElsewhere,
+        }
+    }
+}
+
+/// How its person applied a proposed change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum SettingAct {
+    /// By a yes to what a client showed them.
+    Yes,
+    /// By a command they typed at a terminal.
+    Command,
+}
+
+impl From<oath_core::setting::SettingAct> for SettingAct {
+    fn from(of: oath_core::setting::SettingAct) -> Self {
+        use oath_core::setting::SettingAct as Of;
+        match of {
+            Of::Yes => Self::Yes,
+            Of::Command => Self::Command,
+        }
+    }
+}
+
+/// A change of their settings that a person's agent proposed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct SettingProposalEntry {
+    /// What its person calls it by.
+    pub proposal: u32,
+    /// The session it was proposed in.
+    pub session_id: SessionId,
+    /// The settings it is of, by their keys.
+    pub keys: Vec<String>,
+    /// How far it reaches.
+    pub reach: SettingReach,
+    /// What applying it takes.
+    pub needs: SettingNeeds,
+    /// Where it is.
+    pub status: SettingProposalStatus,
+    /// When it was proposed.
+    pub proposed_at: Timestamp,
+    /// When it was applied, undone or let go, the last of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settled_at: Option<Timestamp>,
+}
+
+impl From<&oath_core::setting::SettingProposal> for SettingProposalEntry {
+    fn from(of: &oath_core::setting::SettingProposal) -> Self {
+        Self {
+            proposal: of.number,
+            session_id: of.session_id,
+            keys: of.keys.clone(),
+            reach: of.reach.into(),
+            needs: of.needs.into(),
+            status: of.status.into(),
+            proposed_at: of.proposed_at,
+            settled_at: of.settled_at,
+        }
+    }
+}
+
+/// What a person is shown before they answer a proposal, or undo one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct SettingProposalShown {
+    /// The host's words, a line each.
+    pub lines: Vec<String>,
+    /// The words in a file it would write, for an agent or their person to read, a line each: the
+    /// agent's, which a client shows apart and says to be so.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub words: Vec<String>,
+    /// The agent's reason, which a client shows apart and says to be the agent's; empty for none.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub reason: String,
+    /// What others wrote that its session had read as it proposed this, in the host's words, a line
+    /// each: a page, a server's answer, a worker's. Empty where there was nothing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub beside: Vec<String>,
+    /// What applying it takes, by their files as they are now.
+    pub needs: SettingNeeds,
+    /// Whether it would do something else than when it was proposed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub changed: bool,
+    /// The setting, or the file, whose name its person types out to apply it by hand, in place of a letter:
+    /// one that names a program, or lets an agent do more, or says who reads what they say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub type_out: Option<String>,
+    /// Whether it is an undoing that is shown.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub undoing: bool,
+    /// What the answer names.
+    pub digest: oath_core::artifact::ContentDigest,
+}
+
+/// Where the key a deployment is asked with is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum SettingServerKey {
+    /// It is asked with none.
+    NoneNeeded,
+    /// It is kept where it is read from.
+    Kept,
+    /// It is kept nowhere yet, and its person has to give it.
+    Wanted,
+    /// It is an account or an identity that is signed in to and no key.
+    SignedInTo,
+    /// It cannot be read, for the reason beside.
+    Unread,
+}
+
+/// A deployment a change of settings made, or whose address or sign-in it changed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct SettingServer {
+    /// Its name.
+    pub deployment: String,
+    /// The host its requests go to, or its provider's name where that is its own.
+    pub goes_to: String,
+    /// The way it signs in, by its name; absent for one asked without.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding: Option<String>,
+    /// Where its key is.
+    pub key: SettingServerKey,
+    /// What is to be said of that; absent where nothing is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub said: Option<String>,
+}
+
 /// One path of [`CoverChanged`]'s.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct CoverPath {

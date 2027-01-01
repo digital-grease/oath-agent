@@ -53,7 +53,9 @@
 //! **`[grants]` fails closed.** `grants.default` is the set `--allow`
 //! gives: absent, the whole tool set as before; `default = []`, no tool at
 //! all, since an empty list a person wrote is a narrowing and never a grant
-//! of everything. A file set aside whole would drop a narrowing it held and widen what a session is granted, so a file set aside that
+//! of everything. `grants.also` is what is given beside that and
+//! `grants.without` what is not whichever of the two names it, so that one
+//! more or one fewer leaves the rest as each build has it. A file set aside whole would drop a narrowing it held and widen what a session is granted, so a file set aside that
 //! names `grants` refuses the host's start instead ([`crate::instructions::Loaded::refusal`]): a choice that fails
 //! closed rather than setting the file aside, as a file with a bad `[undo]` is.
 //!
@@ -176,7 +178,7 @@ pub const EMBEDDING_KEYS: &[&str] = &[
 ];
 
 /// The keys `[grants]` reads.
-pub const GRANTS_KEYS: &[&str] = &["default"];
+pub const GRANTS_KEYS: &[&str] = &["default", "also", "without"];
 
 /// The keys `[sandbox]` reads.
 pub const SANDBOX_KEYS: &[&str] = &["toolchains", "path", "cache", "cache_environment"];
@@ -731,6 +733,10 @@ pub struct GrantKeys {
     /// `default`: the capabilities a host-side command grants when no
     /// `--allow` names any.
     pub default: Option<Vec<String>>,
+    /// `also`: those granted beside them.
+    pub also: Option<Vec<String>>,
+    /// `without`: those not granted, whichever of the two names them.
+    pub without: Option<Vec<String>>,
 }
 
 /// `[shell]`'s keys, each absent where a file gives none.
@@ -878,6 +884,10 @@ pub struct DailySettings {
     /// The capabilities granted when no `--allow` names any; `None` for
     /// the whole tool set, as before (`crate::tool_capabilities`).
     pub grants: Option<Vec<String>>,
+    /// Those granted beside them.
+    pub grants_also: Vec<String>,
+    /// Those not granted, whichever of the two names them.
+    pub grants_without: Vec<String>,
     /// The full-screen client's settings, handed to it by the command line
     /// (the client reads no configuration file).
     pub shell: ShellSettings,
@@ -907,6 +917,8 @@ impl Default for DailySettings {
                 idle_consolidation_minutes: DEFAULT_IDLE_CONSOLIDATION_MINUTES,
             },
             grants: None,
+            grants_also: Vec::new(),
+            grants_without: Vec::new(),
             shell: ShellSettings::default(),
             sandbox: SandboxSettings::default(),
             python: PythonSettings::default(),
@@ -987,15 +999,14 @@ impl Default for ShellSettings {
 
 impl DailySettings {
     /// What a session is granted by default: what `[grants] default` lists, or every
-    /// capability the built-in tools use.
+    /// capability the built-in tools use; and what `also` does; and nothing `without` does.
     #[must_use]
     pub fn granted(&self) -> Vec<String> {
-        self.grants.clone().unwrap_or_else(|| {
-            crate::config::tool_capabilities()
-                .into_iter()
-                .map(str::to_owned)
-                .collect()
-        })
+        granted(
+            self.grants.as_deref(),
+            &self.grants_also,
+            &self.grants_without,
+        )
     }
 
     /// These settings with `memory`, `grants` and `shell`'s keys over them,
@@ -1013,6 +1024,12 @@ impl DailySettings {
         }
         if let Some(default) = &grants.default {
             self.grants = Some(default.clone());
+        }
+        if let Some(also) = &grants.also {
+            self.grants_also.clone_from(also);
+        }
+        if let Some(without) = &grants.without {
+            self.grants_without.clone_from(without);
         }
         let s = &mut self.shell;
         if let Some(history) = shell.history {
@@ -1402,7 +1419,7 @@ fn parse_embedding(
 /// # Errors
 ///
 /// The fault that sets the file aside, and so refuses the host
-/// ([`crate::instructions::Loaded::refusal`]): `default` not a list of
+/// ([`crate::instructions::Loaded::refusal`]): any of its three not a list of
 /// capabilities, or naming one only the host grants.
 pub fn parse_grants(
     value: &toml::Value,
@@ -1411,11 +1428,21 @@ pub fn parse_grants(
     let at = KeyPath::of(&["grants"]);
     let section = table(value, &at)?;
     notices.extend(unknown_keys(section, &at, GRANTS_KEYS));
-    let Some(default) = section.get("default") else {
-        return Ok(GrantKeys::default());
+    let list = |key: &str| {
+        (section.get(key))
+            .map(|value| capabilities(value, &at.clone().key(key)))
+            .transpose()
     };
-    let at = at.key("default");
-    let items = default
+    Ok(GrantKeys {
+        default: list("default")?,
+        also: list("also")?,
+        without: list("without")?,
+    })
+}
+
+/// The capabilities `value` lists, each once.
+fn capabilities(value: &toml::Value, at: &KeyPath) -> Result<Vec<String>, ConfigFault> {
+    let items = value
         .as_array()
         .ok_or_else(|| ConfigFault::wrong_type(at.clone(), "is a list of capabilities"))?;
     let mut names = Vec::with_capacity(items.len());
@@ -1440,9 +1467,29 @@ pub fn parse_grants(
             names.push(name.to_owned());
         }
     }
-    Ok(GrantKeys {
-        default: Some(names),
-    })
+    Ok(names)
+}
+
+/// What a session is granted by `default`, or with none every capability the built-in tools use,
+/// with those of `also` and none of `without`.
+#[must_use]
+pub fn granted(default: Option<&[String]>, also: &[String], without: &[String]) -> Vec<String> {
+    let mut all = default.map_or_else(
+        || {
+            crate::config::tool_capabilities()
+                .into_iter()
+                .map(str::to_owned)
+                .collect()
+        },
+        <[String]>::to_vec,
+    );
+    for one in also {
+        if !all.contains(one) {
+            all.push(one.clone());
+        }
+    }
+    all.retain(|one| !without.contains(one));
+    all
 }
 
 /// `[shell]`, its unknown keys added to `notices`.
@@ -2192,6 +2239,8 @@ pub fn entries(
         memory.idle_consolidation_minutes.map(Into::into),
     );
     put("grants.default", grants.default.clone().map(Into::into));
+    put("grants.also", grants.also.clone().map(Into::into));
+    put("grants.without", grants.without.clone().map(Into::into));
     put("shell.history", shell.history.map(Into::into));
     put("shell.mouse", shell.mouse.map(Into::into));
     put("shell.color", shell.color.map(Into::into));
@@ -2246,6 +2295,10 @@ pub fn defaults() -> Vec<(&'static str, serde_json::Value)> {
         ("shell.print_on_exit", shell.print_on_exit.into()),
         ("shell.open_wait", shell.open_wait.into()),
         ("shell.theme", "default".into()),
+        (
+            "browser.max",
+            crate::browsers::BrowserSettings::default().max.into(),
+        ),
         ("shell.color_depth", shell.color_depth.as_str().into()),
         ("shell.banner", shell.banner.into()),
         ("shell.animate", shell.animate.into()),

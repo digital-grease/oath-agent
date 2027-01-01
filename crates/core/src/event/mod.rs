@@ -52,7 +52,8 @@ pub use payload::{
 };
 pub use payload::{
     CoverChange, EgressDenied, EgressUsed, ProtectedPathAttempt, ProtectedPathFound,
-    SandboxCoverChanged, SecretRevealRequested,
+    SandboxCoverChanged, SecretRevealRequested, SettingApplied, SettingBegun, SettingChecked,
+    SettingDismissed, SettingFileWritten, SettingProposed, SettingStopped, SettingUndone,
 };
 pub use payload::{
     CredentialBindingRecorded, CredentialBindingRevoked, DeploymentHealthChanged, DisableCause,

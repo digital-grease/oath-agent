@@ -30,6 +30,8 @@
 //!   what its entry does not say it does ([`undeclared`]);
 //! - `search_unanswered`, information: nobody can search the web for the person's
 //!   agents, or whoever they named cannot be asked ([`searching`]);
+//! - `settings_unread`, information: the capabilities the person lists for their agents leave
+//!   out reading oath's own settings ([`settings_unread`]);
 //! - `browser_unready`, information: the person's agents have no browser
 //!   ([`browser`]);
 //! - `socket_path_too_long`, a defect;
@@ -661,6 +663,28 @@ async fn tried(of: crate::RuntimeConfig) -> Result<(), String> {
     tried
 }
 
+/// That what a person lists for their agents leaves out what lets one answer for oath itself,
+/// `settings_unread`, information: nothing where it does not, or where they took it out by name.
+#[must_use]
+pub fn settings_unread(settings: &crate::settings::DailySettings) -> Option<EnvironmentFinding> {
+    const READS: &str = "settings.read";
+    let has = |of: &[String]| of.iter().any(|one| one == READS);
+    (!has(&settings.granted()) && !has(&settings.grants_without)).then(|| {
+        EnvironmentFinding::new(
+            FindingKind::SettingsUnread,
+            "your agent and oath itself",
+            "`[grants] default` lists what your agents may do and not `settings.read`, so yours \
+             cannot tell you how oath is set up nor propose a change of it"
+                .to_owned(),
+            Some(
+                "`also = [\"settings.read\"]` beneath `[grants]` in `config.toml`, or \
+                 `without = [\"settings.read\"]` where you want it so"
+                    .to_owned(),
+            ),
+        )
+    })
+}
+
 /// Why nobody would answer a search of the web by `settings`, `[search]`'s, and what
 /// `directories`' files declare, `search_unanswered`, information: nothing where somebody
 /// would, or where the person turned it off. No key is read and nobody is asked.
@@ -1136,6 +1160,27 @@ fn listing_failure(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A list of what an agent may do that leaves out reading oath's settings is said, since nobody
+    // means to; one that says so by name is left as it is.
+    #[test]
+    fn a_list_that_leaves_out_oaths_own_settings_is_said_and_a_choice_is_not() {
+        let said = |default: Option<&str>, also: &str, without: &str| {
+            let words = |all: &str| all.split_whitespace().map(str::to_owned).collect();
+            let settings = crate::settings::DailySettings {
+                grants: default.map(words),
+                grants_also: words(also),
+                grants_without: words(without),
+                ..crate::settings::DailySettings::default()
+            };
+            settings_unread(&settings).is_some()
+        };
+        assert!(!said(None, "", ""));
+        assert!(said(Some("filesystem.read"), "", ""));
+        assert!(!said(Some("filesystem.read"), "settings.read", ""));
+        assert!(!said(Some("filesystem.read"), "", "settings.read"));
+        assert!(!said(None, "", "settings.read"));
+    }
 
     /// A host laid out under a temporary root, with a probe standing in for
     /// the backend's.

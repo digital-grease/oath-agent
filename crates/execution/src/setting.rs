@@ -38,6 +38,15 @@ pub struct SettingContext {
     pub workspace_id: Option<WorkspaceId>,
 }
 
+/// Rules a file would have in the place of those it has.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Instead<'r> {
+    /// Whose are gone: the file, as its rules name it.
+    pub of: Option<&'r str>,
+    /// Those there would be.
+    pub rules: &'r [oath_core::capability::PolicyRule],
+}
+
 /// Whether policy permits `setting` for `context`.
 ///
 /// # Errors
@@ -49,7 +58,29 @@ pub fn permits(
     setting: PolicySetting,
     context: SettingContext,
 ) -> StoreResult<bool> {
+    permits_instead(db, setting, context, Instead::default())
+}
+
+/// [`permits`], by the rules there would be with `instead`.
+///
+/// # Errors
+///
+/// As [`permits`].
+pub fn permits_instead(
+    db: &Database,
+    setting: PolicySetting,
+    context: SettingContext,
+    instead: Instead<'_>,
+) -> StoreResult<bool> {
     let mut rules = policy::list_for_setting(&db.reader()?, setting)?;
+    rules.retain(|rule| instead.of.is_none() || rule.provenance.as_deref() != instead.of);
+    rules.extend(
+        instead
+            .rules
+            .iter()
+            .filter(|rule| rule.setting() == Some(setting))
+            .cloned(),
+    );
     if !setting.project_may_permit() {
         rules.retain(|rule| {
             !(rule.source == oath_core::capability::PolicyLayer::Workspace
@@ -77,7 +108,18 @@ pub fn permits(
 /// [`permits`], failing closed: a store that cannot be read permits nothing.
 #[must_use]
 pub fn permits_or_not(db: &Database, setting: PolicySetting, context: SettingContext) -> bool {
-    permits(db, setting, context).unwrap_or_else(|error| {
+    permits_instead_or_not(db, setting, context, Instead::default())
+}
+
+/// [`permits_instead`], failing closed the same way.
+#[must_use]
+pub fn permits_instead_or_not(
+    db: &Database,
+    setting: PolicySetting,
+    context: SettingContext,
+    instead: Instead<'_>,
+) -> bool {
+    permits_instead(db, setting, context, instead).unwrap_or_else(|error| {
         tracing::warn!(%error, %setting, "policy unavailable; the setting is not permitted");
         false
     })

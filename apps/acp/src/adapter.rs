@@ -199,6 +199,9 @@ struct State {
     /// Whether it opens a page for its person where it is asked to.
     opens_pages: bool,
     sessions: HashMap<SessionId, Session>,
+    /// What was shown last of each change of their settings its person's agents proposed,
+    /// which a yes is to.
+    proposals: oath_protocol::proposal_words::Printed,
 }
 
 impl Adapter {
@@ -1193,6 +1196,9 @@ impl Adapter {
             if let Some(rest) = crate::undo::after(&text, name) {
                 return self.ask_of_programs(session_id, name, rest).await;
             }
+        }
+        if let Some(rest) = crate::undo::after(&text, "/proposals") {
+            return self.ask_of_proposals(session_id, rest).await;
         }
         if let Some(rest) = crate::undo::after(&text, "/browser") {
             if !rest.trim().is_empty() {
@@ -2522,6 +2528,35 @@ impl Adapter {
             session_id,
             SessionUpdate::AgentMessageChunk {
                 content: ContentBlock::text(format!("{says}: {}", shown.address)),
+                message_id: None,
+            },
+        )
+        .await;
+        Ok(PromptResponse {
+            stop_reason: StopReason::EndTurn,
+        })
+    }
+
+    /// `/proposals`: the changes of its person's settings that were proposed, listed, shown,
+    /// answered or undone, and what came of it said as the agent says a thing.
+    async fn ask_of_proposals(
+        self: &Arc<Self>,
+        session_id: SessionId,
+        rest: &str,
+    ) -> Result<PromptResponse, RpcError> {
+        use oath_protocol::proposal_words::{Way, carry_out, read};
+        let asked = read(rest).map_err(RpcError::invalid_params)?;
+        self.held(session_id)?;
+        let client = self.host(None).await?;
+        self.refollow(&client, session_id).await?;
+        let host = self.usable(session_id)?;
+        let printed = self.state().proposals.clone();
+        let lines = carry_out(&client, Some(host), asked, &printed, Way::Editor).await;
+        self.update(
+            session_id,
+            SessionUpdate::AgentMessageChunk {
+                // In a fence, so that nothing an agent wrote in one is drawn or hidden as Markdown.
+                content: ContentBlock::text(translate::fenced(&lines.join("\n"))),
                 message_id: None,
             },
         )

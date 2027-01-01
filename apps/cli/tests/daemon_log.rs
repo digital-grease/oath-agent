@@ -15,20 +15,26 @@ use crate::scratch::{Scratch, Started};
 
 /// A data directory, a folder, and the person's directories, all the
 /// test's own.
-struct Lab {
+pub(crate) struct Lab {
     dir: Scratch,
+    /// Whether its processes have no session bus: a test that keeps a key would
+    /// otherwise keep it in the machine's own keyring.
+    pub(crate) no_keyring: std::cell::Cell<bool>,
 }
 
 impl Lab {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let dir = crate::scratch::tempdir().unwrap();
         for sub in ["data", "ws", "config/oath", "run", "state", "home"] {
             std::fs::create_dir_all(dir.path().join(sub)).unwrap();
         }
-        Self { dir }
+        Self {
+            dir,
+            no_keyring: std::cell::Cell::new(false),
+        }
     }
 
-    fn path(&self, sub: &str) -> PathBuf {
+    pub(crate) fn path(&self, sub: &str) -> PathBuf {
         self.dir.path().join(sub)
     }
 
@@ -52,7 +58,9 @@ impl Lab {
     fn command_of(&self, program: &Path) -> std::process::Command {
         let mut command = std::process::Command::new(program);
         command.env_clear();
-        if let Some(bus) = std::env::var_os("DBUS_SESSION_BUS_ADDRESS") {
+        if let Some(bus) = std::env::var_os("DBUS_SESSION_BUS_ADDRESS")
+            && !self.no_keyring.get()
+        {
             command.env("DBUS_SESSION_BUS_ADDRESS", bus);
         }
         command
@@ -69,15 +77,15 @@ impl Lab {
         command
     }
 
-    fn command(&self) -> std::process::Command {
+    pub(crate) fn command(&self) -> std::process::Command {
         self.command_of(Path::new(env!("CARGO_BIN_EXE_oath")))
     }
 
-    fn oath(&self, arguments: &[&str]) -> Output {
+    pub(crate) fn oath(&self, arguments: &[&str]) -> Output {
         self.command().args(arguments).output().expect("run oath")
     }
 
-    fn succeed(&self, arguments: &[&str]) -> String {
+    pub(crate) fn succeed(&self, arguments: &[&str]) -> String {
         let output = self.oath(arguments);
         assert!(
             output.status.success(),
@@ -88,7 +96,7 @@ impl Lab {
         String::from_utf8_lossy(&output.stdout).into_owned()
     }
 
-    fn script(&self, name: &str, turns: &[serde_json::Value]) -> String {
+    pub(crate) fn script(&self, name: &str, turns: &[serde_json::Value]) -> String {
         let path = self.path(name);
         std::fs::write(&path, serde_json::json!({ "turns": turns }).to_string()).unwrap();
         path.display().to_string()
@@ -100,7 +108,7 @@ impl Lab {
 
     /// The person's `models.toml` declaring one scripted deployment over
     /// `script`.
-    fn declare(&self, script: &str) {
+    pub(crate) fn declare(&self, script: &str) {
         std::fs::write(
             self.models(),
             format!(
@@ -115,7 +123,7 @@ impl Lab {
 
     /// `program daemon run` over `script` as the test's own process, its
     /// standard output and error kept, and waited for until it serves.
-    fn daemon_from(&self, program: &Path, script: Option<&str>) -> Started {
+    pub(crate) fn daemon_from(&self, program: &Path, script: Option<&str>) -> Started {
         let mut command = self.command_of(program);
         command
             .args(["daemon", "run", "--workspace"])
@@ -152,7 +160,7 @@ impl Lab {
         self.daemon_from(Path::new(env!("CARGO_BIN_EXE_oath")), Some(script))
     }
 
-    fn session(&self) -> String {
+    pub(crate) fn session(&self) -> String {
         let here = self.path("ws").display().to_string();
         self.succeed(&["session", "new", "--objective", "x", "--workspace", &here])
             .trim()
@@ -185,7 +193,7 @@ impl Drop for Detached {
     }
 }
 
-fn until(what: &str, done: impl Fn() -> bool) {
+pub(crate) fn until(what: &str, done: impl Fn() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(60);
     while !done() {
         assert!(Instant::now() < deadline, "timed out until {what}");
@@ -193,7 +201,7 @@ fn until(what: &str, done: impl Fn() -> bool) {
     }
 }
 
-fn answer(text: &str) -> serde_json::Value {
+pub(crate) fn answer(text: &str) -> serde_json::Value {
     serde_json::json!({ "kind": "RESPOND", "finish_reason": "STOP",
                         "items": [{ "kind": "ASSISTANT_TEXT", "text": text }] })
 }

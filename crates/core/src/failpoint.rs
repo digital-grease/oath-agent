@@ -198,6 +198,18 @@ pub const POINTS: &[(&str, &str)] = &[
         "a session's archive committed, what it held not yet ended",
     ),
     (
+        "settings.begun",
+        "a change of a person's settings recorded as about to be written, no file yet",
+    ),
+    (
+        "settings.between_files",
+        "one file of a change of a person's settings written, the next not yet",
+    ),
+    (
+        "settings.written",
+        "every file of a change of a person's settings written, that not yet recorded",
+    ),
+    (
         "turn.paused",
         "a turn that found its session paused, its wait not yet recorded",
     ),

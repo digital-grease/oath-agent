@@ -221,6 +221,9 @@ pub struct DeletedRecords {
     pub working_memory: u64,
     /// Questions its root put to its person.
     pub person_questions: u64,
+    /// Changes of its person's settings that its agent proposed.
+    #[serde(default)]
+    pub setting_proposals: u64,
     /// Memory proposals drawn from it, with the questions about their scope.
     pub memory_proposals: u64,
     /// Memories forgotten, their words purged and their identities kept,

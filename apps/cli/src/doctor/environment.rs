@@ -74,6 +74,7 @@ pub(super) fn look(cli: &Cli, args: &super::DoctorArgs, serving: Option<&Endpoin
         found.extend(environment::undeclared(&directories));
         let settings = &crate::config_in_effect().settings;
         found.extend(environment::searching(&directories, &settings.search));
+        found.extend(environment::settings_unread(settings));
         found.extend(environment::browser(&settings.browser));
         if !args.quick
             && let Ok(config) = crate::runtime_config(

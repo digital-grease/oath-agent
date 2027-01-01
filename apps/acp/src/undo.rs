@@ -438,7 +438,16 @@ mod tests {
         offered.sort();
         assert_eq!(
             offered,
-            ["browser", "next", "now", "programs", "redo", "tell", "undo"]
+            [
+                "browser",
+                "next",
+                "now",
+                "programs",
+                "proposals",
+                "redo",
+                "tell",
+                "undo"
+            ]
         );
         assert!(makes("restore"));
         assert!(!makes("cancel") && !makes("allow-once") && !makes(""));
@@ -478,6 +487,7 @@ mod tests {
                 matches!(command_of(&typed), Some(Ok(_)))
                     || of_programs(&typed)
                     || after(&typed, "/browser").is_some()
+                    || after(&typed, "/proposals").is_some()
                     || crate::adapter::saying(&typed).is_ok_and(|(words, _)| words != typed),
                 "{typed} is not read as a command"
             );

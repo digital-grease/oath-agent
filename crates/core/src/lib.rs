@@ -175,6 +175,7 @@ pub mod sandbox;
 pub mod secret;
 pub mod sensitivity;
 pub mod session;
+pub mod setting;
 pub mod task;
 pub mod testing;
 pub mod text;

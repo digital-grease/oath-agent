@@ -123,7 +123,8 @@ pub enum Change {
         /// To another.
         other: Whose,
     },
-    /// One of some words in order, the first where nothing sets it.
+    /// One of some words in order. Where nothing sets it, it is as something else has it, so that taking
+    /// it away is whichever takes more care.
     Ranked {
         /// The words, from the least.
         order: fn() -> Vec<String>,
@@ -142,7 +143,63 @@ const SMALL_PART: u64 = 10;
 /// Why a size is by hand where it is more than that.
 const MUCH_OF_THE_DISK: Whose = Whose::Hand("it is much of the disk that is free");
 
+impl Whose {
+    /// How it is applied, in words for the agent that may propose it.
+    fn in_words(self) -> String {
+        match self {
+            Self::Yes => "on their yes".to_owned(),
+            Self::Said(cost) => format!("on their yes, told that {cost}"),
+            Self::Hand(why) => format!("theirs to apply by hand, since {why}"),
+        }
+    }
+}
+
 impl Change {
+    /// Whose each way of changing it is, in words for the agent that may propose one.
+    #[must_use]
+    pub fn in_words(self) -> String {
+        let word;
+        let ways: Vec<(&str, Whose)> = match self {
+            Self::Always(whose) => vec![("", whose)],
+            Self::Switch { on, off } => vec![("on", on), ("off", off)],
+            Self::Amount { less, more, .. } | Self::Ranked { less, more, .. } => {
+                vec![("less", less), ("more", more)]
+            }
+            Self::FromNone {
+                begins,
+                ends,
+                between,
+            } => vec![
+                ("from none to some", begins),
+                ("to none", ends),
+                ("else", between),
+            ],
+            Self::Room { less, more } => vec![
+                ("less", less),
+                ("more, by a small part of the disk that is free", more),
+                ("more than that", MUCH_OF_THE_DISK),
+            ],
+            Self::Items { fewer, more } => vec![("one fewer", fewer), ("one more", more)],
+            Self::Set { away, to } => vec![("taken away", away), ("set", to)],
+            Self::Word {
+                word: to_word,
+                to,
+                other,
+            } => {
+                word = format!("`{to_word}`");
+                vec![(word.as_str(), to), ("anything else", other)]
+            }
+        };
+        if ways.iter().all(|(_, whose)| *whose == ways[0].1) {
+            return ways[0].1.in_words();
+        }
+        let ways: Vec<String> = ways
+            .into_iter()
+            .map(|(way, whose)| format!("{way}: {}", whose.in_words()))
+            .collect();
+        ways.join("; ")
+    }
+
     /// Whose it is to change a setting from `was` to `would`, each none where nothing
     /// sets it and it has no default to stand for that; `free` is what is free on the
     /// disk oath writes to, where it is known. What cannot be told to be the more
@@ -222,13 +279,13 @@ impl Change {
             }
             Self::Ranked { order, less, more } => {
                 let order = order();
-                let rank = |value: Option<&Value>| match value {
-                    None => Some(0),
-                    Some(value) => value
-                        .as_str()
-                        .and_then(|word| order.iter().position(|one| one == word)),
+                let rank = |value: Option<&Value>| {
+                    let word = value?.as_str()?;
+                    order.iter().position(|one| one == word)
                 };
                 match (rank(was), rank(would)) {
+                    // The least there is is no more than anything.
+                    (_, Some(0)) => less,
                     (Some(was), Some(would)) if would < was => less,
                     (Some(was), Some(would)) if would == was => Whose::Yes,
                     _ => more.or(less),

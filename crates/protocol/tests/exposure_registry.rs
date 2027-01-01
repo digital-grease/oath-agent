@@ -288,6 +288,43 @@ fn samples() -> Vec<DomainEvent> {
             reason: None,
             kept_in: None,
         }),
+        DomainEvent::SettingProposed(oath_core::event::SettingProposed {
+            proposal_id: oath_core::ids::SettingProposalId::generate(),
+            number: 3,
+            agent_id: oath_core::ids::AgentId::generate(),
+            keys: vec!["shell.theme".to_owned()],
+            reach: oath_core::setting::SettingReach::FromNowOn,
+            needs: oath_core::setting::SettingNeeds::Yes,
+            change_ref: oath_core::ids::ArtifactId::generate(),
+            shown: oath_core::artifact::ContentDigest::new(
+                oath_core::artifact::DigestAlgorithm::Blake3,
+                vec![0; 32],
+            )
+            .unwrap(),
+        }),
+        DomainEvent::SettingApplied(oath_core::event::SettingApplied {
+            proposal_id: oath_core::ids::SettingProposalId::generate(),
+            number: 3,
+            keys: vec!["shell.theme".to_owned()],
+            by: oath_core::setting::SettingAct::Yes,
+            via: Some("oath shell".to_owned()),
+            files: Vec::new(),
+            undo_ref: oath_core::ids::ArtifactId::generate(),
+            taken_up: true,
+        }),
+        DomainEvent::SettingUndone(oath_core::event::SettingUndone {
+            proposal_id: oath_core::ids::SettingProposalId::generate(),
+            number: 3,
+            keys: vec!["shell.theme".to_owned()],
+            via: None,
+            files: Vec::new(),
+            taken_up: true,
+        }),
+        DomainEvent::SettingDismissed(oath_core::event::SettingDismissed {
+            proposal_id: oath_core::ids::SettingProposalId::generate(),
+            number: 3,
+            why: oath_core::setting::SettingDismissal::SaidNo,
+        }),
         DomainEvent::InferenceNoted(oath_core::event::InferenceNoted {
             deployment: "sonnet".to_owned(),
             note: oath_core::inference::ServingNote::LongPrompt {
@@ -979,6 +1016,34 @@ fn a_namespace_discard_is_withheld_as_the_kernel_s_life_is() {
         None,
         "a restart's ending stays withheld"
     );
+}
+
+// That a change of settings is about to be written, or was not after all, is a step of its person's
+// answer, and what came of that is what a client is sent.
+#[test]
+fn the_steps_of_an_answer_to_a_proposal_are_withheld() {
+    for event in [
+        DomainEvent::SettingBegun(oath_core::event::SettingBegun {
+            proposal_id: oath_core::ids::SettingProposalId::generate(),
+            number: 3,
+            doing: oath_core::setting::SettingDoing::Applying,
+            plan_ref: oath_core::ids::ArtifactId::generate(),
+        }),
+        DomainEvent::SettingStopped(oath_core::event::SettingStopped {
+            proposal_id: oath_core::ids::SettingProposalId::generate(),
+            number: 3,
+            doing: oath_core::setting::SettingDoing::Undoing,
+        }),
+        DomainEvent::SettingChecked(oath_core::event::SettingChecked {
+            proposal_id: oath_core::ids::SettingProposalId::generate(),
+            number: 3,
+            deployment: "ollama".to_owned(),
+            answered: false,
+        }),
+    ] {
+        assert_eq!(public_name(&event), None, "{}", event.type_name());
+        assert!(WITHHELD.contains(&event.type_name()));
+    }
 }
 
 #[test]

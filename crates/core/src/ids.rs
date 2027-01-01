@@ -383,6 +383,10 @@ define_id!(
     PersonQuestionId => "question"
 );
 define_id!(
+    /// A change of its person's settings that an agent proposed.
+    SettingProposalId => "setting_proposal"
+);
+define_id!(
     /// The model and dimension a set of comparable vectors came.
     EmbeddingSpaceId => "espace"
 );

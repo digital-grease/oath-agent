@@ -129,6 +129,7 @@ pub mod event_name;
 pub mod inference_words;
 pub mod program_words;
 pub mod prompt_command;
+pub mod proposal_words;
 pub mod schema;
 pub mod transport;
 pub mod watching;

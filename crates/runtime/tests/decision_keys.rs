@@ -80,7 +80,10 @@ const CLASSIFIED: &[(&str, &[(&str, bool)])] = &[
             ("idle_consolidation_minutes", false),
         ],
     ),
-    ("config.toml [grants]", &[("default", true)]),
+    (
+        "config.toml [grants]",
+        &[("default", true), ("also", true), ("without", true)],
+    ),
     (
         "config.toml [sandbox]",
         &[
@@ -334,6 +337,19 @@ fn no_configuration_key_allows_more_empty_or_absent_than_today() {
         Some(Vec::new()),
         "an empty list grants no tool"
     );
+    for text in ["", "[grants]\nalso = []\n", "[grants]\nwithout = []\n"] {
+        let grants = config(text).grants;
+        let granted = oath_runtime::settings::granted(
+            grants.default.as_deref(),
+            &grants.also.unwrap_or_default(),
+            &grants.without.unwrap_or_default(),
+        );
+        assert_eq!(
+            granted,
+            oath_runtime::tool_capabilities(),
+            "{text}: no more than today"
+        );
+    }
 
     for text in [
         "",

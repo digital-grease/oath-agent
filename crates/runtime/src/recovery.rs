@@ -455,6 +455,9 @@ impl HostRecovery {
     /// Returns the error of the step that could not finish; the host must
     /// not serve.
     pub fn finish(mut self, runtime: &InProcessSessionRuntime) -> RuntimeResult<Recovered> {
+        // Before anything goes by what they say: the person's files, where a dead
+        // host had written some of a change of their settings and not the rest.
+        runtime.settle_begun_changes()?;
         // Every turn found running is interrupted, a child's in step 7 with
         // its child and the rest in step 8, so the count is taken first.
         let running =

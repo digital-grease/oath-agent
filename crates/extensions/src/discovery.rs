@@ -204,6 +204,25 @@ impl Discovery {
         self
     }
 
+    /// This, with the person's own integration that is shown as `display` as `now` found it, and
+    /// everything else as it is held.
+    #[must_use]
+    pub fn with_one(mut self, now: Self, display: &str) -> Self {
+        let is = |source: ExtensionSource, shown: &str| {
+            source == ExtensionSource::User && shown == display
+        };
+        self.found.retain(|one| !is(one.source, &one.display));
+        self.refused.retain(|one| !is(one.source, &one.display));
+        let found = now
+            .found
+            .into_iter()
+            .filter(|one| is(one.source, &one.display));
+        self.found.extend(found);
+        let refused = (now.refused.into_iter()).filter(|one| is(one.source, &one.display));
+        self.refused.extend(refused);
+        self
+    }
+
     /// The found extension of `class` named `name`, if any.
     #[must_use]
     pub fn get(&self, class: ExtensionClass, name: &str) -> Option<&Found> {

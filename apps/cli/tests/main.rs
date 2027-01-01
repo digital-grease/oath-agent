@@ -55,6 +55,7 @@ mod plugin_daemon;
 mod plugins_and_interop_acceptance;
 mod profile_commands;
 mod proposal_commands;
+mod proposals;
 mod python_packages;
 mod remote_agents;
 mod restored_work_and_images_acceptance;

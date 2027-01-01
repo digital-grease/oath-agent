@@ -410,9 +410,25 @@ pub(crate) fn permissions(
     context: oath_execution::setting::SettingContext,
     schema_required: bool,
 ) -> RoutingPermissions {
+    permissions_instead(
+        db,
+        context,
+        schema_required,
+        oath_execution::setting::Instead::default(),
+    )
+}
+
+/// [`permissions`], by the rules there would be with `instead`.
+pub(crate) fn permissions_instead(
+    db: &Database,
+    context: oath_execution::setting::SettingContext,
+    schema_required: bool,
+    instead: oath_execution::setting::Instead<'_>,
+) -> RoutingPermissions {
     use oath_core::capability::PolicySetting;
-    let permits =
-        |setting: PolicySetting| oath_execution::setting::permits_or_not(db, setting, context);
+    let permits = |setting: PolicySetting| {
+        oath_execution::setting::permits_instead_or_not(db, setting, context, instead)
+    };
     RoutingPermissions {
         structured_output_fallback: schema_required
             && permits(PolicySetting::StructuredOutputFallbackParsing),
@@ -677,6 +693,167 @@ pub(crate) fn load(
         curates,
         transcribes,
     })
+}
+
+/// Who would do each kind of work by the files `layers` are, asked of the router itself: a
+/// registry built of them as a start builds one, with nothing sent and nothing recorded but in a
+/// store of its own, which is gone once it has answered. `permissions` is what policy lets the work
+/// go to.
+///
+/// # Errors
+///
+/// Why it cannot be told: files no start would take, or a host with no folder of its own.
+pub(crate) fn who_does_what(
+    layers: &crate::layers::Layers,
+    config: &RuntimeConfig,
+    resolver: &Arc<dyn CredentialResolver>,
+    permissions: RoutingPermissions,
+) -> Result<crate::changing::Work, String> {
+    /// A folder that is gone once this is.
+    struct Gone(std::path::PathBuf);
+    impl Drop for Gone {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    use std::os::unix::fs::DirBuilderExt as _;
+    let state = (config.state_dir.as_deref())
+        .ok_or_else(|| "this host has no folder of its own".to_owned())?;
+    let clock = oath_core::time::SystemClock;
+    let at = state.join(format!("judging-{}", oath_core::ids::EventId::generate()));
+    let made = |dir: &Path| {
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .map_err(|e| format!("what a change does cannot be worked out: {e}"))
+    };
+    made(&at)?;
+    let gone = Gone(at.clone());
+    for (dir, texts) in [("person", &layers.person), ("system", &layers.system)] {
+        made(&at.join(dir))?;
+        for (name, text) in [
+            (MODELS_FILE, &texts.models),
+            (crate::first_run::CREDENTIALS_FILE, &texts.credentials),
+        ] {
+            if let Some(text) = text {
+                std::fs::write(at.join(dir).join(name), text)
+                    .map_err(|e| format!("what a change does cannot be worked out: {e}"))?;
+            }
+        }
+    }
+    let directories = oath_extensions::ExtensionDirectories {
+        system: Some(at.join("system")),
+        user: Some(at.join("person")),
+        project: false,
+    };
+    let curator = (crate::options::named("memory.curator"))
+        .and_then(|setting| layers.values(setting).into_iter().next())
+        .and_then(|value| value.value.as_str().map(str::to_owned));
+    let mut config = config.clone();
+    config.model = ModelSource::Declared(crate::config::DeclaredModels {
+        directories: directories.clone(),
+        only: None,
+    });
+    config.extension_directories = directories;
+    config.curator = None;
+    config.curator_deployment = curator;
+    let told = |e: RuntimeError| e.to_string();
+    if configured_declarations(&config).map_err(told)?.is_empty() {
+        return Ok(Vec::new());
+    }
+    let db = Database::open(oath_store::DatabaseConfig::new(at.join("state.db")))
+        .map_err(|e| e.to_string())?;
+    let db = Arc::new(db);
+    let writer = EventWriter::new(Arc::clone(&db), Arc::new(clock), 1);
+    // The bindings its deployments name, as a start records them.
+    oath_extensions::sync(
+        &db,
+        &writer,
+        &clock,
+        &oath_extensions::discover_credentials(&config.extension_directories),
+        oath_core::principal::LOCAL_USER,
+    )
+    .map_err(|e| e.to_string())?;
+    let registries = load(&db, &writer, &clock, &config, resolver).map_err(told)?;
+    let router = oath_inference::Router::new(registries.registry);
+    let out = oath_core::inference::WorkloadClass::ALL
+        .into_iter()
+        .filter_map(|work| {
+            let (intent, demand) = asked_of(work, clock.now());
+            let mut request = oath_inference::routing::RouteRequest::new(&intent, &demand);
+            request.permissions = permissions;
+            let id = oath_core::ids::RouteDecisionId::generate();
+            // Where nobody may or can, nobody does it.
+            let route = router.route(id, &request, clock.now()).ok()?.decision;
+            let chosen = (router.registry().deployments().iter())
+                .find(|entry| entry.id() == route.selected_deployment_id)?;
+            Some((work, chosen.deployment.name.clone()))
+        })
+        .collect();
+    drop(gone);
+    Ok(out)
+}
+
+/// An ordinary piece of `work`, to ask a router whom it would give it to.
+fn asked_of(
+    work: WorkloadClass,
+    now: Timestamp,
+) -> (
+    oath_core::inference::InferenceIntent,
+    oath_core::context::ContextDemand,
+) {
+    use oath_core::inference::{InferenceIntent, InferenceRequirements, Modality};
+    let session_id = oath_core::ids::SessionId::generate();
+    let uses_tools = matches!(
+        work,
+        WorkloadClass::AgentForeground | WorkloadClass::AgentSubtask | WorkloadClass::Verification
+    );
+    let modalities = match work {
+        WorkloadClass::VisionAnalysis => vec![Modality::Text, Modality::Image],
+        WorkloadClass::Transcription => vec![Modality::Text, Modality::Audio],
+        _ => vec![Modality::Text],
+    };
+    let intent = InferenceIntent {
+        id: oath_core::ids::InferenceIntentId::generate(),
+        workload_class: work,
+        session_id,
+        agent_id: None,
+        task_id: None,
+        budget_id: None,
+        context_demand_id: None,
+        requirements: InferenceRequirements {
+            required_modalities: modalities.clone(),
+            requires_tools: uses_tools,
+            ..InferenceRequirements::default()
+        },
+        desired_reasoning: None,
+        created_at: now,
+    };
+    let demand = oath_core::context::ContextDemand {
+        id: oath_core::ids::ContextDemandId::generate(),
+        session_id,
+        turn_id: None,
+        agent_id: None,
+        task_id: None,
+        mandatory_semantic_roles: Vec::new(),
+        estimated_mandatory_tokens: 4_000,
+        estimated_desired_tokens: 16_000,
+        expected_output_tokens: 1_000,
+        minimum_output_capacity: Some(1_000),
+        modality_requirements: modalities,
+        tool_requirements: if uses_tools {
+            vec!["exec".to_owned()]
+        } else {
+            Vec::new()
+        },
+        structured_output_required: false,
+        local_deployment_required: false,
+        stable_prefix_fingerprint: None,
+        cache_affinity_hint: None,
+        created_at: now,
+    };
+    (intent, demand)
 }
 
 /// The digest of what a registry holds, as recorded, and the preferences it
@@ -1933,4 +2110,79 @@ pub(crate) fn record_health(
     }
     writer.commit(builder.build(), Vec::new())?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::layers::{Layers, Texts};
+
+    /// Gives no key, and is asked for none: nothing is sent.
+    #[derive(Debug)]
+    struct Nobody;
+
+    impl CredentialResolver for Nobody {
+        fn resolve(
+            &self,
+            _name: &str,
+            _sources: &[oath_core::inference::CredentialSource],
+        ) -> Result<oath_core::secret::Secret, oath_inference::credential::CredentialError>
+        {
+            panic!("a key was asked for")
+        }
+    }
+
+    // Who does which work is the router's own answer over files as they would be, with nothing
+    // left behind of having asked.
+    #[test]
+    fn who_does_which_work_is_the_routers_answer_and_leaves_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = RuntimeConfig::new(dir.path().join("w"), ModelSource::Configured)
+            .with_state_dir(dir.path());
+        let model = |name: &str, quality: u32| {
+            format!(
+                "[models.{name}]\nfamily = \"{name}\"\nversion = \"1\"\ncontext_limit = 128000\n\
+                 output_limit = 8192\ntools = true\n\
+                 quality = {{ AGENT_FOREGROUND = {quality} }}\n\
+                 [deployments.{name}]\nprovider = \"openai_compatible\"\nmodel = \"{name}\"\n\
+                 provider_model = \"{name}\"\nendpoint = \"http://127.0.0.1:1/v1\"\n"
+            )
+        };
+        let files = |home: u32, more: &str| Layers {
+            person: Texts {
+                models: Some(format!(
+                    "schema_version = 1\n{}{}{more}",
+                    model("work", 60),
+                    model("home", home)
+                )),
+                ..Texts::default()
+            },
+            ..Layers::default()
+        };
+        let resolver: Arc<dyn CredentialResolver> = Arc::new(Nobody);
+        let permits = RoutingPermissions::SILENCE;
+        let of = |layers: &Layers, work: WorkloadClass| {
+            who_does_what(layers, &config, &resolver, permits)
+                .unwrap()
+                .into_iter()
+                .find(|(one, _)| *one == work)
+                .map(|(_, name)| name)
+        };
+        let turn = WorkloadClass::AgentForeground;
+        assert_eq!(of(&files(20, ""), turn).as_deref(), Some("work"));
+        assert_eq!(of(&files(90, ""), turn).as_deref(), Some("home"));
+        // Memory is curated by whoever is named to, and by nobody else.
+        let curating = "workloads = [\"MEMORY_EXTRACTION\"]\n";
+        assert_eq!(of(&files(20, ""), WorkloadClass::MemoryExtraction), None);
+        assert_eq!(
+            of(&files(90, curating), WorkloadClass::MemoryExtraction).as_deref(),
+            Some("home")
+        );
+        assert_eq!(of(&files(90, curating), turn).as_deref(), Some("work"));
+        assert!(who_does_what(&files(90, "nonsense = 1\n"), &config, &resolver, permits).is_err());
+        // Where policy lets it go nowhere, nobody does it.
+        let nobody = who_does_what(&files(90, ""), &config, &resolver, RoutingPermissions::NONE);
+        assert_eq!(nobody, Ok(Vec::new()));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
 }

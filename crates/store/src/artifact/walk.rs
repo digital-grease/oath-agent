@@ -161,6 +161,9 @@ pub const KEYED: &[(&str, &str)] = &[
     // `workspace.restore.started` name (migration 0044).
     ("restore_journals", "plan_artifact_id"),
     ("runtime_checkpoints", "task_state_artifact"),
+    ("setting_proposals", "change_ref"),
+    ("setting_proposals", "undo_ref"),
+    ("setting_proposals", "begun_ref"),
     ("task_state", "deliverable_ref"),
     ("working_memory", "content_artifact_id"),
     ("workspace_changeset_tests", "artifact_id"),
@@ -304,6 +307,7 @@ pub const NAMES_NO_ARTIFACT: &[(&str, &str, &str)] = &[
     ("plugin_instances", "identity", "a plugin's identity"),
     ("plugin_instances", "interfaces", "interface names"),
     ("policy_rules", "resource_match", "a rule's match"),
+    ("setting_proposals", "keys", "settings' keys"),
     ("processes", "command", "argv"),
     (
         "program_tasks",

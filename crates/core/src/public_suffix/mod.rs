@@ -114,6 +114,14 @@ fn labels(name: &str, rule: bool) -> Option<Vec<String>> {
         .collect()
 }
 
+/// `name` as it is looked up, in ASCII alone, and whether it was written otherwise: a letter of
+/// another alphabet that looks like one of these is told from it, `g\u{430}te.example` being
+/// `xn--gte-6cd.example`. `None` for what is no name.
+#[must_use]
+pub fn in_ascii(name: &str) -> Option<(String, bool)> {
+    Some((labels(name, false)?.join("."), !name.is_ascii()))
+}
+
 /// The list's rules, as a tree of labels from the right: `co.uk` is the
 /// node `uk` → `co`, marked a rule; `*.ck` the node `ck` → `*`; `!www.ck`
 /// the node `ck` → `www`, marked an exception.
@@ -397,5 +405,19 @@ mod tests {
             ),
             "the file keeps its licence header"
         );
+    }
+
+    #[test]
+    fn a_name_is_said_in_ascii_and_whether_it_was_written_so() {
+        let said = |name: &str| in_ascii(name);
+        assert_eq!(
+            said("Example.COM."),
+            Some(("example.com".to_owned(), false))
+        );
+        assert_eq!(
+            said("g\u{430}te.example"),
+            Some(("xn--gte-6cd.example".to_owned(), true))
+        );
+        assert_eq!(said("a..b"), None);
     }
 }

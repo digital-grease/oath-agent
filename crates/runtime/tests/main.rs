@@ -118,6 +118,7 @@ mod session_fork;
 mod session_lifecycle_acceptance;
 mod session_pause_archive;
 mod session_waits;
+mod setting_proposals;
 mod shared_loopback;
 mod skill_invocations;
 mod skills_and_mcp_acceptance;

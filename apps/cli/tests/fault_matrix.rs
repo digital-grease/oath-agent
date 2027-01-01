@@ -7604,6 +7604,149 @@ fn an_exchange_killed_before_it_was_written_keeps_nothing_and_the_next_token_ser
     );
 }
 
+// ── A change of a person's settings ──────────────────
+
+/// What a person's two files say, and how the proposal over both is kept.
+fn settings_and_proposal(lab: &Lab) -> (String, String, oath_core::setting::SettingProposal) {
+    let config = lab.dir.path().join("config/oath");
+    let says = |name: &str| std::fs::read_to_string(config.join(name)).unwrap_or_default();
+    let db = lab.db();
+    let kept = oath_store::repository::setting_proposal::numbered(&db.reader().unwrap(), 1)
+        .unwrap()
+        .unwrap();
+    (says("models.toml"), says("config.toml"), kept)
+}
+
+/// A change over two of a person's files, proposed and said yes to, its host killed at `point`.
+fn a_change_of_settings_killed_at(point: &str) -> Lab {
+    let lab = Lab::new();
+    let script = lab.script(&[]);
+    let models = format!(
+        "schema_version = 1\n[models.plain]\nfamily = \"scripted\"\nversion = \"1\"\n\
+         context_limit = 128000\noutput_limit = 8192\ntools = true\n\
+         [deployments.here]\nmodel = \"plain\"\nprovider = \"scripted\"\n\
+         script = \"{script}\"\n"
+    );
+    std::fs::write(lab.dir.path().join("config/oath/models.toml"), models).unwrap();
+    lab.allow.borrow_mut().push("settings.read");
+    let session = lab.session();
+    let change = json!({ "propose": { "changes": [
+        { "key": "deployment.slots", "of": "here", "to": 2 },
+        { "key": "shell.mouse", "to": false }
+    ] } });
+    lab.prompt(session, &[call("oath", change), answer("asked")], None);
+    let (mut daemon, said) = lab.daemon_at(&[], Some(point));
+    let socket = oath_store::paths::socket_path(&lab.dir.path().join("run/oath"));
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let endpoint = oath_protocol::transport::Endpoint::UnixSocket(socket);
+    runtime.block_on(async {
+        use oath_protocol::command::{
+            Request, Response, SettingAnswer, SettingAnswerParams, SettingProposalsParams,
+        };
+        let (client, _events) =
+            oath_protocol::client::Client::connect(&endpoint, "a client", Vec::new())
+                .await
+                .unwrap();
+        let asked = SettingProposalsParams {
+            proposal: Some(1),
+            ..SettingProposalsParams::default()
+        };
+        let Ok(Response::SettingProposals(found)) =
+            client.call(Request::SettingProposals(asked)).await
+        else {
+            panic!("it is shown");
+        };
+        let shown = found.shown.unwrap();
+        // The daemon ends before it answers.
+        let answered = client
+            .call(Request::SettingAnswer(SettingAnswerParams {
+                proposal: 1,
+                answer: SettingAnswer::Yes,
+                shown: Some(shown.digest),
+            }))
+            .await;
+        assert!(answered.is_err(), "{answered:?}");
+    });
+    daemon.ended_at(point, &said);
+    lab
+}
+
+// A yes to a change over two files is recorded before the first is written. Killed there, nothing is
+// written and the proposal waits as it did.
+#[test]
+fn a_change_of_settings_killed_before_a_file_is_written_waits_as_it_did() {
+    let lab = a_change_of_settings_killed_at("settings.begun");
+    lab.start_a_host();
+    let (models, config, kept) = settings_and_proposal(&lab);
+    assert!(
+        !models.contains("slots") && !config.contains("mouse"),
+        "{models}{config}"
+    );
+    assert_eq!(
+        kept.status,
+        oath_core::setting::SettingProposalStatus::Waiting
+    );
+    assert_eq!(kept.begun_ref, None);
+    let stopped = |event: &EventEnvelope| event.event_type.as_str() == "setting.stopped";
+    assert_eq!(
+        lab.events().iter().filter(|event| stopped(event)).count(),
+        1
+    );
+}
+
+// Killed between the two, or once both are written, the next start finishes what its person said
+// yes to and records it, with what undoes it.
+#[test]
+fn a_change_of_settings_killed_between_two_files_is_finished_at_the_next_start() {
+    for point in ["settings.between_files", "settings.written"] {
+        let lab = a_change_of_settings_killed_at(point);
+        let (models, config, _) = settings_and_proposal(&lab);
+        assert!(models.contains("slots = 2"), "{models}");
+        assert_eq!(config.contains("mouse"), point == "settings.written");
+        lab.start_a_host();
+        let (models, config, kept) = settings_and_proposal(&lab);
+        assert!(
+            models.contains("slots = 2") && config.contains("mouse = false"),
+            "{config}"
+        );
+        assert_eq!(
+            kept.status,
+            oath_core::setting::SettingProposalStatus::Applied
+        );
+        assert!(kept.begun_ref.is_none() && kept.undo_ref.is_some());
+        let applied = lab
+            .events()
+            .into_iter()
+            .find_map(|event| match event.payload {
+                DomainEvent::SettingApplied(applied) => Some(applied),
+                _ => None,
+            });
+        assert_eq!(applied.unwrap().files.len(), 2);
+        // And no later start does anything more.
+        let before = lab.events().len();
+        lab.start_a_host();
+        assert_eq!(lab.events().len(), before);
+    }
+}
+
+// Where its person has made one of the values another since, what was written is put back, theirs is
+// left, and the proposal waits for an answer to what it would do now.
+#[test]
+fn a_change_of_settings_half_written_is_put_back_where_its_person_wrote_since() {
+    let lab = a_change_of_settings_killed_at("settings.between_files");
+    let theirs = "schema_version = 1\n[shell]\nmouse = true # mine\n";
+    std::fs::write(lab.dir.path().join("config/oath/config.toml"), theirs).unwrap();
+    lab.start_a_host();
+    let (models, config, kept) = settings_and_proposal(&lab);
+    assert!(!models.contains("slots"), "{models}");
+    assert_eq!(config, theirs);
+    assert_eq!(
+        kept.status,
+        oath_core::setting::SettingProposalStatus::Waiting
+    );
+    assert_eq!(kept.begun_ref, None);
+}
+
 /// The points a test arms with the action `call` alone and no row drives,
 /// each with the test that does: `restore_point.file_read`, which counts the
 /// files a restore point's scan reads ("no row"), counted by `handle_races`'s

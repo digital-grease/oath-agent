@@ -313,6 +313,21 @@
           "const": "config.reload"
         },
         {
+          "description": "The changes of their settings that a person's agents proposed, and, of\none, what it or its undoing would do over their files as they are.",
+          "type": "string",
+          "const": "setting.proposals"
+        },
+        {
+          "description": "A person's answer to one: applied, let go of, or undone.",
+          "type": "string",
+          "const": "setting.answer"
+        },
+        {
+          "description": "Ask each deployment an applied proposal is of something, to see that it\nanswers.",
+          "type": "string",
+          "const": "setting.check"
+        },
+        {
           "description": "Explain why a policy decision came out the way it did.",
           "type": "string",
           "const": "policy.explain"

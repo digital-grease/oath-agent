@@ -1047,6 +1047,9 @@ fn artifact_candidates(tx: &Connection, plan: &Plan) -> StoreResult<BTreeSet<Str
             "SELECT task_state_artifact FROM runtime_checkpoints",
             "session_id",
         ),
+        ("SELECT change_ref FROM setting_proposals", "session_id"),
+        ("SELECT undo_ref FROM setting_proposals", "session_id"),
+        ("SELECT begun_ref FROM setting_proposals", "session_id"),
         (
             "SELECT kernel_snapshot_artifact FROM runtime_checkpoints",
             "session_id",
@@ -1171,6 +1174,7 @@ fn remove_records(tx: &Connection, plan: &Plan, removed: &mut DeletedRecords) ->
     by_session("DELETE FROM episode_details WHERE session_id = ?1")?;
 
     removed.person_questions = by_session("DELETE FROM person_questions WHERE session_id = ?1")?;
+    removed.setting_proposals = by_session("DELETE FROM setting_proposals WHERE session_id = ?1")?;
     removed.runtime_checkpoints =
         by_session("DELETE FROM runtime_checkpoints WHERE session_id = ?1")?;
     removed.context_checkpoints =

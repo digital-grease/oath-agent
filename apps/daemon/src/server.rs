@@ -843,6 +843,9 @@ impl Daemon {
         drop(watch);
         drop(guard);
         self.configured(latest);
+        if let Err(error) = self.runtime.let_go_of_made() {
+            tracing::warn!(%error, "the changes proposed to its person were not looked at again");
+        }
         self.tell_configuration(changed, still, "the daemon goes by them from now on", true);
         Ok(result)
     }
@@ -1911,6 +1914,45 @@ impl Daemon {
                             DaemonError::Configuration(format!("reading the configuration: {e}"))
                         })??;
                 Ok((Response::ConfigReload(result), None))
+            }
+
+            // What a person's agents proposed of their settings: a read, and of one,
+            // what it would do over their files as they are now.
+            Request::SettingProposals(params) => {
+                let by = identified(connection.principal)?;
+                let asking = Arc::clone(self);
+                let result = tokio::task::spawn_blocking(move || {
+                    crate::proposals::asked(asking.runtime.as_ref(), by, &params)
+                })
+                .await
+                .map_err(|e| DaemonError::Configuration(format!("reading a proposal: {e}")))??;
+                Ok((Response::SettingProposals(result), None))
+            }
+
+            // Its person's answer, and nobody else's: no rule, grant or session gives
+            // one, and an agent's process reaches no client's socket.
+            Request::SettingAnswer(params) => {
+                let by = identified(connection.principal)?;
+                let asking = Arc::clone(self);
+                let via = connection.client_name();
+                let result = tokio::task::spawn_blocking(move || {
+                    let answered =
+                        crate::proposals::answered(asking.runtime.as_ref(), by, &params, via);
+                    // The files say something else by now, and the host goes by
+                    // it: no change its clients are to be told waits.
+                    asking.look_again();
+                    answered
+                })
+                .await
+                .map_err(|e| DaemonError::Configuration(format!("answering a proposal: {e}")))??;
+                Ok((Response::SettingAnswer(result), None))
+            }
+
+            // At its person's word: it sends a few short requests, which may cost them.
+            Request::SettingCheck(params) => {
+                let by = identified(connection.principal)?;
+                let result = crate::proposals::checked(self.runtime.as_ref(), by, &params).await?;
+                Ok((Response::SettingCheck(result), None))
             }
 
             Request::ModelList(oath_protocol::command::ModelListParams {}) => {

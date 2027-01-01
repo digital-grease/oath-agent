@@ -1119,21 +1119,31 @@ fn read_eval_file(
     path: &Path,
     layer: oath_core::config_error::ConfigLayer,
 ) -> Result<EvalFile, oath_core::config_error::ConfigError> {
-    use oath_core::config_error::{ConfigError, ConfigErrorKind, ConfigFault, KeyPath};
+    use oath_core::config_error::{ConfigError, ConfigErrorKind};
     let text = std::fs::read_to_string(path).map_err(|e| {
         ConfigError::of_file(path, Some(layer), ConfigErrorKind::Syntax, e.to_string())
     })?;
-    let placed = |fault| ConfigError::in_file(path, Some(layer), &text, fault);
-    let file =
-        toml::from_str::<EvalFile>(&text).map_err(|e| placed(ConfigFault::from_toml(&text, &e)))?;
+    parse_eval_text(&text).map_err(|fault| ConfigError::in_file(path, Some(layer), &text, fault))
+}
+
+fn parse_eval_text(text: &str) -> Result<EvalFile, oath_core::config_error::ConfigFault> {
+    use oath_core::config_error::{ConfigErrorKind, ConfigFault, KeyPath};
+    let file = toml::from_str::<EvalFile>(text).map_err(|e| ConfigFault::from_toml(text, &e))?;
     if file.schema_version != 1 {
-        return Err(placed(ConfigFault::new(
+        return Err(ConfigFault::new(
             ConfigErrorKind::Version,
             KeyPath::of(&["schema_version"]),
             "is not 1, the version this build reads",
-        )));
+        ));
     }
     Ok(file)
+}
+
+/// Whether `text` reads as an `eval.toml`, or why not.
+pub(crate) fn check_eval_text(text: &str) -> Result<(), String> {
+    parse_eval_text(text)
+        .map(|_| ())
+        .map_err(|fault| fault.to_string())
 }
 
 /// Whether the `eval.toml` at `path`, of `layer`, reads, and if not, why,
