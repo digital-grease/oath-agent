@@ -61,6 +61,36 @@ count = 6
 reason = "a command-line enum parsed once per process; its size costs nothing worth a box"
 
 [[exception]]
+file = "apps/cli/src/namespaces.rs"
+marker = "#[allow(unsafe_code)]"
+count = 2
+reason = "the kernel's request for a namespace's owner has no safe call: one declares it, and one makes it"
+
+[[exception]]
+file = "apps/cli/src/namespaces.rs"
+marker = "unsafe impl Ioctl for OwningUserNamespace {"
+count = 1
+reason = "declares the kernel's own request, which takes no argument and answers with a descriptor or an error, as its page has it"
+
+[[exception]]
+file = "apps/cli/src/namespaces.rs"
+marker = "unsafe fn output_from_ptr("
+count = 1
+reason = "the trait's own signature; it is reached only where the request succeeded"
+
+[[exception]]
+file = "apps/cli/src/namespaces.rs"
+marker = "Ok(unsafe { OwnedFd::from_raw_fd(out) })"
+count = 1
+reason = "the kernel answers with a new descriptor that is this process's own, and nothing else holds it"
+
+[[exception]]
+file = "apps/cli/src/namespaces.rs"
+marker = "let owner = unsafe { rustix::ioctl::ioctl(mounts, OwningUserNamespace) };"
+count = 1
+reason = "the request is made of a borrowed descriptor that is open for as long as the call; what is no namespace's answers with an error"
+
+[[exception]]
 file = "apps/cli/tests/scratch.rs"
 marker = "#![allow(dead_code, reason = \"each test binary uses a different part of this module\")]"
 count = 1
@@ -73,6 +103,12 @@ count = 1
 reason = "each test file uses a different part of this module"
 
 [[exception]]
+file = "apps/cli/tests/watching_page.rs"
+marker = "#[allow(clippy::print_stderr)]"
+count = 1
+reason = "a test passed over where no browser is installed says why, which the runner shows with its output; where one is asked for, it fails instead"
+
+[[exception]]
 file = "apps/daemon/tests/common/mod.rs"
 marker = "#![allow(dead_code, unreachable_pub, reason = \"each test binary uses a different part of this module\")]"
 count = 1
@@ -83,6 +119,42 @@ file = "apps/daemon/tests/common/mod.rs"
 marker = "#[allow(dead_code)]"
 count = 3
 reason = "a test helper not every test that includes its module uses"
+
+[[exception]]
+file = "crates/browser/src/reading.rs"
+marker = "#[allow(clippy::cast_precision_loss)]"
+count = 2
+reason = "a count of a name's words, for a score that is only compared"
+
+[[exception]]
+file = "crates/browser/src/seen.rs"
+marker = "#[allow(clippy::cast_possible_truncation)]"
+count = 1
+reason = "a colour's part, from 0 to 255, rounded to a whole number; a cast holds one past that at the bound"
+
+[[exception]]
+file = "crates/browser/src/state.rs"
+marker = "#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]"
+count = 1
+reason = "the browser says how many bytes came as a float; one below nothing or past the largest is held at the bound"
+
+[[exception]]
+file = "crates/browser/src/told.rs"
+marker = "#[allow(clippy::cast_precision_loss)]"
+count = 1
+reason = "a size in bytes shown in megabytes to one place"
+
+[[exception]]
+file = "crates/browser/src/work.rs"
+marker = "#[allow(clippy::cast_possible_truncation)]"
+count = 1
+reason = "a place on a page in whole pixels, which the browser's call takes; one past the largest is held at the bound"
+
+[[exception]]
+file = "crates/browser/src/work.rs"
+marker = "#[allow(clippy::float_cmp)]"
+count = 1
+reason = "a scale is exactly 1 where nothing set another, and it is only asked whether one was"
 
 [[exception]]
 file = "crates/core/src/capability.rs"
@@ -235,6 +307,12 @@ count = 5
 reason = "the field's C type is narrower on some targets than on this one (a device, inode or link count, an `unsigned long`), so the conversion does nothing only here"
 
 [[exception]]
+file = "crates/execution/src/sandbox/bubblewrap.rs"
+marker = "#[allow(clippy::too_many_arguments)]"
+count = 1
+reason = "each argument is a separate input the function needs; a struct built only to carry them into this one call would be a type with no meaning of its own"
+
+[[exception]]
 file = "crates/execution/src/sandbox/cgroup.rs"
 marker = "#[allow(clippy::useless_conversion)]"
 count = 1
@@ -245,6 +323,12 @@ file = "crates/execution/src/sandbox/cgroup.rs"
 marker = "#[ignore = \"run by a_daemon_run_as_a_delegated_user_service_keeps_its_sandboxes_in_its_service\"]"
 count = 1
 reason = "run by a_daemon_run_as_a_delegated_user_service_keeps_its_sandboxes_in_its_service"
+
+[[exception]]
+file = "crates/execution/src/sandbox/covers.rs"
+marker = "#[allow(clippy::useless_conversion)]"
+count = 2
+reason = "a file's numbers have other widths on other systems, where the conversion does something"
 
 [[exception]]
 file = "crates/execution/src/sandbox/filter_probe.rs"
@@ -267,8 +351,14 @@ reason = "run by a_host_killed_while_its_sandbox_is_built_leaves_nothing_once_th
 [[exception]]
 file = "crates/execution/src/supervisor.rs"
 marker = "#[allow(clippy::too_many_arguments)]"
-count = 2
+count = 3
 reason = "each argument is a separate input the function needs; a struct built only to carry them into this one call would be a type with no meaning of its own"
+
+[[exception]]
+file = "crates/execution/tests/browsers.rs"
+marker = "#[allow(clippy::print_stderr)]"
+count = 1
+reason = "a test passed over where no browser is installed says why, which the runner shows with its output; where one is asked for, it fails instead"
 
 [[exception]]
 file = "crates/execution/tests/common/mod.rs"
@@ -433,10 +523,16 @@ count = 2
 reason = "one sequence of steps read in order; split up, its parts would hand state to each other with no meaning of their own"
 
 [[exception]]
-file = "crates/runtime/src/curator.rs"
+file = "crates/runtime/src/asking.rs"
 marker = "#[allow(clippy::too_many_arguments)]"
 count = 1
 reason = "each argument is a separate input the function needs; a struct built only to carry them into this one call would be a type with no meaning of its own"
+
+[[exception]]
+file = "crates/runtime/src/browsers/signing_in.rs"
+marker = "#[allow(clippy::print_stderr)]"
+count = 1
+reason = "a test passed over where no browser is installed says why, which the runner shows with its output; where one is asked for, it fails instead"
 
 [[exception]]
 file = "crates/runtime/src/extensions.rs"
@@ -449,6 +545,18 @@ file = "crates/runtime/src/grants.rs"
 marker = "#[allow(clippy::too_many_arguments)]"
 count = 2
 reason = "each argument is a separate input the function needs; a struct built only to carry them into this one call would be a type with no meaning of its own"
+
+[[exception]]
+file = "crates/runtime/src/guide.rs"
+marker = "#[allow(clippy::cast_precision_loss)] // A paragraph's words."
+count = 1
+reason = "a count or a size far below what a float holds exactly, for a score that is only compared"
+
+[[exception]]
+file = "crates/runtime/src/guide.rs"
+marker = "#[allow(clippy::cast_precision_loss)] // Some hundreds of passages."
+count = 1
+reason = "a count or a size far below what a float holds exactly, for a score that is only compared"
 
 [[exception]]
 file = "crates/runtime/src/instructions.rs"
@@ -471,6 +579,12 @@ reason = "one sequence of steps read in order; split up, its parts would hand st
 [[exception]]
 file = "crates/runtime/src/policy_files.rs"
 marker = "#[allow(clippy::too_many_arguments)]"
+count = 1
+reason = "each argument is a separate input the function needs; a struct built only to carry them into this one call would be a type with no meaning of its own"
+
+[[exception]]
+file = "crates/runtime/src/policy_files.rs"
+marker = "#[allow(clippy::too_many_arguments)] // The store's three, the root's and the files'."
 count = 1
 reason = "each argument is a separate input the function needs; a struct built only to carry them into this one call would be a type with no meaning of its own"
 
@@ -517,6 +631,18 @@ count = 2
 reason = "each argument is a separate input the function needs; a struct built only to carry them into this one call would be a type with no meaning of its own"
 
 [[exception]]
+file = "crates/runtime/src/settings.rs"
+marker = "#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]"
+count = 1
+reason = "dollars in millionths, refused above where not more than none and up to a million, so that the whole number holds them"
+
+[[exception]]
+file = "crates/runtime/src/settings.rs"
+marker = "#[allow(clippy::cast_precision_loss)]"
+count = 2
+reason = "dollars of at most a million, in whole or in millionths, which a float holds exactly enough to be read and shown"
+
+[[exception]]
 file = "crates/runtime/src/skills.rs"
 marker = "#[allow(clippy::too_many_arguments)]"
 count = 1
@@ -525,8 +651,26 @@ reason = "each argument is a separate input the function needs; a struct built o
 [[exception]]
 file = "crates/runtime/src/turn.rs"
 marker = "#[allow(clippy::too_many_arguments)]"
-count = 13
+count = 19
 reason = "each argument is a separate input the function needs; a struct built only to carry them into this one call would be a type with no meaning of its own"
+
+[[exception]]
+file = "crates/runtime/src/turn/calling.rs"
+marker = "#[expect(clippy::too_many_arguments, reason = \"a turn's every step is told whose turn it is and where it stands\")]"
+count = 1
+reason = "a turn's every step is told whose turn it is and where it stands; a struct built only to carry them into one call would be a type with no meaning of its own"
+
+[[exception]]
+file = "crates/runtime/src/turn/commands.rs"
+marker = "#[allow(clippy::too_many_arguments)]"
+count = 2
+reason = "a turn's every step is told whose turn it is and where it stands; a struct built only to carry them into one call would be a type with no meaning of its own"
+
+[[exception]]
+file = "crates/runtime/src/turn/going_on.rs"
+marker = "#[expect(clippy::too_many_arguments, reason = \"a turn's every step is told whose turn it is and where it stands\")]"
+count = 1
+reason = "a turn's every step is told whose turn it is and where it stands; a struct built only to carry them into one call would be a type with no meaning of its own"
 
 [[exception]]
 file = "crates/runtime/src/turn/python_result.rs"
@@ -535,10 +679,28 @@ count = 1
 reason = "each argument is a separate input the function needs; a struct built only to carry them into this one call would be a type with no meaning of its own"
 
 [[exception]]
+file = "crates/runtime/src/whose.rs"
+marker = "#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]"
+count = 1
+reason = "how much larger a size may grow, held at none from below, in whole bytes"
+
+[[exception]]
+file = "crates/runtime/src/whose.rs"
+marker = "#[allow(clippy::cast_precision_loss)] // A size or a count, compared and never kept."
+count = 1
+reason = "a count or a size far below what a float holds exactly, compared and never kept"
+
+[[exception]]
 file = "crates/runtime/tests/agent_inspection.rs"
 marker = "#![allow(dead_code)]"
 count = 1
 reason = "a test support module compiled into several test binaries, each using part of it"
+
+[[exception]]
+file = "crates/runtime/tests/browsers.rs"
+marker = "#[allow(clippy::print_stderr)]"
+count = 1
+reason = "a test passed over where no browser is installed says why, which the runner shows with its output; where one is asked for, it fails instead"
 
 [[exception]]
 file = "crates/runtime/tests/child_agents_acceptance.rs"
@@ -565,10 +727,22 @@ count = 1
 reason = "calls the live Anthropic API; run by hand with a key and a model"
 
 [[exception]]
+file = "crates/runtime/tests/one_connection.rs"
+marker = "#[allow(dead_code)]"
+count = 1
+reason = "a stand-in shared by two crates' tests, of which each uses a part"
+
+[[exception]]
 file = "crates/runtime/tests/plan_deployments.rs"
 marker = "#[ignore = \"uses a person's ChatGPT plan; run by hand after `oath model login`\"]"
 count = 1
 reason = "uses a person's ChatGPT plan; run by hand after `oath model login`"
+
+[[exception]]
+file = "crates/runtime/tests/program_calls.rs"
+marker = "#[allow(clippy::print_stderr)]"
+count = 1
+reason = "a test passed over where no browser is installed says why, which the runner shows with its output; where one is asked for, it fails instead"
 
 [[exception]]
 file = "crates/runtime/tests/sandbox_completion_acceptance.rs"
@@ -593,6 +767,12 @@ file = "crates/runtime/tests/write_isolated_children.rs"
 marker = "#[allow(clippy::permissions_set_readonly_false)]"
 count = 1
 reason = "a test makes a stored blob writable to tamper with it, as an attacker on the same machine could"
+
+[[exception]]
+file = "crates/runtime/tests/write_isolated_children.rs"
+marker = "#[allow(clippy::print_stderr)]"
+count = 1
+reason = "a test passed over where no browser is installed says why, which the runner shows with its output; where one is asked for, it fails instead"
 
 [[exception]]
 file = "crates/store/src/doctor.rs"

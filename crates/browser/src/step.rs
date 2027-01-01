@@ -605,8 +605,7 @@ struct Written {
 struct Pointed {
     /// `ref` or `coordinate`, which what is beside it says already.
     #[serde(rename = "type")]
-    #[allow(dead_code)]
-    kind: Option<String>,
+    _kind: Option<String>,
     #[serde(rename = "ref")]
     reference: Option<String>,
     element: Option<String>,

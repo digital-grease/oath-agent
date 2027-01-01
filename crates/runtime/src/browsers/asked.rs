@@ -332,7 +332,6 @@ pub(crate) struct Going {
 pub(crate) struct Doing {
     step: Value,
     /// The page it is done on, for whoever reads what was asked for.
-    #[allow(dead_code)]
     at: String,
 }
 

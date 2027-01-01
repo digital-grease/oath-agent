@@ -5,7 +5,6 @@
 use std::collections::HashMap;
 
 use serde::Deserialize;
-use serde::de::IgnoredAny;
 use serde_json::Value;
 
 use crate::seen::{cut, tidy};
@@ -239,9 +238,6 @@ fn asked(events: &[&Happened], start: f64, seconds: &impl Fn(f64) -> String) -> 
 struct Heap {
     snapshot: Snapshot,
     nodes: Vec<u64>,
-    #[allow(dead_code)]
-    #[serde(default)]
-    edges: IgnoredAny,
     strings: Vec<String>,
 }
 
