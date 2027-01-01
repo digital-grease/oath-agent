@@ -27,6 +27,19 @@ deployment with no key was given.
 files before it beside it, `daemon.log.1` the newest. `oath daemon log` prints its end, and `oath daemon log
 --follow` follows it. No key or token is ever written to it.
 
+## Delete a session
+
+`oath session delete <session>` says what it would remove, and with `--yes`
+removes it for good: the session's history, its records, its kernels' saves and
+what an evaluation copied of it. A file only it refers to goes with it, and so
+does a memory that rested on it alone; one that rested on others too keeps what
+they gave. Your folder, and what was published to it, is never touched. It is
+refused while the session's turn runs or waits, while a process of its runs, and
+while a session forked from it is there.
+
+`oath session archive <session>` ends what it holds and leaves it out of `oath
+session list`, and keeps everything: `oath session unarchive` brings it back.
+
 ## Backup and restore
 
 ```sh

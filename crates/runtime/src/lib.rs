@@ -557,6 +557,7 @@ pub mod gateway;
 pub mod given;
 pub mod grant_sweep;
 pub mod grants;
+pub mod guide;
 pub mod handed;
 pub mod harness;
 mod hearing;

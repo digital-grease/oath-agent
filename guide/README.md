@@ -32,6 +32,11 @@ How to install oath, set it up and use it day to day.
    standard input.
 16. [Troubleshooting](troubleshooting.md): where every file lives, what
    doctor finds and what each provider failure means.
+17. [Common questions](questions.md): short answers, in the words people ask
+   in.
+
+An installed oath has all of it: `oath guide` lists the pages, and `oath guide
+--find <words>` says where something is said.
 
 Commented copies of every configuration file are in
 [`examples/`](../examples/README.md).

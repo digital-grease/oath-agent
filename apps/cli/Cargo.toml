@@ -46,7 +46,7 @@ oath-tui = { workspace = true }
 
 async-trait = { workspace = true }
 clap = { workspace = true }
-# The terminal's echo, turned off while a key is typed.
+# The terminal's echo, turned off while a key is typed, and its size.
 rustix = { workspace = true, features = ["termios"] }
 serde = { workspace = true }
 serde_json = { workspace = true }

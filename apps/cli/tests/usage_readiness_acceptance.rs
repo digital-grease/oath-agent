@@ -943,6 +943,7 @@ fn the_guide_covers_each_subject_every_machine_finding_and_every_provider_class(
         "data.md",
         "headless.md",
         "troubleshooting.md",
+        "questions.md",
     ] {
         assert!(guide.join(page).is_file(), "guide/{page}");
         assert!(

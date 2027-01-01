@@ -204,7 +204,9 @@ leaves the screen and suspends the client; `fg` brings it back.
 
 `:undo` shows the plan of putting the folder back as it was before the
 latest turn, or before the one named and every later one, and `:restore`
-carries out the plan the shell printed last; `:redo` plans the reverse.
+carries out the plan the shell printed last; `:redo` plans the reverse. The
+conversation goes back with the folder: you go on in a new session, as it was
+before that turn, and the one undone is archived, for `:redo` to bring back.
 Undo works on the folder alone: the files the session's agents changed
 there, by a patch, a command, Python or a child's published change set,
 from the restore point taken before each turn. A file you changed since

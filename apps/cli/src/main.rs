@@ -145,6 +145,7 @@ mod descriptors;
 mod doctor;
 mod dumps;
 mod eval;
+mod guide;
 mod headless;
 mod held;
 #[cfg(test)]
@@ -334,6 +335,13 @@ impl Default for Command {
 enum Command {
     /// Print build and protocol version information.
     Version,
+
+    /// The guide: how to set oath up and use it, read here with no network.
+    ///
+    /// `oath guide` lists its pages, `oath guide shell` opens one, `oath guide
+    /// shell themes` one part of it, and `oath guide --find <words>` says where
+    /// something is said. A command's own options are in its `--help`.
+    Guide(guide::GuideArgs),
 
     /// What this host is doing for you: its daemon, the harness policy in
     /// effect, mining's last pass and the drafts that wait for you.
@@ -4342,6 +4350,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
         Command::Eval(command) => eval::run(cli, command),
         Command::Profile(command) => profile::run(cli, command),
         Command::Theme(command) => theme::run(command),
+        Command::Guide(args) => guide::run(args),
         Command::Config(command) => configuration::run(cli, command),
         Command::Sandbox(command) => sandbox::run(command),
 
