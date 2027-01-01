@@ -425,6 +425,7 @@ fn samples() -> Vec<DomainEvent> {
             question_id: oath_core::ids::PersonQuestionId::generate(),
             answer: "main".into(),
             answered_by: PrincipalId::generate(),
+            declined: false,
             files: Vec::new(),
         }),
         DomainEvent::PersonQuestionWithdrawn(oath_core::event::PersonQuestionWithdrawn {

@@ -39,8 +39,9 @@ use tokio::sync::{mpsc, oneshot};
 use crate::Connector;
 use crate::giving::Gift;
 use crate::rpc::{Peer, RpcError, code};
-use crate::session::{self, Effect, Prompt, Question, Replay, Session, Step};
+use crate::session::{self, Effect, Looks, Prompt, Question, Replay, Session, Step};
 use crate::translate;
+use crate::waiting::{Answered, PutOff, Said, Shows, Waits};
 use crate::wire::{
     AgentCapabilities, ConfigOption, ConfigOptionsResponse, ConfigValue, ContentBlock,
     Implementation, InitializeRequest, InitializeResponse, ListSessionsRequest,
@@ -93,7 +94,18 @@ pub(crate) struct Reply {
     pub(crate) result: Result<Value, RpcError>,
     /// The session a new, loaded or resumed answer opened, whose notices
     /// and waiting questions are sent once the editor knows it.
-    then: Option<(SessionId, Vec<Notice>)>,
+    then: Option<Opened>,
+}
+
+/// What is told of a session once the editor knows it.
+#[derive(Debug)]
+struct Opened {
+    session_id: SessionId,
+    notices: Vec<Notice>,
+    /// What waits for its person beside what is asked as a permission.
+    waits: Vec<Waits>,
+    /// Its agent's own questions, which its history did not show them.
+    asks: Vec<session::PersonAsk>,
 }
 
 impl Reply {
@@ -108,6 +120,34 @@ impl Reply {
         Self {
             result: Err(error),
             then: None,
+        }
+    }
+}
+
+/// What a person is shown before they are asked.
+struct Shown {
+    /// The tool call it is shown in.
+    id: String,
+    title: String,
+    /// What they are asked of it; none where they are not.
+    asked: Option<Waits>,
+    status: ToolCallStatus,
+    content: Vec<ToolCallContent>,
+}
+
+/// What waits for a session's person, as far as it could be read.
+#[derive(Debug, Default)]
+struct Gathered {
+    waits: Vec<Waits>,
+    /// What begins the keys of those of which it is not known whether they wait.
+    unknown: Vec<&'static str>,
+}
+
+impl From<Vec<Waits>> for Gathered {
+    fn from(waits: Vec<Waits>) -> Self {
+        Self {
+            waits,
+            unknown: Vec::new(),
         }
     }
 }
@@ -196,6 +236,10 @@ struct State {
     client_name: Option<String>,
     /// Whether the editor shows a `notice`.
     notices: bool,
+    /// Whether it shows its person a form.
+    forms: bool,
+    /// What its person put off.
+    put_off: PutOff,
     /// Whether it opens a page for its person where it is asked to.
     opens_pages: bool,
     sessions: HashMap<SessionId, Session>,
@@ -206,11 +250,15 @@ struct State {
 
 impl Adapter {
     pub(crate) fn new(peer: Peer, connector: Arc<dyn Connector>) -> Arc<Self> {
+        let put_off = PutOff::kept_in(connector.put_off());
         Arc::new_cyclic(|me| Self {
             me: Weak::clone(me),
             peer,
             connector,
-            state: std::sync::Mutex::default(),
+            state: std::sync::Mutex::new(State {
+                put_off,
+                ..State::default()
+            }),
             host: tokio::sync::Mutex::new(None),
             watched: std::sync::Mutex::default(),
         })
@@ -374,7 +422,8 @@ impl Adapter {
             });
         }
         // A session opened meanwhile is let go of: the editor was never told of it.
-        if let (true, Some((session_id, _))) = (method == "session/new", reply.then.take()) {
+        if let (true, Some(opened)) = (method == "session/new", reply.then.take()) {
+            let session_id = opened.session_id;
             self.let_go_of_new(session_id).await;
         }
         reply.result = Err(RpcError::cancelled("the request was cancelled"));
@@ -436,7 +485,13 @@ impl Adapter {
     /// After an answer is sent: tell the person what they should know about
     /// the session it opened, and put its waiting questions to the editor.
     pub(crate) async fn follow(self: &Arc<Self>, reply: Reply) {
-        let Some((session_id, notices)) = reply.then else {
+        let Some(Opened {
+            session_id,
+            notices,
+            waits,
+            asks,
+        }) = reply.then
+        else {
             return;
         };
         self.is_known(session_id).await;
@@ -446,6 +501,15 @@ impl Adapter {
         if let Ok(client) = self.host(None).await {
             self.offer_commands(&client, session_id).await;
             self.present_waiting(&client, session_id).await;
+            self.put_to_them(&client, session_id, waits.into(), false)
+                .await;
+            for ask in asks {
+                if self.state().forms {
+                    self.ask_the_question(session_id, ask).await;
+                } else {
+                    self.say(session_id, ask.said()).await;
+                }
+            }
         }
     }
 
@@ -532,10 +596,10 @@ impl Adapter {
             let mut state = self.state();
             state.initialized = true;
             state.client_name = Some(client_name(request.client_info.as_ref()));
-            state.opens_pages = request
-                .client_capabilities
-                .elicitation
-                .is_some_and(|ways| ways.url.is_some_and(|url| !url.is_null()));
+            let ways = request.client_capabilities.elicitation.unwrap_or_default();
+            let has = |way: Option<Value>| way.is_some_and(|way| !way.is_null());
+            state.opens_pages = has(ways.url);
+            state.forms = has(ways.form);
             state.notices = is_newer
                 || request
                     .client_capabilities
@@ -602,14 +666,19 @@ impl Adapter {
         if let Some(session) = self.state().sessions.get_mut(&session_id) {
             session.servers = Some(servers.clone());
         }
-        let mut notices = self.offer(&client, session_id, servers).await;
-        notices.extend(untrusted_notice(&snapshot));
+        let notices = self.offer(&client, session_id, servers).await;
+        let waits = crate::waiting::of_snapshot(&snapshot);
         Ok(Reply {
             result: Ok(to_value(&NewSessionResponse {
                 session_id: session_id.to_string(),
                 config_options: self.config_options(&client, &snapshot).await,
             })),
-            then: Some((session_id, notices)),
+            then: Some(Opened {
+                session_id,
+                notices,
+                waits,
+                asks: Vec::new(),
+            }),
         })
     }
 
@@ -688,18 +757,36 @@ impl Adapter {
                 ),
             });
         }
-        // A task its daemon held for its person says why, and how it is
-        // continued.
-        if let Some(held) = &first.session.held {
-            notices.push(held_notice(session_id, held));
-        }
+        // A task its daemon held for its person is the session's that was opened, whichever it goes on in.
+        let held = first.session.held.clone();
         let snapshot = if load {
             self.attach(&client, session_id, cwd, Some(EventCursor::BEGINNING), true)
                 .await?
         } else {
             followed.map_or(first, |(_, snapshot)| snapshot)
         };
-        notices.extend(untrusted_notice(&snapshot));
+        // A load showed them; a form is shown whichever it was.
+        let asks: Vec<session::PersonAsk> = if gone || (load && !self.state().forms) {
+            Vec::new()
+        } else {
+            (snapshot.pending_questions.iter())
+                .map(|asked| session::PersonAsk {
+                    id: asked.question_id,
+                    question: asked.question.clone(),
+                    choices: asked.choices.clone(),
+                    turn: None,
+                })
+                .collect()
+        };
+        let waits = if gone {
+            Vec::new()
+        } else {
+            let mut waits = Self::what_waits(&client, &snapshot, true).await.waits;
+            if snapshot.session.held.is_none() {
+                waits.extend((held.as_ref()).map(|held| crate::waiting::of_held(session_id, held)));
+            }
+            waits
+        };
         if let Some(servers) = servers {
             if let Some(session) = self.state().sessions.get_mut(&session_id) {
                 session.servers = Some(servers.clone());
@@ -710,7 +797,12 @@ impl Adapter {
             result: Ok(to_value(&ConfigOptionsResponse {
                 config_options: self.config_options(&client, &snapshot).await,
             })),
-            then: Some((session_id, notices)),
+            then: Some(Opened {
+                session_id,
+                notices,
+                waits,
+                asks,
+            }),
         })
     }
 
@@ -728,12 +820,14 @@ impl Adapter {
         let (done, replayed) = oneshot::channel();
         let (held, host) = {
             let mut state = self.state();
+            let forms = state.forms;
             let held = state.sessions.contains_key(&session_id);
             let session = state
                 .sessions
                 .entry(session_id)
                 .or_insert_with(|| Session::new(session_id, cwd.clone()));
             session.cwd = cwd;
+            session.forms = forms;
             if show && cursor == Some(EventCursor::BEGINNING) {
                 // Its replay is shown as it comes, before the load is answered, and holds what was
                 // to be told.
@@ -778,7 +872,6 @@ impl Adapter {
                 session.seed_turn(snapshot.current_turn_id);
                 session.seed(&snapshot.pending_approvals);
                 session.seed_sign_ins(&snapshot.pending_sign_ins);
-                session.seed_instructions(&snapshot.unaccepted_instructions);
             }
         }
         replayed
@@ -1200,6 +1293,13 @@ impl Adapter {
         if let Some(rest) = crate::undo::after(&text, "/proposals") {
             return self.ask_of_proposals(session_id, rest).await;
         }
+        if let Some(rest) = crate::undo::after(&text, "/waiting") {
+            if !rest.trim().is_empty() {
+                return Err(RpcError::invalid_params("/waiting takes nothing after it"));
+            }
+            self.is_known_of(ticket);
+            return self.show_waiting(session_id).await;
+        }
         if let Some(rest) = crate::undo::after(&text, "/browser") {
             if !rest.trim().is_empty() {
                 return Err(RpcError::invalid_params("/browser takes nothing after it"));
@@ -1555,6 +1655,8 @@ impl Adapter {
                 let client = Arc::clone(&client);
                 tokio::spawn(async move {
                     me.present_waiting(&client, session_id).await;
+                    // And what a host that stopped left unknown.
+                    me.looking_again(client, session_id).await;
                 });
             }
         }
@@ -1596,6 +1698,10 @@ impl Adapter {
             self.lost(client).await;
             return;
         }
+        if frame.event == oath_protocol::event_name::PublicEvent::DaemonConfigurationChanged {
+            self.configuration_changed(&frame).await;
+            return;
+        }
         let Some(host) = frame.session_id else {
             return;
         };
@@ -1623,6 +1729,68 @@ impl Adapter {
                 self.apply(client, session_id, effect).await;
             }
         }
+    }
+
+    /// The person's configuration files say something new, or were taken up: said once, in a session the
+    /// editor has open.
+    async fn configuration_changed(&self, frame: &EventFrame) {
+        let Ok(changed) =
+            serde_json::from_value::<oath_protocol::dto::ConfigurationChanged>(frame.data.clone())
+        else {
+            return;
+        };
+        let session = {
+            let state = self.state();
+            let works = state.sessions.values().find(|session| session.works());
+            works
+                .or_else(|| state.sessions.values().next())
+                .map(|session| session.id)
+        };
+        let Some(session_id) = session else { return };
+        let title = if changed.taken {
+            "oath goes by your changed settings from the next turn on".to_owned()
+        } else {
+            format!(
+                "Your settings changed since oath read them: {}",
+                changed.restart
+            )
+        };
+        let notice = Notice {
+            severity: "info",
+            title,
+            description: None,
+        };
+        self.tell(session_id, notice).await;
+    }
+
+    /// Open `address` for the session's person where their editor opens pages, saying `message`: the name
+    /// it is opened under, by which its end is told. Whether they opened it or not, whoever asked goes on.
+    async fn open_a_page(
+        self: &Arc<Self>,
+        session_id: SessionId,
+        address: &str,
+        message: &str,
+    ) -> Option<String> {
+        if !self.state().opens_pages {
+            return None;
+        }
+        let id = oath_core::ids::EventId::generate().to_string();
+        let page = json!({
+            "sessionId": session_id,
+            "mode": "url",
+            "elicitationId": id,
+            "url": address,
+            "message": message,
+        });
+        // Answered as they agree to open it, which says nothing of what they did there.
+        let (_, _answer) = self.peer.request("elicitation/create", page).await;
+        Some(id)
+    }
+
+    /// The page opened under `id` is done with.
+    async fn page_is_over(&self, id: &str) {
+        let over = json!({ "elicitationId": id });
+        self.peer.notify("elicitation/complete", over).await;
     }
 
     async fn apply(self: &Arc<Self>, client: &Arc<Client>, session_id: SessionId, effect: Effect) {
@@ -1730,6 +1898,19 @@ impl Adapter {
             Effect::PresentSignIn(ask) => self.present_sign_in(client, session_id, ask).await,
             Effect::Withdraw(request) => self.withdraw(request).await,
             Effect::Over(prompt, ending) => prompt.ends(ending),
+            Effect::Ask(ask) => Arc::clone(self).asking(session_id, ask).await,
+            Effect::Tell(title) => {
+                let notice = Notice {
+                    severity: "info",
+                    title,
+                    description: None,
+                };
+                self.tell(session_id, notice).await;
+            }
+            Effect::PageOver(id) => self.page_is_over(&id).await,
+            Effect::Look => {
+                tokio::spawn(Arc::clone(self).looking_again(Arc::clone(client), session_id));
+            }
             Effect::Stop(turn) => {
                 let host = self.host_of(session_id);
                 self.stop_on_host(client, host, Some(turn)).await;
@@ -1772,19 +1953,384 @@ impl Adapter {
             .await;
     }
 
+    /// Tell the person what is so: as a notice where the editor shows one, and else in a message.
     async fn tell(&self, session_id: SessionId, notice: Notice) {
         tracing::info!(%session_id, title = %notice.title, description = ?notice.description, "notice");
-        if self.state().notices {
-            self.update(
-                session_id,
-                SessionUpdate::Notice {
-                    severity: notice.severity.to_owned(),
-                    title: notice.title,
-                    description: notice.description,
-                },
-            )
-            .await;
+        let update = if self.state().notices {
+            SessionUpdate::Notice {
+                severity: notice.severity.to_owned(),
+                title: notice.title,
+                description: notice.description,
+            }
+        } else {
+            let more = (notice.description).map_or_else(String::new, |more| format!(". {more}"));
+            SessionUpdate::AgentMessageChunk {
+                content: ContentBlock::text(format!("[{}{more}]", notice.title)),
+                message_id: None,
+            }
+        };
+        self.update(session_id, update).await;
+    }
+
+    /// Put each of `waits` to the session's person that they were not told of and did not put off, and
+    /// where they are the `latest` there are, take back what waits no more.
+    async fn put_to_them(
+        self: &Arc<Self>,
+        client: &Arc<Client>,
+        session_id: SessionId,
+        gathered: Gathered,
+        latest: bool,
+    ) {
+        let Gathered { waits, unknown } = gathered;
+        let (new, over, forms) = {
+            let mut state = self.state();
+            let forms = state.forms;
+            let State {
+                sessions, put_off, ..
+            } = &mut *state;
+            let Some(session) = sessions.get_mut(&session_id) else {
+                return;
+            };
+            let over: Vec<i64> = (session.waits)
+                .extract_if(|key, _| {
+                    latest
+                        && !waits.iter().any(|one| one.key == *key)
+                        && !unknown.iter().any(|of| key.starts_with(of))
+                })
+                .filter_map(|(_, request)| request)
+                .collect();
+            let new: Vec<Waits> = waits
+                .into_iter()
+                .filter(|one| !session.waits.contains_key(&one.key))
+                .filter(|one| !put_off.has(&session.cwd, &one.key))
+                .collect();
+            for one in &new {
+                session.waits.insert(one.key.clone(), None);
+            }
+            (new, over, forms)
+        };
+        for request in over {
+            self.withdraw(request).await;
         }
+        for one in new {
+            let Some(one) = self.show_first(client, session_id, one).await else {
+                continue;
+            };
+            if forms && one.has_answers() {
+                self.ask_by_form(session_id, one).await;
+            } else {
+                self.say(session_id, one.message()).await;
+            }
+        }
+    }
+
+    /// Say `text` as the agent says a thing.
+    async fn say(&self, session_id: SessionId, text: String) {
+        let update = SessionUpdate::AgentMessageChunk {
+            content: ContentBlock::text(text),
+            message_id: None,
+        };
+        self.update(session_id, update).await;
+    }
+
+    /// Put `one` to the session's person as a form, and do what they answer, whenever that is.
+    async fn ask_by_form(self: &Arc<Self>, session_id: SessionId, one: Waits) {
+        let form = one.form(&session_id.to_string());
+        let (request, answer) = self.peer.request("elicitation/create", form).await;
+        let is_still = {
+            let mut state = self.state();
+            (state.sessions.get_mut(&session_id))
+                .and_then(|session| session.waits.get_mut(&one.key))
+                .map(|asked| *asked = Some(request))
+                .is_some()
+        };
+        if !is_still {
+            self.withdraw(request).await;
+            return;
+        }
+        let me = Arc::clone(self);
+        tokio::spawn(async move {
+            let answered = answer.await.ok().and_then(Result::ok);
+            let cwd = {
+                let mut state = me.state();
+                let Some(session) = state.sessions.get_mut(&session_id) else {
+                    return;
+                };
+                let Some(asked) = session.waits.get_mut(&one.key) else {
+                    return;
+                };
+                *asked = None;
+                session.cwd.clone()
+            };
+            match one.said(answered.as_ref()) {
+                Said::Chose(choice) => me.does(session_id, &one.key, &choice).await,
+                Said::NotNow => me.state().put_off.put(&cwd, &one.key),
+                Said::Nothing => {}
+            }
+        });
+    }
+
+    /// Have the host do what its person chose of what waits under `key`, through the connection there is
+    /// now, which may have been made again while they thought about it. What could not be done is
+    /// asked again: at once where the host was not reached, and else as what waits is next looked at.
+    async fn does(
+        self: &Arc<Self>,
+        session_id: SessionId,
+        key: &str,
+        choice: &crate::waiting::Choice,
+    ) {
+        use oath_protocol::client::ClientError;
+        let act = choice.act();
+        let goes_on = matches!(act, Request::SessionResume(_));
+        let (said, reached) = match self.host(None).await {
+            Err(error) => (Some(format!("That was not done: {}", error.message)), false),
+            Ok(client) => {
+                // Answered once the turn is over, which shows itself what becomes of it.
+                if goes_on {
+                    self.say(session_id, format!("[{}]", choice.done())).await;
+                }
+                match (client.call(act.clone()).await, act) {
+                    (Ok(Response::SettingAnswer(done)), Request::SettingAnswer(asked)) => {
+                        let way = oath_protocol::proposal_words::Way::Editor;
+                        let came = oath_protocol::proposal_words::came_of(
+                            asked.proposal,
+                            &done,
+                            asked.answer,
+                            way,
+                        );
+                        (Some(came.join(". ")), true)
+                    }
+                    (Ok(_), _) if goes_on => (None, true),
+                    (Ok(_), _) => (Some(choice.done().to_owned()), true),
+                    (Err(error), _) => {
+                        let reached = matches!(error, ClientError::Server(_));
+                        if goes_on && !reached {
+                            // Its turn goes on there, as a prompt's does.
+                            return;
+                        }
+                        self.forget_asked(session_id, key);
+                        (Some(format!("That was not done: {error}")), reached)
+                    }
+                }
+            }
+        };
+        if let Some(said) = said {
+            self.say(session_id, format!("[{said}]")).await;
+        }
+        if !reached {
+            self.forget_asked(session_id, key);
+            if let Ok(client) = self.host(None).await {
+                Arc::clone(self).looking_again(client, session_id).await;
+            }
+        }
+    }
+
+    /// What waits under `key` was not put to the session's person, as far as this knows.
+    fn forget_asked(&self, session_id: SessionId, key: &str) {
+        if let Some(session) = self.state().sessions.get_mut(&session_id) {
+            session.waits.remove(key);
+        }
+    }
+
+    /// Put a question of the session's agent to its person as a form, its prompt open meanwhile. One they
+    /// put away is asked in the chat, where their next prompt answers it, so that nobody waits at
+    /// nothing.
+    async fn ask_the_question(self: &Arc<Self>, session_id: SessionId, ask: session::PersonAsk) {
+        {
+            let mut state = self.state();
+            let Some(session) = state.sessions.get_mut(&session_id) else {
+                return;
+            };
+            // Over already, or asked by a form that stands.
+            if session.questions_over.contains(&ask.id)
+                || session.person_asked.contains_key(&ask.id)
+            {
+                return;
+            }
+            session.person_asked.insert(ask.id, None);
+        }
+        let form = crate::waiting::question_form(&session_id.to_string(), &ask);
+        let (request, answer) = self.peer.request("elicitation/create", form).await;
+        let is_still = {
+            let mut state = self.state();
+            (state.sessions.get_mut(&session_id))
+                .and_then(|session| session.person_asked.get_mut(&ask.id))
+                .map(|asked| *asked = Some(request))
+                .is_some()
+        };
+        if !is_still {
+            self.withdraw(request).await;
+            return;
+        }
+        let me = Arc::clone(self);
+        tokio::spawn(async move {
+            let answered = answer.await.ok().and_then(Result::ok);
+            // Taken back, or the session was let go of.
+            if (me.state().sessions.get_mut(&session_id))
+                .is_none_or(|session| session.person_asked.remove(&ask.id).is_none())
+            {
+                return;
+            }
+            let question_id = ask.id;
+            let request = match crate::waiting::answered(&ask, answered.as_ref()) {
+                Answered::With(answer) => Some(Request::QuestionAnswer(
+                    oath_protocol::command::QuestionAnswerParams {
+                        question_id,
+                        answer,
+                        attachments: Vec::new(),
+                    },
+                )),
+                Answered::Declined => {
+                    let declines = oath_protocol::command::QuestionDeclineParams { question_id };
+                    Some(Request::QuestionDecline(declines))
+                }
+                Answered::InChat => None,
+            };
+            if let Some(request) = request {
+                let sent = match me.host(None).await {
+                    Ok(client) => client
+                        .call(request)
+                        .await
+                        .map_err(|error| error.to_string()),
+                    Err(error) => Err(error.message),
+                };
+                let Err(why) = sent else { return };
+                me.say(session_id, format!("[Your answer was not taken: {why}]"))
+                    .await;
+                let mut state = me.state();
+                if (state.sessions.get_mut(&session_id))
+                    .is_none_or(|session| session.questions_over.contains(&question_id))
+                {
+                    return;
+                }
+            }
+            me.say(session_id, ask.said()).await;
+            if let Some(session) = me.state().sessions.get_mut(&session_id) {
+                session.ends_for(&ask);
+            }
+        });
+    }
+
+    /// What the host says of the session the editor's `session_id` works in, read and nothing else.
+    async fn snapshot(
+        &self,
+        client: &Client,
+        session_id: SessionId,
+    ) -> Result<SessionSnapshot, RpcError> {
+        let host = {
+            let mut state = self.state();
+            let session =
+                (state.sessions.get_mut(&session_id)).ok_or_else(|| not_open(session_id))?;
+            session.quiet += 1;
+            session.host
+        };
+        let read = client
+            .call(Request::SessionAttach(SessionAttachParams {
+                session_id: host,
+                cursor: None,
+            }))
+            .await;
+        match read {
+            Ok(Response::SessionAttach(result)) => Ok(result.snapshot),
+            other => {
+                if let Some(session) = self.state().sessions.get_mut(&session_id) {
+                    session.quiet = session.quiet.saturating_sub(1);
+                }
+                Err(other.map_or_else(host_error, |_| mismatched("session.attach")))
+            }
+        }
+    }
+
+    /// [`Self::look_again`], by a type of its own: a form's answer is given through a connection that
+    /// may be made again, which looks again.
+    fn looking_again(
+        self: Arc<Self>,
+        client: Arc<Client>,
+        session_id: SessionId,
+    ) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send>> {
+        Box::pin(async move { self.look_again(&client, session_id).await })
+    }
+
+    /// [`Self::ask_the_question`], for the same reason.
+    fn asking(
+        self: Arc<Self>,
+        session_id: SessionId,
+        ask: session::PersonAsk,
+    ) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send>> {
+        Box::pin(async move { self.ask_the_question(session_id, ask).await })
+    }
+
+    /// Put to the session's person what came to wait for them as its agent worked.
+    async fn look_again(self: &Arc<Self>, client: &Arc<Client>, session_id: SessionId) {
+        let steps = |to: fn(Looks) -> Looks| {
+            let mut state = self.state();
+            let session = state.sessions.get_mut(&session_id)?;
+            let was = session.looks;
+            session.looks = to(was);
+            Some(was)
+        };
+        let begins = steps(|was| match was {
+            Looks::Idle => Looks::Looking,
+            Looks::Looking | Looks::Again => Looks::Again,
+        });
+        if begins != Some(Looks::Idle) {
+            return;
+        }
+        loop {
+            if let Ok(snapshot) = self.snapshot(client, session_id).await {
+                let forms = self.state().forms;
+                let waits = Self::what_waits(client, &snapshot, forms).await;
+                self.put_to_them(client, session_id, waits, true).await;
+            }
+            let ended = steps(|was| match was {
+                Looks::Again => Looks::Looking,
+                Looks::Idle | Looks::Looking => Looks::Idle,
+            });
+            if ended != Some(Looks::Again) {
+                return;
+            }
+        }
+    }
+
+    /// All that waits in the session `snapshot` is of beside what is asked as a permission, the changes
+    /// of its person's settings among it where `proposals`.
+    async fn what_waits(client: &Client, snapshot: &SessionSnapshot, proposals: bool) -> Gathered {
+        let mut gathered = Gathered::from(crate::waiting::of_snapshot(snapshot));
+        // While a turn works its agent may publish or let go of one: it is not said to be settled.
+        if snapshot.current_turn_id.is_some() {
+            gathered.unknown.push(crate::waiting::CHANGES);
+        }
+        if proposals {
+            let session = snapshot.session.session_id;
+            match oath_protocol::proposal_words::waiting(client, session).await {
+                Ok(all) => gathered.waits.extend(
+                    (all.iter()).map(|(one, shown)| crate::waiting::of_proposal(one, shown)),
+                ),
+                Err(error) => {
+                    tracing::warn!(%error, "the changes of settings that wait could not be read");
+                    gathered.unknown.push(crate::waiting::PROPOSAL);
+                }
+            }
+        }
+        gathered
+    }
+
+    /// `/waiting`: all that waits for the session's person, each with how it is answered.
+    async fn show_waiting(
+        self: &Arc<Self>,
+        session_id: SessionId,
+    ) -> Result<PromptResponse, RpcError> {
+        self.held(session_id)?;
+        let client = self.host(None).await?;
+        self.refollow(&client, session_id).await?;
+        self.usable(session_id)?;
+        let snapshot = self.snapshot(&client, session_id).await?;
+        let waits = Self::what_waits(&client, &snapshot, true).await;
+        self.say(session_id, crate::waiting::all(&snapshot, &waits.waits))
+            .await;
+        Ok(PromptResponse {
+            stop_reason: StopReason::EndTurn,
+        })
     }
 
     /// A patch's diff, as the editor shows a change; nothing for an
@@ -1839,174 +2385,194 @@ impl Adapter {
         for ask in sign_ins {
             self.present_sign_in(client, session_id, ask).await;
         }
-        let instructions = self
-            .state()
-            .sessions
-            .get_mut(&session_id)
-            .map(Session::unpresented_instructions)
-            .unwrap_or_default();
-        for ask in instructions {
-            self.present_instruction(client, session_id, ask).await;
-        }
     }
 
-    /// Ask the editor whether to accept an instruction file of the session's
-    /// folder that an agent may have changed, as it is asked an approval,
-    /// against a tool call of its own. The host is asked first what it read
-    /// (`instructions.show`), and the request shows it: its content revealed,
-    /// the characters no person can see named, and its difference from the
-    /// version last accepted; accepting asks the host to accept it at the
-    /// digest of that content, which the host refuses if the file has changed.
-    /// A file whose content cannot be shown is not offered for acceptance here.
-    async fn present_instruction(
-        self: &Arc<Self>,
-        client: &Arc<Client>,
+    /// Show the session's person what `one` is of, in a tool call of its own, before they are asked: an
+    /// instruction file as the host read it, a tool as it was and is, a worker's changes. `one` is then of
+    /// what was shown, at its digest. One that cannot be shown, or was settled meanwhile, is not asked
+    /// about: it is said where to look at it.
+    async fn show_first(
+        &self,
+        client: &Client,
         session_id: SessionId,
-        ask: session::InstructionAsk,
-    ) {
-        self.update(session_id, session::instruction_call(&ask))
+        one: Waits,
+    ) -> Option<Waits> {
+        let Some(shows) = one.shows.clone() else {
+            return Some(one);
+        };
+        let Shown {
+            id,
+            title,
+            asked,
+            status,
+            content,
+        } = match shows {
+            Shows::File(ask) => Self::file_shown(client, ask).await,
+            Shows::Tool(held) => Self::tool_shown(client, held).await,
+            Shows::Changes(of) => {
+                let cwd = (self.state().sessions.get(&session_id)).map(|s| s.cwd.clone());
+                self.changes_shown(client, of, &cwd.unwrap_or_default(), &one)
+                    .await
+            }
+        };
+        let call = session::shown_call(&id, title);
+        self.update(session_id, call).await;
+        let update = ToolCallUpdate {
+            tool_call_id: id,
+            status: Some(status),
+            content: Some(content),
+        };
+        self.update(session_id, SessionUpdate::ToolCallUpdate(update))
             .await;
-        let shown = match client
-            .call(Request::InstructionsShow(
-                oath_protocol::command::InstructionsShowParams {
-                    root: ask.folder.clone(),
-                    path: ask.path.clone(),
-                },
-            ))
-            .await
-        {
+        asked.map(|asked| Waits {
+            key: one.key,
+            ..asked
+        })
+    }
+
+    async fn file_shown(client: &Client, ask: session::InstructionAsk) -> Shown {
+        let shows = oath_protocol::command::InstructionsShowParams {
+            root: ask.folder.clone(),
+            path: ask.path.clone(),
+        };
+        let (id, title) = (
+            ask.tool_call_id(),
+            format!("{} changed by an agent", ask.shown_path()),
+        );
+        let shown = match client.call(Request::InstructionsShow(shows)).await {
             Ok(Response::InstructionsShow(shown)) => Ok(*shown),
             Ok(_) => Err("the host answered something else".to_owned()),
             Err(error) => Err(error.to_string()),
         };
-        let (ask, review) = match session::instruction_offer(ask, shown) {
-            session::InstructionOffer::Ask(ask, review) => (ask, review),
-            session::InstructionOffer::Settled(ask, status, text) => {
-                self.instruction_settled(session_id, &ask, status, text)
-                    .await;
-                return;
+        let (asked, status, content) = match session::instruction_offer(ask, shown) {
+            session::InstructionOffer::Ask(ask, review) => (
+                Some(crate::waiting::of_instructions(&ask)),
+                ToolCallStatus::Completed,
+                review,
+            ),
+            session::InstructionOffer::Settled(status, text) => {
+                (None, status, vec![ToolCallContent::text(text)])
             }
         };
-        let mut content = vec![ToolCallContent::text(ask.text())];
-        content.extend(review);
-        let (request, answer) = self
-            .peer
-            .request(
-                "session/request_permission",
-                to_value(&RequestPermission {
-                    session_id: session_id.to_string(),
-                    tool_call: PermissionToolCall {
-                        tool_call_id: ask.tool_call_id(),
-                        title: ask.title(),
-                        status: ToolCallStatus::Pending,
-                        content,
-                    },
-                    options: translate::instruction_options(),
-                }),
-            )
-            .await;
-        if let Some(asked) = (self.state().sessions.get_mut(&session_id))
-            .and_then(|session| session.instructions.get_mut(&ask.path))
-        {
-            asked.request = Some(request);
+        Shown {
+            id,
+            title,
+            asked,
+            status,
+            content,
         }
-        let client = Arc::clone(client);
-        let me = Arc::clone(self);
-        tokio::spawn(async move {
-            let answered = answer.await.ok().and_then(Result::ok);
-            if let Some(asked) = (me.state().sessions.get_mut(&session_id))
-                .and_then(|session| session.instructions.get_mut(&ask.path))
-            {
-                asked.request = None;
+    }
+
+    async fn tool_shown(client: &Client, held: oath_protocol::dto::HeldBackTool) -> Shown {
+        use oath_core::text::{difference_lines, named_code_points, reveal, reveal_keeping_lines};
+        let id = format!("tool-{}", held.digest);
+        let title = format!(
+            "`{}`'s tool `{}`, as it is now",
+            reveal(&held.integration),
+            reveal(&held.tool)
+        );
+        let list = Request::ExtensionList(oath_protocol::command::ExtensionListParams {});
+        let tool = match client.call(list).await {
+            Ok(Response::ExtensionList(listed)) => (listed.extensions.into_iter())
+                .find(|entry| entry.extension_id == held.integration_id)
+                .and_then(|entry| {
+                    let mut tools = entry.tools.into_iter();
+                    tools.find(|tool| tool.remote_name == held.tool)
+                }),
+            _ => None,
+        };
+        let shown = tool
+            .and_then(|tool| Some((tool.held_back?, tool.definition_digest?, tool.description)));
+        let Some((definition, digest, description)) = shown else {
+            return Shown {
+                id,
+                title,
+                asked: None,
+                status: ToolCallStatus::Failed,
+                content: vec![ToolCallContent::text(format!(
+                    "What it says of itself could not be read. {}",
+                    crate::waiting::of_tool(&held).how
+                ))],
+            };
+        };
+        let whole = |description: &str, schema: &Value| {
+            let schema = serde_json::to_string_pretty(schema).unwrap_or_default();
+            reveal_keeping_lines(&format!("{description}\n\n{schema}")).into_owned()
+        };
+        let now = whole(&description, &definition.input_schema);
+        let mut content = Vec::new();
+        if !definition.invisible.is_empty() {
+            content.push(ToolCallContent::text(format!(
+                "It holds characters you cannot see: {}. Each is shown as its escape, and none \
+                 reaches a model.",
+                named_code_points(&definition.invisible)
+            )));
+        }
+        content.push(ToolCallContent::text(
+            "What it says of itself, and what it takes:",
+        ));
+        content.push(ToolCallContent::text(translate::fenced(&now)));
+        match &definition.accepted {
+            Some(accepted) => {
+                let before = whole(&accepted.description, &accepted.input_schema);
+                content.push(ToolCallContent::text(if before == now {
+                    "What changed is past what a model is shown of it: cut from its description, or an \
+                     example or a comment in what it takes."
+                        .to_owned()
+                } else {
+                    "Its difference from what you accepted (- removed, + added):".to_owned()
+                }));
+                if before != now {
+                    let lines = difference_lines(&before, &now).join("\n");
+                    content.push(ToolCallContent::text(translate::fenced(&lines)));
+                }
             }
-            me.instruction_answered(&client, session_id, ask, answered)
-                .await;
-        });
+            None => content.push(ToolCallContent::text(
+                "Its server listed it after you accepted its tools.",
+            )),
+        }
+        Shown {
+            id,
+            title,
+            asked: Some(crate::waiting::of_tool(&oath_protocol::dto::HeldBackTool {
+                digest,
+                ..held
+            })),
+            status: ToolCallStatus::Completed,
+            content,
+        }
     }
 
-    /// End an instruction file's tool call with `text`.
-    async fn instruction_settled(
-        &self,
-        session_id: SessionId,
-        ask: &session::InstructionAsk,
-        status: ToolCallStatus,
-        text: String,
-    ) {
-        self.update(
-            session_id,
-            SessionUpdate::ToolCallUpdate(ToolCallUpdate {
-                tool_call_id: ask.tool_call_id(),
-                status: Some(status),
-                content: Some(vec![ToolCallContent::text(text)]),
-            }),
-        )
-        .await;
-    }
-
-    /// The editor accepted an instruction file, left it for now, or
-    /// cancelled the request, which leaves it as not now.
-    async fn instruction_answered(
+    /// `one`'s changes, file by file. They are asked about whether or not they can be shown: nothing of
+    /// them is another by the time they are answered.
+    async fn changes_shown(
         &self,
         client: &Client,
-        session_id: SessionId,
-        ask: session::InstructionAsk,
-        answer: Option<Value>,
-    ) {
-        let chosen = answer
-            .and_then(|value| serde_json::from_value::<PermissionResponse>(value).ok())
-            .and_then(|response| match response.outcome {
-                crate::wire::PermissionOutcome::Selected { option_id } => {
-                    translate::instruction_answer(&option_id)
-                }
-                _ => None,
-            });
-        let (status, text) = match chosen {
-            Some(true) => match client
-                .call(Request::InstructionsAccept(
-                    oath_protocol::command::InstructionsAcceptParams {
-                        root: ask.folder.clone(),
-                        path: ask.path.clone(),
-                        digest: ask.digest.clone(),
-                    },
-                ))
-                .await
-            {
-                // What it holds that no person can see said first, before
-                // what was accepted.
-                Ok(Response::InstructionsAccept(result)) => {
-                    let invisible = result
-                        .accepted
-                        .first()
-                        .map_or(&ask.invisible, |accepted| &accepted.invisible);
-                    let holds = if invisible.is_empty() {
-                        String::new()
-                    } else {
-                        format!(
-                            "It holds characters you cannot see: {}; none reaches a model.\n",
-                            oath_core::text::named_code_points(invisible)
-                        )
-                    };
-                    (
-                        ToolCallStatus::Completed,
-                        format!(
-                            "{holds}Accepted: {} is followed again from the agent's next turn.",
-                            ask.shown_path()
-                        ),
-                    )
-                }
-                Ok(_) => return,
-                Err(error) => (
-                    ToolCallStatus::Failed,
-                    format!("The acceptance was not taken: {error}"),
-                ),
-            },
-            _ => (
-                ToolCallStatus::Failed,
-                format!("{} stays unfollowed until you accept it.", ask.shown_path()),
-            ),
+        of: oath_protocol::command::ChangesetInspectParams,
+        cwd: &Path,
+        one: &Waits,
+    ) -> Shown {
+        let id = format!("changes-{}", of.changeset_id);
+        let command = format!("oath changeset show {} {}", of.session_id, of.changeset_id);
+        let content = match client.call(Request::ChangesetInspect(of)).await {
+            Ok(Response::ChangesetInspect(shown)) => {
+                self.diff(client, shown.diff_artifact_id, cwd).await
+            }
+            _ => Vec::new(),
         };
-        self.instruction_settled(session_id, &ask, status, text)
-            .await;
+        let (status, content) = if content.is_empty() {
+            let text = format!("They could not be shown here: `{command}` shows them.");
+            (ToolCallStatus::Failed, vec![ToolCallContent::text(text)])
+        } else {
+            (ToolCallStatus::Completed, content)
+        };
+        Shown {
+            id,
+            title: "What a worker changed".to_owned(),
+            asked: Some(one.clone()),
+            status,
+            content,
+        }
     }
 
     /// Ask the editor whether to start a waiting call's sign-in or decline
@@ -2087,7 +2653,7 @@ impl Adapter {
     /// The editor chose to start a sign-in or decline it, or neither: one
     /// it cancelled is left waiting for the person elsewhere.
     async fn signed_in_or_declined(
-        &self,
+        self: &Arc<Self>,
         client: &Client,
         session_id: SessionId,
         ask: session::SignInAsk,
@@ -2119,6 +2685,14 @@ impl Adapter {
                         .iter()
                         .map(|line| ToolCallContent::text(line.clone()))
                         .collect();
+                    let page = self
+                        .open_a_page(session_id, &started.address, &started.consent.join("\n"))
+                        .await;
+                    if let Some(session) = self.state().sessions.get_mut(&session_id)
+                        && let Some(asked) = session.sign_ins.get_mut(&ask.integration_id)
+                    {
+                        asked.page = page;
+                    }
                     content.push(ToolCallContent::text(
                         "Open this address in your browser to sign in; the call goes on once \
                          you have.",
@@ -2512,6 +3086,23 @@ impl Adapter {
         let client = self.host(None).await?;
         let (over, until) = tokio::sync::watch::channel(false);
         let hosts = oath_watching::Hosts::new(client, Some(session_id));
+        let by_a_code = {
+            let state = self.state();
+            state.opens_pages && state.forms
+        };
+        if by_a_code {
+            let (place, keeper) = oath_watching::show_with_a_code(Arc::new(hosts), until)
+                .await
+                .map_err(|error| RpcError::internal(format!("it could not be shown: {error}")))?;
+            *self
+                .watched
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(over);
+            self.keep_the_door(session_id, &place, keeper).await;
+            return Ok(PromptResponse {
+                stop_reason: StopReason::EndTurn,
+            });
+        }
         let shown = oath_watching::show(Arc::new(hosts), true, until)
             .await
             .map_err(|error| RpcError::internal(format!("it could not be shown: {error}")))?;
@@ -2535,6 +3126,76 @@ impl Adapter {
         Ok(PromptResponse {
             stop_reason: StopReason::EndTurn,
         })
+    }
+
+    /// Have the editor open the page at `place`, whose address lets nobody in, and let in whoever its person
+    /// says is theirs, by the code that page shows: the editor asks them, and answers for nobody.
+    async fn keep_the_door(
+        self: &Arc<Self>,
+        session_id: SessionId,
+        place: &str,
+        mut keeper: oath_watching::Doorkeeper,
+    ) {
+        let message = "Your agent's browser, live. The page shows a code: you are asked here whether it \
+                       is yours, and it shows nothing before you say so.";
+        // Another page of this one's is over, and so is what was asked of it.
+        let stands: Vec<i64> = (self.state().sessions.values_mut())
+            .filter_map(|session| session.door.take())
+            .collect();
+        for request in stands {
+            self.withdraw(request).await;
+        }
+        let page = self.open_a_page(session_id, place, message).await;
+        // Where the editor does not open it, they do: it lets nobody in by itself.
+        self.say(
+            session_id,
+            format!("Your agent's browser is at {place}, if your editor does not open it."),
+        )
+        .await;
+        let me = Arc::clone(self);
+        tokio::spawn(async move {
+            while let Some(code) = keeper.next().await {
+                let form = json!({
+                    "sessionId": session_id,
+                    "mode": "form",
+                    "message": format!(
+                        "A page was opened to watch your agent's browser, and shows the code {code}. \
+                         Does yours?"
+                    ),
+                    "requestedSchema": {
+                        "type": "object",
+                        "properties": { "answer": { "type": "string", "title": "Your answer",
+                            "oneOf": [
+                                { "const": "mine", "title": "Yes, mine shows it" },
+                                { "const": "not_mine", "title": "No" }
+                            ] } },
+                        "required": ["answer"]
+                    }
+                });
+                let (request, answer) = me.peer.request("elicitation/create", form).await;
+                match me.state().sessions.get_mut(&session_id) {
+                    Some(session) => session.door = Some(request),
+                    // Closed meanwhile: nobody is asked, and the page is let go of with this.
+                    None => {
+                        keeper.refuse(&code);
+                        return;
+                    }
+                }
+                let said = answer.await.ok().and_then(Result::ok).unwrap_or_default();
+                if let Some(session) = me.state().sessions.get_mut(&session_id) {
+                    session.door.take_if(|door| *door == request);
+                }
+                if said["action"] == "accept" && said["content"]["answer"] == "mine" {
+                    keeper.let_in(&code);
+                    if let Some(page) = &page {
+                        me.page_is_over(page).await;
+                    }
+                    return;
+                }
+                // Not theirs, or put away: it says so, and is asked about again if it is opened again.
+                keeper.refuse(&code);
+            }
+        });
     }
 
     /// `/proposals`: the changes of its person's settings that were proposed, listed, shown,
@@ -3426,35 +4087,6 @@ fn deleted_continuation(session_id: SessionId, deleted: SessionId) -> RpcError {
     ))
 }
 
-/// What the editor is told of a session whose folder has instruction files
-/// its person has not trusted: which, that they are not followed, and the
-/// command that trusts the folder, as both shells say it. `None` when there are
-/// none, or the folder is trusted.
-fn untrusted_notice(snapshot: &oath_protocol::dto::SessionSnapshot) -> Option<Notice> {
-    let files = &snapshot.untrusted_instructions;
-    let names: Vec<String> = files
-        .iter()
-        .map(|f| oath_core::text::reveal(f).into_owned())
-        .collect();
-    let (listed, verb) = match names.as_slice() {
-        [] => return None,
-        [one] => (one.clone(), "is"),
-        [rest @ .., last] => (format!("{} and {last}", rest.join(", ")), "are"),
-    };
-    let folder = snapshot.session.workspace.as_deref().map_or_else(
-        || ".".to_owned(),
-        |folder| oath_core::text::shell_word(&oath_core::text::reveal(folder)),
-    );
-    Some(Notice {
-        severity: "warning",
-        title: format!("This folder's {listed} {verb} not followed: you have not trusted it"),
-        description: Some(format!(
-            "`oath workspace trust {folder}` in a terminal trusts it, and its instructions \
-             apply from your next prompt."
-        )),
-    })
-}
-
 /// What the person is told when the editor's session goes on in another.
 fn continued(continues: SessionId) -> Notice {
     Notice {
@@ -3516,7 +4148,7 @@ fn folder_gone(cwd: &Path) -> RpcError {
 /// Why a daemon held a session's task for its person, in the editor's
 /// words: the store restored from a backup, named by when it was taken; its
 /// host down an hour or more; or its turns interrupted too many times in a row.
-fn held_words(held: &oath_protocol::dto::HeldTask) -> String {
+pub(crate) fn held_words(held: &oath_protocol::dto::HeldTask) -> String {
     use oath_protocol::dto::ContinuationHeldReason as Reason;
     match held.reason {
         Reason::Restored => match held.backup_taken_at {
@@ -3534,21 +4166,6 @@ fn held_words(held: &oath_protocol::dto::HeldTask) -> String {
             "its last {} turns were each interrupted, so it is not continued by itself",
             held.in_a_row
         ),
-    }
-}
-
-/// What the editor is told of a session it reopens whose task a daemon
-/// held: why it waits, and how it is continued, the editor offering no
-/// resume of its own.
-fn held_notice(session_id: SessionId, held: &oath_protocol::dto::HeldTask) -> Notice {
-    Notice {
-        severity: "warning",
-        title: format!("This session's task waits for you: {}", held_words(held)),
-        description: Some(format!(
-            "Nothing continued it by itself. `oath session resume {}` in a terminal continues \
-             it; a prompt sent here goes on from it with your words.",
-            oath_core::ids::short_form(&session_id)
-        )),
     }
 }
 
@@ -3887,20 +4504,6 @@ mod tests {
                 "fix the parser (waiting for you: the store was restored from a backup taken \
                  2026-11-01 09:30 UTC)"
             )
-        );
-        let notice = held_notice(summary.session_id, &held);
-        assert_eq!(
-            notice.title,
-            "This session's task waits for you: the store was restored from a backup taken \
-             2026-11-01 09:30 UTC"
-        );
-        let short = oath_core::ids::short_form(&summary.session_id).to_string();
-        assert!(
-            notice
-                .description
-                .as_deref()
-                .is_some_and(|said| said.contains(&format!("`oath session resume {short}`"))),
-            "{notice:?}"
         );
     }
 

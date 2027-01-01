@@ -901,6 +901,23 @@ pub trait SessionRuntime: Send + Sync + std::fmt::Debug {
         ))
     }
 
+    /// Record that `by` would rather not answer `question_id`, which its turn goes on with as it does
+    /// with an answer.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::answer_question`].
+    fn decline_question(
+        &self,
+        by: PrincipalId,
+        question_id: oath_core::ids::PersonQuestionId,
+    ) -> RuntimeResult<AnsweredQuestion> {
+        let _ = (by, question_id);
+        Err(RuntimeError::Refused(
+            "this runtime asks its person no questions".to_owned(),
+        ))
+    }
+
     /// [`Self::answer_question`], with the files they gave with it.
     ///
     /// # Errors
@@ -6256,6 +6273,14 @@ impl SessionRuntime for InProcessSessionRuntime {
         Self::answer_question_giving(self, by, question_id, answer, attachments)
     }
 
+    fn decline_question(
+        &self,
+        by: PrincipalId,
+        question_id: oath_core::ids::PersonQuestionId,
+    ) -> RuntimeResult<AnsweredQuestion> {
+        Self::decline_question(self, by, question_id)
+    }
+
     fn process_endings(
         &self,
     ) -> Option<tokio::sync::broadcast::Receiver<oath_execution::background::ProcessEnding>> {
@@ -7670,11 +7695,11 @@ impl InProcessSessionRuntime {
                     oath_store::repository::person_question::get(&reader, question.question_id)?
                 && question.status == oath_core::session::PersonQuestionStatus::Answered
             {
-                let files = all
+                let (files, declined) = all
                     .iter()
                     .find_map(|event| match &event.payload {
                         E::PersonQuestionAnswered(a) if a.question_id == question.id => {
-                            Some(a.files.as_slice())
+                            Some((a.files.as_slice(), a.declined))
                         }
                         _ => None,
                     })
@@ -7683,7 +7708,7 @@ impl InProcessSessionRuntime {
                 person_answers.push(crate::turn::PersonAnswer {
                     text: format!(
                         "{}{}",
-                        crate::questions::answered(&question),
+                        crate::questions::answered(&question, declined),
                         crate::questions::answered_with(files, &|artifact| {
                             String::from_utf8(self.artifacts.get(artifact).ok()?).ok()
                         })

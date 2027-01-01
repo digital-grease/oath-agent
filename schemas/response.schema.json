@@ -583,6 +583,23 @@
       ]
     },
     {
+      "description": "See [`QuestionAnswerResult`]: declining is an answer, and is answered as one.",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "question.decline"
+        },
+        "result": {
+          "$ref": "#/$defs/QuestionAnswerResult"
+        }
+      },
+      "required": [
+        "method",
+        "result"
+      ]
+    },
+    {
       "description": "See [`PolicyExplainResult`].",
       "type": "object",
       "properties": {

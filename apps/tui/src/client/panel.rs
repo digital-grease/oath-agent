@@ -281,7 +281,8 @@ impl ClientState {
                                 "  your next Enter in the input box answers it; Esc there \
                                  keeps it unanswered"
                             } else {
-                                "  Enter to answer it in the input box"
+                                "  Enter to answer it in the input box; `d` if you would rather \
+                                 not say"
                             },
                             &mut rows,
                         );
@@ -441,7 +442,7 @@ impl ClientState {
 
     /// An answer's letter in the panel, or Enter on an answer, for the
     /// selected question: an approval answered with it, a `policy`
-    /// answer only on its second `p`; `d` declines a sign-in.
+    /// answer only on its second `p`; `d` declines a sign-in, and the agent's own question.
     pub(crate) fn answer_selected(&mut self, answer: ApprovalAnswer) -> Vec<Effect> {
         match self.questions.items.get(self.panel.selected).cloned() {
             Some(Question::Approval(approval)) => {
@@ -455,8 +456,13 @@ impl ClientState {
                 self.say("Enter signs in, `d` declines".to_owned());
                 Vec::new()
             }
+            Some(Question::Asked(asked)) if answer == ApprovalAnswer::Denied && !asked.sent => {
+                vec![Effect::Send(format!(":decline {}", asked.id))]
+            }
             Some(Question::Asked(_)) => {
-                self.say("Enter answers it in the input box".to_owned());
+                self.say(
+                    "Enter answers it in the input box, `d` says you would rather not".to_owned(),
+                );
                 Vec::new()
             }
             None => Vec::new(),

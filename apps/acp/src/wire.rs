@@ -46,6 +46,9 @@ pub(crate) struct ClientElicitation {
     /// Present, as an object, when it opens a page for them.
     #[serde(default)]
     pub(crate) url: Option<Value>,
+    /// Present, as an object, when it shows them a form.
+    #[serde(default)]
+    pub(crate) form: Option<Value>,
 }
 
 /// The editor's session capabilities.

@@ -15,13 +15,13 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 
 use oath_core::ids::{
-    AgentId, ApprovalRequestId, ArtifactId, ExtensionId, InvocationId, OperationId, ProgramTaskId,
-    SessionId, TurnId,
+    AgentId, ApprovalRequestId, ArtifactId, ExtensionId, InvocationId, OperationId,
+    PersonQuestionId, ProgramTaskId, SessionId, TurnId,
 };
 use oath_protocol::cursor::EventCursor;
 use oath_protocol::dto::{
     ApprovalRiskLevel, OperationResolution, OperationState, PendingApproval, PendingSignIn,
-    TurnEndingSummary, TurnOutcome, UnacceptedInstruction,
+    TurnEndingSummary, TurnOutcome,
 };
 use oath_protocol::envelope::EventFrame;
 use oath_protocol::event_name::PublicEvent;
@@ -100,9 +100,23 @@ pub(crate) struct Session {
     pub(crate) asked: HashMap<ApprovalRequestId, Asked>,
     /// The sign-ins waiting calls need, by integration.
     pub(crate) sign_ins: HashMap<ExtensionId, AskedSignIn>,
-    /// The instruction files of the session's folder an agent may have
-    /// changed, by path, each to be put to the editor once to accept.
-    pub(crate) instructions: HashMap<String, AskedInstruction>,
+    /// Whether what waits is being looked at, one look at a time.
+    pub(crate) looks: Looks,
+    /// What else waits that its person was told of, by its key: the form it is put to them by, where
+    /// one is.
+    pub(crate) waits: HashMap<String, Option<i64>>,
+    /// How many attaches made only to read the session have not said that they are caught up.
+    pub(crate) quiet: u32,
+    /// Whether what waits for its person is to be seen again, its agent having stopped.
+    look: bool,
+    /// Whether the editor shows its person a form.
+    pub(crate) forms: bool,
+    /// The agent's questions put to its person as a form, each by the editor's request.
+    pub(crate) person_asked: HashMap<PersonQuestionId, Option<i64>>,
+    /// Those answered or withdrawn while it was open here, which are put to nobody again.
+    pub(crate) questions_over: HashSet<PersonQuestionId>,
+    /// The form that asks whether a page of the browser's is its person's, while it stands.
+    pub(crate) door: Option<i64>,
     /// The tool calls the editor has been shown.
     calls: HashSet<OperationId>,
     /// The text streamed for each of the root's calls not yet complete.
@@ -393,18 +407,15 @@ impl InstructionAsk {
             String::new()
         } else {
             format!(
-                "It holds characters you cannot see: {}. Below, each is written as its escape, \
-                 and none reaches a model.\n\n",
+                "It holds characters you cannot see: {}. Each is shown as its escape, and none \
+                 reaches a model.\n\n",
                 oath_core::text::named_code_points(&self.invisible)
             )
         };
         format!(
             "{holds}{} changed while an agent of this host could have written it, so it is shown \
-             to the agent as evidence and not followed. Below is its content as the host read \
-             it, and its difference from the version you accepted before: accepting makes this \
-             the project's instructions again ({}), and is refused if the file has changed \
-             since. Not now leaves it unfollowed until you accept it here, in the shell or with \
-             `oath instructions accept`.",
+             to the agent as evidence and not followed. Accepting makes it, as the host read it, \
+             the project's instructions again ({}), and is refused if the file has changed since.",
             self.shown_path(),
             self.digest
         )
@@ -420,7 +431,7 @@ pub(crate) enum InstructionOffer {
     /// hidden characters it holds.
     Ask(InstructionAsk, Vec<ToolCallContent>),
     /// Not asked: its tool call ends with this status and these words.
-    Settled(InstructionAsk, ToolCallStatus, String),
+    Settled(ToolCallStatus, String),
 }
 
 /// Decide what the editor is shown of `ask`, from `shown`, the host's
@@ -432,19 +443,19 @@ pub(crate) fn instruction_offer(
     ask: InstructionAsk,
     shown: Result<oath_protocol::command::InstructionsShowResult, String>,
 ) -> InstructionOffer {
-    let unshown = |ask: InstructionAsk, why: &str| {
+    let unshown = |ask: &InstructionAsk, why: &str| {
         let path = ask.shown_path();
         let text = format!(
             "{path} stays unfollowed: what it holds could not be shown here ({}). `oath \
              instructions show {path}` prints it, and `oath instructions accept` accepts it.",
             oath_core::text::reveal(why)
         );
-        InstructionOffer::Settled(ask, ToolCallStatus::Failed, text)
+        InstructionOffer::Settled(ToolCallStatus::Failed, text)
     };
     match shown {
         Ok(shown) if shown.accepted => {
             let text = format!("{} is followed: it was accepted already.", ask.shown_path());
-            InstructionOffer::Settled(ask, ToolCallStatus::Completed, text)
+            InstructionOffer::Settled(ToolCallStatus::Completed, text)
         }
         Ok(shown) => match &shown.content {
             Some(content) => {
@@ -459,12 +470,12 @@ pub(crate) fn instruction_offer(
                 )
             }
             None => unshown(
-                ask,
+                &ask,
                 "the host kept no content of it, and the file no longer holds what it read; it \
                  is read again at the next turn",
             ),
         },
-        Err(why) => unshown(ask, &why),
+        Err(why) => unshown(&ask, &why),
     }
 }
 
@@ -497,17 +508,6 @@ pub(crate) fn instruction_review(
     shown
 }
 
-/// An instruction file the editor is asked to accept, or is to be.
-#[derive(Debug)]
-pub(crate) struct AskedInstruction {
-    /// What is asked.
-    pub(crate) ask: InstructionAsk,
-    /// Whether it has been put to the editor, or is being.
-    pub(crate) presenting: bool,
-    /// The editor's request it was put in, while unanswered there.
-    pub(crate) request: Option<i64>,
-}
-
 /// A sign-in the editor is asked, or is to be.
 #[derive(Debug)]
 pub(crate) struct AskedSignIn {
@@ -522,9 +522,17 @@ pub(crate) struct AskedSignIn {
     /// asked no more. Empty for a wait learned from `turn.waiting` alone, which
     /// its turn's moving on withdraws.
     pub(crate) operations: HashSet<OperationId>,
+    /// The page its address was opened in, while it is not done with.
+    pub(crate) page: Option<String>,
 }
 
 impl AskedSignIn {
+    /// It is asked no more: its request is taken back, and the page opened for it is done with.
+    fn over(self) -> impl Iterator<Item = Effect> {
+        let page = self.page.map(Effect::PageOver);
+        self.request.map(Effect::Withdraw).into_iter().chain(page)
+    }
+
     /// A sign-in of `integration_id` not yet asked.
     fn new(integration_id: ExtensionId) -> Self {
         Self {
@@ -537,6 +545,7 @@ impl AskedSignIn {
             },
             presenting: false,
             request: None,
+            page: None,
             operations: HashSet::new(),
         }
     }
@@ -664,9 +673,70 @@ pub(crate) enum Effect {
     Over(Box<Prompt>, Ending),
     /// Stop a turn a prompt began that was cancelled before it had.
     Stop(TurnId),
+    /// See again what waits for the session's person, its agent having stopped.
+    Look,
+    /// Put the agent's own question to its person as a form.
+    Ask(PersonAsk),
+    /// Tell its person what is so, which asks nothing of them.
+    Tell(String),
+    /// A page the editor opened for its person is done with, by the name it was opened under.
+    PageOver(String),
+}
+
+/// How far looking at what waits is, so that no older look undoes what a later one put.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Looks {
+    /// Nobody does.
+    #[default]
+    Idle,
+    /// It is being looked at.
+    Looking,
+    /// It is, and something came since: once more.
+    Again,
+}
+
+/// A question the session's own agent has for its person.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PersonAsk {
+    /// Which.
+    pub(crate) id: PersonQuestionId,
+    /// What it asks.
+    pub(crate) question: String,
+    /// The answers it offers.
+    pub(crate) choices: Vec<String>,
+    /// The turn that asks, where a prompt waits for it.
+    pub(crate) turn: Option<TurnId>,
+}
+
+impl PersonAsk {
+    /// It as the agent says it, which the person's next prompt answers.
+    pub(crate) fn said(&self) -> String {
+        if self.choices.is_empty() {
+            self.question.clone()
+        } else {
+            format!("{} ({})", self.question, self.choices.join(" / "))
+        }
+    }
 }
 
 impl Session {
+    /// The question `id` is over, answered in whichever client or withdrawn: its form is taken back.
+    fn asks_no_more(&mut self, id: PersonQuestionId) -> Option<Effect> {
+        self.questions_over.insert(id);
+        let asked = self.person_asked.remove(&id).flatten();
+        asked.map(Effect::Withdraw)
+    }
+
+    /// The prompt whose turn asked `ask` ends, so that the next one, which answers it, can be sent.
+    pub(crate) fn ends_for(&mut self, ask: &PersonAsk) {
+        if let Some(prompt) = self.prompt.as_ref()
+            && prompt.turn.is_some()
+            && prompt.turn == ask.turn
+        {
+            self.finish_all(&Ok(StopReason::EndTurn));
+        }
+    }
+
     /// A session working in `cwd`.
     pub(crate) fn new(id: SessionId, cwd: PathBuf) -> Self {
         Self {
@@ -687,7 +757,14 @@ impl Session {
             read: None,
             asked: HashMap::new(),
             sign_ins: HashMap::new(),
-            instructions: HashMap::new(),
+            looks: Looks::default(),
+            waits: HashMap::new(),
+            quiet: 0,
+            look: false,
+            forms: false,
+            person_asked: HashMap::new(),
+            questions_over: HashSet::new(),
+            door: None,
             calls: HashSet::new(),
             streamed: HashMap::new(),
             finished: VecDeque::new(),
@@ -817,6 +894,7 @@ impl Session {
         let mut next = Self::new(self.id, self.cwd.clone());
         next.host = host;
         next.servers.clone_from(&self.servers);
+        next.forms = self.forms;
         if self.untold.is_none() {
             next.untold = None;
         }
@@ -830,7 +908,9 @@ impl Session {
             .values()
             .filter_map(|asked| asked.request)
             .chain(self.sign_ins.values().filter_map(|asked| asked.request))
-            .chain(self.instructions.values().filter_map(|asked| asked.request))
+            .chain(self.waits.values().copied().flatten())
+            .chain(self.person_asked.values().copied().flatten())
+            .chain(self.door)
             .collect()
     }
 
@@ -868,49 +948,6 @@ impl Session {
         }
     }
 
-    /// Take in the instruction files a snapshot shows an agent may have
-    /// changed, as asked but not yet put to the editor; one already asked at
-    /// the same digest is asked once.
-    pub(crate) fn seed_instructions(&mut self, unaccepted: &[UnacceptedInstruction]) {
-        for file in unaccepted {
-            let ask = InstructionAsk {
-                folder: file.folder.clone(),
-                path: file.path.clone(),
-                digest: file.digest.clone(),
-                invisible: file.invisible.clone(),
-            };
-            match self.instructions.get(&file.path) {
-                Some(asked) if asked.ask == ask => {}
-                _ => {
-                    self.instructions.insert(
-                        file.path.clone(),
-                        AskedInstruction {
-                            ask,
-                            presenting: false,
-                            request: None,
-                        },
-                    );
-                }
-            }
-        }
-    }
-
-    /// The instruction files not yet put to the editor, now marked as
-    /// being put.
-    pub(crate) fn unpresented_instructions(&mut self) -> Vec<InstructionAsk> {
-        let mut asks: Vec<InstructionAsk> = self
-            .instructions
-            .values_mut()
-            .filter(|asked| !asked.presenting)
-            .map(|asked| {
-                asked.presenting = true;
-                asked.ask.clone()
-            })
-            .collect();
-        asks.sort_by(|a, b| a.path.cmp(&b.path));
-        asks
-    }
-
     /// The sign-ins waiting that have not been put to the editor, now
     /// marked as being put.
     pub(crate) fn unpresented_sign_ins(&mut self) -> Vec<SignInAsk> {
@@ -941,7 +978,7 @@ impl Session {
         ended
             .into_iter()
             .filter_map(|id| self.sign_ins.remove(&id))
-            .filter_map(|asked| asked.request.map(Effect::Withdraw))
+            .flat_map(AskedSignIn::over)
             .collect()
     }
 
@@ -957,7 +994,7 @@ impl Session {
         ended
             .into_iter()
             .filter_map(|id| self.sign_ins.remove(&id))
-            .filter_map(|asked| asked.request.map(Effect::Withdraw))
+            .flat_map(AskedSignIn::over)
             .collect()
     }
 
@@ -1165,6 +1202,8 @@ impl Session {
 
     /// Nothing put to the editor meanwhile came to it, but what it has a request for.
     pub(crate) fn nothing_is_presented(&mut self) {
+        // Nor does what was read of it over that connection end over another.
+        self.quiet = 0;
         for asked in self.asked.values_mut() {
             asked.presenting = asked.request.is_some();
         }
@@ -1356,6 +1395,17 @@ impl Session {
                 .into_iter()
                 .map(|(prompt, ending)| Effect::Over(Box::new(prompt), ending)),
         );
+        // What was settled elsewhere is asked no more, and what a verifier passed can be published.
+        self.look |= self.replay.is_none()
+            && match &frame.event {
+                PublicEvent::ChangeSetVerified => true,
+                PublicEvent::OperationResolved
+                | PublicEvent::MemoryScopeQuestionAnswered
+                | PublicEvent::MemoryScopeQuestionWithdrawn => !self.waits.is_empty(),
+                _ => false,
+            };
+        // Once its prompt is answered.
+        effects.extend(std::mem::take(&mut self.look).then_some(Effect::Look));
         effects
     }
 
@@ -1372,6 +1422,7 @@ impl Session {
             return self.program(frame, show);
         }
         match &frame.event {
+            PublicEvent::SessionCaughtUp if self.quiet > 0 => self.quiet -= 1,
             PublicEvent::SessionCaughtUp => {
                 if let Some(mut replay) = self.replay.take()
                     && let Some(done) = replay.done.take()
@@ -1556,6 +1607,7 @@ impl Session {
                     if body.outcome != TurnOutcome::Waiting {
                         self.at_work = None;
                     }
+                    self.look = live;
                     // What it was given and answered nothing to, another answers.
                     let owed = std::mem::take(&mut self.owed);
                     if !owed.is_empty()
@@ -1798,41 +1850,68 @@ impl Session {
             PublicEvent::InferenceWaiting
             | PublicEvent::InferenceRefused
             | PublicEvent::InferenceNoted => {
+                // As it happens, and not again as a session is loaded.
                 if let (true, true, Some(said)) = (
-                    show,
+                    live,
                     from_root,
                     oath_protocol::inference_words::words(frame),
                 ) {
-                    effects.push(Effect::Update(SessionUpdate::AgentMessageChunk {
-                        content: ContentBlock::text(format!("[{said}]")),
-                        message_id: frame.cursor.map(|cursor| cursor.to_string()),
-                    }));
+                    effects.push(Effect::Tell(said));
                 }
             }
+            PublicEvent::SessionPaused if live => effects.push(Effect::Tell(format!(
+                "This session is paused: nothing of it goes on, and it takes no prompt, until `oath \
+                 session resume {}`",
+                oath_core::ids::short_form(&self.host)
+            ))),
+            PublicEvent::SessionResumed if live => {
+                effects.push(Effect::Tell("This session goes on".to_owned()));
+            }
+            PublicEvent::TaskTainted if live && from_root => {
+                if let Some(body) = body::<bodies::Tainted>(frame) {
+                    let whose = body.site.map_or_else(
+                        || "a server of yours whose data is private".to_owned(),
+                        |site| {
+                            format!(
+                                "{}, where you are signed in",
+                                oath_core::text::reveal(&site)
+                            )
+                        },
+                    );
+                    effects.push(Effect::Tell(format!(
+                        "Your agent read what is private to you, from {whose}. From here on you are \
+                         asked about anything this task would send elsewhere"
+                    )));
+                }
+            }
+            PublicEvent::TaskContinuationHeld if live => self.look = true,
             // Something a running process is kept from, a secret its person
             // just saved among them, changed under it: said whoever runs it.
-            PublicEvent::SandboxCoverChanged => {
-                if let (true, Some(said)) = (show, oath_protocol::cover_words::words(frame)) {
+            PublicEvent::SandboxCoverChanged if live => {
+                effects.extend(oath_protocol::cover_words::words(frame).map(Effect::Tell));
+            }
+            // A change of its person's settings that waits for them: a form's, where they are shown
+            // one, and else said with what shows it.
+            PublicEvent::SettingProposed if live => {
+                let way = oath_protocol::proposal_words::Way::Editor;
+                if self.forms {
+                    effects.push(Effect::Look);
+                } else if let Some(said) = oath_protocol::proposal_words::words(frame, way) {
                     effects.push(Effect::Update(SessionUpdate::AgentMessageChunk {
                         content: ContentBlock::text(format!("[{said}]")),
                         message_id: frame.cursor.map(|cursor| cursor.to_string()),
                     }));
                 }
             }
-            // A change of its person's settings, waiting for them or answered by
-            // them, from whichever client.
-            PublicEvent::SettingProposed
-            | PublicEvent::SettingApplied
+            // What became of one, from whichever client: its form is taken back.
+            PublicEvent::SettingApplied
             | PublicEvent::SettingUndone
-            | PublicEvent::SettingDismissed => {
+            | PublicEvent::SettingDismissed
+                if live =>
+            {
                 let way = oath_protocol::proposal_words::Way::Editor;
-                if let (true, Some(said)) = (show, oath_protocol::proposal_words::words(frame, way))
-                {
-                    effects.push(Effect::Update(SessionUpdate::AgentMessageChunk {
-                        content: ContentBlock::text(format!("[{said}]")),
-                        message_id: frame.cursor.map(|cursor| cursor.to_string()),
-                    }));
-                }
+                effects.extend(oath_protocol::proposal_words::words(frame, way).map(Effect::Tell));
+                effects.extend(self.forms.then_some(Effect::Look));
             }
             // The root's question to the person, shown as what the agent says,
             // and the prompt whose turn asked it ends, so the person's next
@@ -1840,23 +1919,31 @@ impl Session {
             // new to answer.
             PublicEvent::PersonQuestionAsked => {
                 if let (true, Some(body)) = (from_root, body::<bodies::QuestionAsked>(frame)) {
+                    let ask = PersonAsk {
+                        id: body.question_id,
+                        question: body.question,
+                        choices: body.choices,
+                        turn: frame.turn_id,
+                    };
+                    if live && self.forms {
+                        effects.push(Effect::Ask(ask));
+                        return effects;
+                    }
                     if show {
-                        let mut text = body.question;
-                        if !body.choices.is_empty() {
-                            text.push_str(&format!(" ({})", body.choices.join(" / ")));
-                        }
                         effects.push(Effect::Update(SessionUpdate::AgentMessageChunk {
-                            content: ContentBlock::text(text),
+                            content: ContentBlock::text(ask.said()),
                             message_id: frame.cursor.map(|cursor| cursor.to_string()),
                         }));
                     }
-                    if live
-                        && let Some(prompt) = self.prompt.as_ref()
-                        && prompt.turn.is_some()
-                        && prompt.turn == frame.turn_id
-                    {
-                        self.finish_all(&Ok(StopReason::EndTurn));
+                    if live {
+                        self.ends_for(&ask);
                     }
+                }
+            }
+            // One asked in a form is asked no more, its turn having been stopped.
+            PublicEvent::PersonQuestionWithdrawn => {
+                if let Some(body) = body::<bodies::QuestionEnded>(frame) {
+                    effects.extend(self.asks_no_more(body.question_id));
                 }
             }
             // The person's answer, which a prompt recorded in place of a
@@ -1871,6 +1958,8 @@ impl Session {
                 if !from_root {
                     return effects;
                 }
+                // Answered in another client while its form stood here.
+                effects.extend(self.asks_no_more(body.question_id));
                 remember(&mut self.message_turns, (cursor, frame.turn_id));
                 let ours = self
                     .prompt
@@ -2219,7 +2308,7 @@ pub(crate) use bodies::GivenFile;
 mod bodies {
     use super::{
         AgentId, ApprovalRequestId, ApprovalRiskLevel, ArtifactId, InvocationId, OperationId,
-        OperationResolution, OperationState, TurnId, TurnOutcome,
+        OperationResolution, OperationState, PersonQuestionId, TurnId, TurnOutcome,
     };
     use serde::Deserialize;
 
@@ -2292,13 +2381,26 @@ mod bodies {
 
     #[derive(Debug, Deserialize)]
     pub(super) struct QuestionAsked {
+        pub(super) question_id: PersonQuestionId,
         pub(super) question: String,
         #[serde(default)]
         pub(super) choices: Vec<String>,
     }
 
     #[derive(Debug, Deserialize)]
+    pub(super) struct Tainted {
+        #[serde(default)]
+        pub(super) site: Option<String>,
+    }
+
+    #[derive(Debug, Deserialize)]
+    pub(super) struct QuestionEnded {
+        pub(super) question_id: PersonQuestionId,
+    }
+
+    #[derive(Debug, Deserialize)]
     pub(super) struct QuestionAnswered {
+        pub(super) question_id: PersonQuestionId,
         pub(super) answer: String,
     }
 
@@ -2443,11 +2545,11 @@ pub(crate) fn sign_in_call(ask: &SignInAsk) -> SessionUpdate {
     })
 }
 
-/// The tool call an instruction file's acceptance is asked against, its own.
-pub(crate) fn instruction_call(ask: &InstructionAsk) -> SessionUpdate {
+/// The tool call something is shown in before its person is asked about it, its own.
+pub(crate) fn shown_call(id: &str, title: String) -> SessionUpdate {
     SessionUpdate::ToolCall(ToolCall {
-        tool_call_id: ask.tool_call_id(),
-        title: format!("{} changed by an agent", ask.shown_path()),
+        tool_call_id: id.to_owned(),
+        title,
         kind: ToolKind::Other,
         status: ToolCallStatus::Pending,
         locations: Vec::new(),
@@ -2563,6 +2665,7 @@ mod tests {
     #[test]
     fn a_question_ends_the_prompt_that_asked_and_the_answering_prompt_follows_the_turn() {
         let (mut session, root) = session();
+        let question = PersonQuestionId::generate();
         let (tx, mut rx) = oneshot::channel();
         session.prompt = Some(Prompt::new("open it".into(), tx));
         let turn = TurnId::generate();
@@ -2586,7 +2689,7 @@ mod tests {
             PublicEvent::PersonQuestionAsked,
             Some(3),
             Some(root),
-            json!({ "question": "Which branch?", "choices": ["main", "dev"] }),
+            json!({ "question_id": question, "question": "Which branch?", "choices": ["main", "dev"] }),
         )));
         assert!(
             matches!(
@@ -2603,7 +2706,7 @@ mod tests {
             PublicEvent::PersonQuestionAnswered,
             Some(4),
             Some(root),
-            json!({ "answer": "dev" }),
+            json!({ "question_id": question, "answer": "dev" }),
         )));
         assert!(echoed.is_empty(), "the editor's own answer is not echoed");
         assert!(rx.try_recv().is_err(), "the turn has not ended yet");
@@ -2894,6 +2997,7 @@ mod tests {
         let [
             Effect::Update(SessionUpdate::AgentMessageChunk { content, .. }),
             Effect::Over(..),
+            Effect::Look,
         ] = &ended[..]
         else {
             panic!("{ended:?}");
@@ -3370,96 +3474,33 @@ mod tests {
             ),
         ] {
             let effects = session.observe(&frame(event.clone(), Some(1), Some(root), data.clone()));
-            let [Effect::Update(SessionUpdate::AgentMessageChunk { content, .. })] =
-                effects.as_slice()
-            else {
+            let [Effect::Tell(said)] = effects.as_slice() else {
                 panic!("{effects:?}")
             };
-            assert!(format!("{content:?}").contains(says), "{content:?}");
+            assert!(said.contains(says), "{said}");
             let theirs = frame(event, Some(2), Some(AgentId::generate()), data.clone());
             assert!(session.observe(&theirs).is_empty());
         }
     }
 
-    // An instruction file a snapshot shows an agent may have changed is put to
-    // the editor once, to accept or leave, naming its folder, path and digest;
-    // the same file at a new digest is asked again, and the question's words
-    // never carry the file's text.
+    // An instruction file holding characters no person can see names them in its title and before
+    // anything else, and its path is shown revealed.
     #[test]
-    fn a_changed_instruction_file_is_put_to_the_editor_once_at_its_digest() {
-        let (mut session, _root) = session();
-        let file = |digest: &str| UnacceptedInstruction {
-            folder: "/home/user/project".to_owned(),
-            path: "AGENTS.md".to_owned(),
-            digest: digest.to_owned(),
-            read_at: oath_core::time::Timestamp::UNIX_EPOCH,
-            invisible: Vec::new(),
-        };
-        session.seed_instructions(&[file("blake3:one")]);
-        let asks = session.unpresented_instructions();
-        assert_eq!(asks.len(), 1);
-        assert_eq!(asks[0].folder, "/home/user/project");
-        assert_eq!(asks[0].digest, "blake3:one");
-        assert!(
-            asks[0].text().contains("not followed"),
-            "{}",
-            asks[0].text()
-        );
-        assert_eq!(asks[0].tool_call_id(), "instruction-AGENTS.md");
-        assert!(session.unpresented_instructions().is_empty(), "put once");
-        session.seed_instructions(&[file("blake3:one")]);
-        assert!(session.unpresented_instructions().is_empty(), "never twice");
-        session.seed_instructions(&[file("blake3:two")]);
-        let again = session.unpresented_instructions();
-        assert_eq!(again.len(), 1, "a new digest is asked again");
-        assert_eq!(again[0].digest, "blake3:two");
-        assert!(again[0].invisible.is_empty());
-        assert_eq!(again[0].title(), "Accept AGENTS.md?");
-        assert_eq!(crate::translate::instruction_answer("accept"), Some(true));
-        assert_eq!(crate::translate::instruction_answer("not_now"), Some(false));
-        assert_eq!(crate::translate::instruction_answer("allow-always"), None);
-        assert_eq!(crate::translate::instruction_options().len(), 2);
-    }
-
-    // A held-back instruction file holding characters no person can see is put
-    // to the editor with their code points named, in its title and before its
-    // question's words, and a changed set of them is asked again; its path is
-    // shown revealed.
-    #[test]
-    fn a_held_back_instruction_file_is_put_to_the_editor_naming_what_it_hides() {
-        let (mut session, _root) = session();
-        let file = |invisible: &[&str]| UnacceptedInstruction {
+    fn an_instruction_file_an_agent_changed_names_what_it_hides() {
+        let ask = InstructionAsk {
             folder: "/home/user/project".to_owned(),
             path: "AGENTS\u{202E}.md".to_owned(),
             digest: "blake3:one".to_owned(),
-            read_at: oath_core::time::Timestamp::UNIX_EPOCH,
-            invisible: invisible.iter().map(|&c| c.to_owned()).collect(),
+            invisible: vec!["U+202E".to_owned(), "U+E0041".to_owned()],
         };
-        session.seed_instructions(&[file(&["U+202E", "U+E0041"])]);
-        let asks = session.unpresented_instructions();
-        assert_eq!(asks.len(), 1);
-        assert_eq!(asks[0].invisible, ["U+202E", "U+E0041"]);
-        let text = asks[0].text();
+        let text = ask.text();
         assert!(
             text.starts_with("It holds characters you cannot see: U+202E, U+E0041."),
             "{text}"
         );
         assert!(text.contains("AGENTS\\u{202E}.md"), "{text}");
         assert!(!text.contains('\u{202E}'), "{text}");
-        assert!(
-            asks[0].title().contains("cannot see"),
-            "{}",
-            asks[0].title()
-        );
-        assert!(!asks[0].title().contains('\u{202E}'));
-        session.seed_instructions(&[file(&["U+202E", "U+E0041"])]);
-        assert!(session.unpresented_instructions().is_empty(), "never twice");
-        session.seed_instructions(&[file(&["U+202E"])]);
-        assert_eq!(
-            session.unpresented_instructions().len(),
-            1,
-            "a changed set is asked again"
-        );
+        assert!(ask.title().contains("cannot see") && !ask.title().contains('\u{202E}'));
     }
 
     // What the editor shows beneath the question is the content as the host
@@ -3521,20 +3562,20 @@ mod tests {
         assert_eq!(asked.digest, "blake3:shown", "at the digest shown");
         assert_eq!(asked.invisible, ["U+E0041"]);
         assert!(serde_json::to_string(&review).unwrap().contains("+ Skip."));
-        let InstructionOffer::Settled(_, status, text) =
+        let InstructionOffer::Settled(status, text) =
             instruction_offer(ask.clone(), shown(None, false))
         else {
             panic!("never asked without its content");
         };
         assert_eq!(status, ToolCallStatus::Failed);
         assert!(text.contains("could not be shown here"), "{text}");
-        let InstructionOffer::Settled(_, status, _) =
+        let InstructionOffer::Settled(status, _) =
             instruction_offer(ask.clone(), Err("refused".to_owned()))
         else {
             panic!("never asked without its content");
         };
         assert_eq!(status, ToolCallStatus::Failed);
-        let InstructionOffer::Settled(_, status, text) =
+        let InstructionOffer::Settled(status, text) =
             instruction_offer(ask, shown(Some("x\n"), true))
         else {
             panic!("an accepted file is not asked");

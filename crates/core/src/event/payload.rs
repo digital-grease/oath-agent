@@ -1638,13 +1638,16 @@ pub struct PersonQuestionAsked {
 pub struct PersonQuestionAnswered {
     /// The question.
     pub question_id: crate::ids::PersonQuestionId,
-    /// The person's words.
+    /// The person's words, or the host's where they declined.
     pub answer: String,
     /// Who answered it.
     pub answered_by: PrincipalId,
     /// The files they gave with it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<GivenFile>,
+    /// Whether they said that they would rather not answer it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub declined: bool,
 }
 
 /// A question ended unanswered: its turn was cancelled, or its session
@@ -6989,6 +6992,7 @@ mod tests {
                 answer: "main".into(),
                 answered_by: crate::principal::LOCAL_USER,
                 files: Vec::new(),
+                declined: false,
             }),
             DomainEvent::PersonQuestionWithdrawn(PersonQuestionWithdrawn {
                 question_id: crate::ids::PersonQuestionId::generate(),

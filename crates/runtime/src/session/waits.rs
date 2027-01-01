@@ -137,6 +137,33 @@ impl InProcessSessionRuntime {
         answer: &str,
         attachments: Vec<crate::editor::Attachment>,
     ) -> RuntimeResult<AnsweredQuestion> {
+        self.settle_question(by, question_id, Some(answer), attachments)
+    }
+
+    /// Record that `by` would rather not answer `question_id`, which its turn goes on with as it does
+    /// with an answer.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::answer_question`].
+    pub fn decline_question(
+        &self,
+        by: PrincipalId,
+        question_id: PersonQuestionId,
+    ) -> RuntimeResult<AnsweredQuestion> {
+        self.settle_question(by, question_id, None, Vec::new())
+    }
+
+    /// `answer` where they gave one, and that they declined where there is none.
+    fn settle_question(
+        &self,
+        by: PrincipalId,
+        question_id: PersonQuestionId,
+        answer: Option<&str>,
+        attachments: Vec<crate::editor::Attachment>,
+    ) -> RuntimeResult<AnsweredQuestion> {
+        let declined = answer.is_none();
+        let answer = answer.unwrap_or(crate::questions::DECLINED);
         let reader = self.db.reader()?;
         let question = question_repo::get(&reader, question_id)?
             .ok_or_else(|| RuntimeError::NotFound(format!("question {question_id}")))?;
@@ -199,6 +226,7 @@ impl InProcessSessionRuntime {
                 answer: answer.clone(),
                 answered_by: by,
                 files,
+                declined,
             }),
         )
         .principal(by)

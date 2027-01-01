@@ -48,6 +48,9 @@ go on in the same way, and end by the same table:
 oath session answer last <question> "use the dev branch" --no-wait --json
 ```
 
+With `--decline` in place of an answer the agent is told that you would rather
+not say, and goes on without.
+
 An answer to a paused session's question is kept, and its turn goes on
 once you resume the session: the command waits for that, or with
 `--no-wait` ends at once with `6`.

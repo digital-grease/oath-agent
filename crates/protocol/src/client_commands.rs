@@ -384,11 +384,11 @@ pub const CLIENT_COMMANDS: &[ClientCommand] = &[
     ClientCommand {
         name: ":decline",
         aliases: &[],
-        arguments: "[<integration>]",
-        help: "decline the sign-in a call waits on, for this session",
+        arguments: "[<integration>|<question>]",
+        help: "say you would rather not answer what your agent asked, or decline the sign-in a call waits on",
         line_shell: SHELL,
         client: CLIENT,
-        editor: Offered::No("the editor asks for a sign-in in its own permission dialog"),
+        editor: Offered::No("the editor asks for each in a dialog of its own"),
         example: ":decline",
     },
     ClientCommand {
@@ -482,6 +482,16 @@ pub const CLIENT_COMMANDS: &[ClientCommand] = &[
         client: CLIENT,
         editor: EDITOR,
         example: ":browser",
+    },
+    ClientCommand {
+        name: ":waiting",
+        aliases: &[],
+        arguments: "",
+        help: "all that waits for you in the session, each with how it is answered",
+        line_shell: Offered::No("`:status` lists what waits, with everything else of the session"),
+        client: Offered::No("`:status` lists what waits, with everything else of the session"),
+        editor: EDITOR,
+        example: ":waiting",
     },
     ClientCommand {
         name: ":proposals",

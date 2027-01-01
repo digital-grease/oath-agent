@@ -559,6 +559,9 @@ pub fn body(event: &DomainEvent) -> Option<Value> {
             if !answered.files.is_empty() {
                 body["files"] = given_files(&answered.files);
             }
+            if answered.declined {
+                body["declined"] = json!(true);
+            }
             Some(body)
         }
         DomainEvent::PersonQuestionWithdrawn(withdrawn) => Some(json!({

@@ -93,6 +93,7 @@ mod rpc;
 mod session;
 mod translate;
 mod undo;
+mod waiting;
 mod wire;
 
 pub use adapter::CLIENT_NAME;
@@ -115,6 +116,12 @@ pub trait Connector: Send + Sync + std::fmt::Debug {
         client_name: &str,
         near: Option<&Path>,
     ) -> Result<(Client, EventStream), String>;
+
+    /// Where what a person put off is kept, for the next time they open the editor; `None` where it is
+    /// not.
+    fn put_off(&self) -> Option<std::path::PathBuf> {
+        None
+    }
 }
 
 /// Speak ACP on `input` and `output` until the editor closes `input`.

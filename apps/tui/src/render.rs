@@ -232,7 +232,7 @@ pub trait Renderer: Send {
         // alone.
         for question in &snapshot.pending_questions {
             self.line(&format!(
-                "question  {} {} (your next line answers it)",
+                "question  {} {} (your next line answers it, `:decline` says you would rather not)",
                 question.question_id,
                 reveal(&question.question)
             ));
@@ -678,16 +678,19 @@ pub fn words(frame: &EventFrame) -> Option<String> {
                     })
                     .unwrap_or_default();
                 if choices.is_empty() {
-                    format!("? {question} (your next line answers it)")
+                    format!("? {question} (your next line answers it, `:decline` says you would rather not)")
                 } else {
                     format!(
-                        "? {question} [{}] (your next line answers it)",
+                        "? {question} [{}] (your next line answers it, `:decline` says you would rather not)",
                         choices.join(" / ")
                     )
                 }
             })
         }
         "session.question.answered" => Some(match oath_protocol::inference_words::given(frame) {
+            _ if frame.data["declined"] == true => {
+                "  you would rather not say, and your agent is told".to_owned()
+            }
             Some(given) => format!("  answered, {given}"),
             None => "  answered".to_owned(),
         }),
@@ -2037,6 +2040,11 @@ mod tests {
             serde_json::json!({ "question_id": "question_1", "answer": "dev" }),
         ));
         assert_eq!(answered, "  answered");
+        let declined = describe(&frame(
+            PublicEvent::PersonQuestionAnswered,
+            serde_json::json!({ "question_id": "question_1", "answer": "no", "declined": true }),
+        ));
+        assert!(declined.contains("rather not say"), "{declined}");
         let files = serde_json::json!([{ "name": "plan.pdf" }, { "name": "a.png" }]);
         let given = |event, mut data: serde_json::Value| {
             data["files"] = files.clone();

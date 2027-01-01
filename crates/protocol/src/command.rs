@@ -149,6 +149,9 @@ pub enum Method {
     /// session's own principal's act, which grants nothing.
     #[serde(rename = "question.answer")]
     QuestionAnswer,
+    /// Say that a person would rather not answer their agent's question.
+    #[serde(rename = "question.decline")]
+    QuestionDecline,
 
     /// Read a task's state.
     #[serde(rename = "task.inspect")]
@@ -397,6 +400,7 @@ impl Method {
             Self::SessionSetSpeed => "session.set_speed",
             Self::ApprovalResolve => "approval.resolve",
             Self::QuestionAnswer => "question.answer",
+            Self::QuestionDecline => "question.decline",
             Self::TaskInspect => "task.inspect",
             Self::AgentInspect => "agent.inspect",
             Self::AgentCancel => "agent.cancel",
@@ -482,6 +486,7 @@ impl Method {
             Self::SessionSetSpeed,
             Self::ApprovalResolve,
             Self::QuestionAnswer,
+            Self::QuestionDecline,
             Self::TaskInspect,
             Self::AgentInspect,
             Self::AgentCancel,
@@ -583,6 +588,7 @@ impl Method {
                 | Self::ArtifactGet
                 | Self::ApprovalResolve
                 | Self::QuestionAnswer
+                | Self::QuestionDecline
                 | Self::PolicyExplain
                 | Self::WorkspaceTrust
                 | Self::WorkspaceUntrust
@@ -1625,6 +1631,14 @@ pub struct QuestionAnswerParams {
     /// The files that go with them, each as [`Method::SessionGiveFile`] named it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<PromptAttachment>,
+}
+
+/// Parameters for [`Method::QuestionDecline`]: the turn that asked goes on, told that its person would
+/// rather not say.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct QuestionDeclineParams {
+    /// Which question.
+    pub question_id: PersonQuestionId,
 }
 
 /// Result of [`Method::QuestionAnswer`]: the session whose turn goes on with
@@ -3400,6 +3414,9 @@ pub enum Request {
     /// See [`QuestionAnswerParams`].
     #[serde(rename = "question.answer")]
     QuestionAnswer(QuestionAnswerParams),
+    /// See [`QuestionDeclineParams`].
+    #[serde(rename = "question.decline")]
+    QuestionDecline(QuestionDeclineParams),
     /// See [`PolicyExplainParams`].
     #[serde(rename = "policy.explain")]
     PolicyExplain(PolicyExplainParams),
@@ -3565,6 +3582,7 @@ impl Request {
             Self::ChangesetReject(_) => Method::ChangesetReject,
             Self::ApprovalResolve(_) => Method::ApprovalResolve,
             Self::QuestionAnswer(_) => Method::QuestionAnswer,
+            Self::QuestionDecline(_) => Method::QuestionDecline,
             Self::PolicyExplain(_) => Method::PolicyExplain,
             Self::WorkspaceTrust(_) => Method::WorkspaceTrust,
             Self::WorkspaceUntrust(_) => Method::WorkspaceUntrust,
@@ -3811,6 +3829,9 @@ pub enum Response {
     /// See [`QuestionAnswerResult`].
     #[serde(rename = "question.answer")]
     QuestionAnswer(QuestionAnswerResult),
+    /// See [`QuestionAnswerResult`]: declining is an answer, and is answered as one.
+    #[serde(rename = "question.decline")]
+    QuestionDecline(QuestionAnswerResult),
     /// See [`PolicyExplainResult`].
     #[serde(rename = "policy.explain")]
     PolicyExplain(PolicyExplainResult),
@@ -3976,6 +3997,7 @@ impl Response {
             Self::ChangesetReject => Method::ChangesetReject,
             Self::ApprovalResolve(_) => Method::ApprovalResolve,
             Self::QuestionAnswer(_) => Method::QuestionAnswer,
+            Self::QuestionDecline(_) => Method::QuestionDecline,
             Self::PolicyExplain(_) => Method::PolicyExplain,
             Self::WorkspaceTrust(_) => Method::WorkspaceTrust,
             Self::WorkspaceUntrust(_) => Method::WorkspaceUntrust,

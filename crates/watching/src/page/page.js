@@ -10,8 +10,26 @@ let seen = null;
 let warned = null;
 let over = false;
 
+// An address with no key: a code is shown, and this page is let in once its person says that it is theirs.
+const visited = async () => {
+  const came = await fetch("/visit", { method: "POST" });
+  const visit = await came.json();
+  if (!came.ok) throw new Error(visit.why);
+  const { ticket, code } = visit;
+  say(`Say where you asked for this that its code is ${code}`);
+  for (;;) {
+    const answer = await fetch("/wait", { method: "POST", body: ticket });
+    const { secret, why } = await answer.json();
+    if (!answer.ok) throw new Error(why);
+    if (secret) return secret;
+  }
+};
 const secret = async () => {
   const key = location.hash.slice(1);
+  if (!key && !sessionStorage.getItem("oath")) {
+    const given = await visited();
+    if (given) sessionStorage.setItem("oath", given);
+  }
   if (key) {
     history.replaceState(null, "", "/");
     const answer = await fetch("/begin", { method: "POST", body: key });

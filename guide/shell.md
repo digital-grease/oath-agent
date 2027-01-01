@@ -172,8 +172,10 @@ waits is said to the turn.
 A question the agent asked you is answered in the input box, but only once
 you choose it: Enter on it in the panel turns the input box to its answer,
 labelled with the question; your next Enter sends it, and Esc turns the box
-back to a prompt. A sign-in is begun by Enter, as `:signin` begins it, and
-declined by `d`, as `:decline` declines it.
+back to a prompt. `d` says that you would rather not answer it, as `:decline`
+does: the agent is told so and goes on without. It is told never to ask for a
+password or a key, and a question that plainly does is not put to you. A sign-in is
+begun by Enter, as `:signin` begins it, and declined by `d` the same way.
 
 In the line shell the same questions are printed with their answers, and
 answered with `:a`, `:a <letter> yes` for a standing rule, and
@@ -291,7 +293,7 @@ back to the input box.
 | Up | the panel | the question or answer above |
 | Down | the panel | the question or answer below |
 | Enter | the panel | on an answer, give it; on an approval, show all its call sends; on a question, answer it in the input box; on a sign-in, sign in |
-| `d` | the panel | deny the selected approval, or decline the sign-in |
+| `d` | the panel | deny the selected approval, or decline the sign-in or the agent's question |
 | `o` | the panel | allow it once, this call only |
 | `t` | the panel | allow it for the task |
 | `s` | the panel | allow it for the session |
@@ -331,7 +333,7 @@ few it can as its `/` commands.
 | `:verbose` | both shells | show each frame raw as well, on and off |
 | `:thinking` | both shells | show what a model says as it works, and its thinking, on and off |
 | `:signin [<integration>]` | both shells | sign in to the MCP server a call waits on, printing the address to open |
-| `:decline [<integration>]` | both shells | decline the sign-in a call waits on, for this session |
+| `:decline [<integration>\|<question>]` | both shells | say you would rather not answer what your agent asked, or decline the sign-in a call waits on |
 | `:show <path>` | both shells | show an instruction file an agent may have changed, as the host read it |
 | `:accept <path>` | both shells | accept the instruction file `:show` showed, as it showed it |
 | `:undo [<turn> \| before <turn>]` | both shells, the editor | show the plan of undoing the latest turn, or the one named and every later one |
@@ -341,6 +343,7 @@ few it can as its `/` commands.
 | `:publish <change set>` | both shells | publish one of the session's change sets |
 | `:programs [resume\|cancel [<program's task>] [--minutes <n> ...]]` | both shells, the editor | list the tasks the session gave agent programs and what each is at; have a paused one go on, with more to work with if you say so; or cancel one |
 | `:browser` | both shells, the editor | watch the browser your agent has, in your own; take it over by hand, for a captcha or a sign-in, and give it back; or stop it |
+| `:waiting` | the editor | all that waits for you in the session, each with how it is answered |
 | `:proposals [yes\|no\|undo] [<number>]` | both shells, the editor | the changes of your settings your agent proposed: list them, show one by its number, apply it with `yes`, let it go with `no`, or see what `undo` would put back |
 | `:tell [<program's task>] <words>` | both shells, the editor | tell an agent program at work something, or answer what it asked; the only one at work, where none is named |
 | `:prompts` | both shells | list the prompts the MCP integrations offer |

@@ -1112,6 +1112,25 @@ impl Shell {
                             }
                             _ => {}
                         }
+                        // The agent's question, which its person would rather not answer.
+                        if let Some(question_id) = declined_question(&line, &questions) {
+                            let client = Arc::clone(&self.client);
+                            let said = said_tx.clone();
+                            tokio::spawn(async move {
+                                let declines =
+                                    oath_protocol::command::QuestionDeclineParams { question_id };
+                                // What came of it is an event's to say.
+                                let lines = match client
+                                    .call(Request::QuestionDecline(declines))
+                                    .await
+                                {
+                                    Ok(_) => Vec::new(),
+                                    Err(error) => vec![format!("(refused: {error})")],
+                                };
+                                let _ = said.send(lines).await;
+                            });
+                            continue;
+                        }
                         // A sign-in started or declined, never a prompt.
                         if let Some(act) = SignInAct::parse(&line) {
                             let integration = match act.integration {
@@ -1125,7 +1144,9 @@ impl Shell {
                                 None => waiting_sign_in,
                             };
                             let Some(integration) = integration else {
-                                renderer.line("(no call of this session waits for a sign-in)");
+                                renderer.line(
+                                    "(no question of your agent's waits, and no call for a sign-in)",
+                                );
                                 continue;
                             };
                             let client = Arc::clone(&self.client);
@@ -2925,6 +2946,31 @@ async fn accept(client: &Client, root: String, path: String, digest: String) -> 
         Ok(_) => vec!["(the host answered something else)".to_owned()],
         Err(error) => vec![format!("(refused: {error})")],
     }
+}
+
+/// The question a `:decline` is of: the one it names, or the oldest that waits where it names nothing and
+/// no call waits for a sign-in, which it then declines.
+fn declined_question(
+    line: &str,
+    questions: &crate::questions::Questions,
+) -> Option<oath_core::ids::PersonQuestionId> {
+    use crate::questions::Question;
+    let rest = line.strip_prefix(":decline")?;
+    if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let rest = rest.trim();
+    if !rest.is_empty() {
+        return rest.parse().ok();
+    }
+    let signs_in = |question: &Question| matches!(question, Question::SignIn(_));
+    if questions.items.iter().any(signs_in) {
+        return None;
+    }
+    questions.items.iter().find_map(|question| match question {
+        Question::Asked(asked) => Some(asked.id),
+        _ => None,
+    })
 }
 
 /// A person's `:signin` or `:decline`.

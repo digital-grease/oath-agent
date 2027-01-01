@@ -784,7 +784,8 @@ fn a_refused_configuration_is_three_through_a_daemon_as_in_process() {
 // turn, by the table, its `--json` lines ending in the result. A paused
 // session's answer is kept and ends `--no-wait` with 6, the turn going on at
 // the resume, which follows it to its end. Another session's question is
-// refused. In process it takes the same flags.
+// refused. Said to be one its person would rather not answer, it is answered so. In process it takes
+// the same flags.
 #[test]
 fn an_answer_follows_the_turn_it_lets_go_on_and_exits_by_the_table() {
     let lab = Lab::new();
@@ -865,7 +866,7 @@ fn an_answer_follows_the_turn_it_lets_go_on_and_exits_by_the_table() {
                 "answer",
                 &session,
                 &second,
-                "origin",
+                "--decline",
                 "--no-wait",
                 "--json",
             ],

@@ -599,6 +599,23 @@
       ]
     },
     {
+      "description": "See [`QuestionDeclineParams`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "question.decline"
+        },
+        "params": {
+          "$ref": "#/$defs/QuestionDeclineParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ]
+    },
+    {
       "description": "See [`PolicyExplainParams`].",
       "type": "object",
       "properties": {
@@ -2850,6 +2867,19 @@
       "description": "Opaque durable identifier of the form `question_<uuid>`.",
       "type": "string",
       "pattern": "^question_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "QuestionDeclineParams": {
+      "description": "Parameters for [`Method::QuestionDecline`]: the turn that asked goes on, told that its person would\nrather not say.",
+      "type": "object",
+      "properties": {
+        "question_id": {
+          "description": "Which question.",
+          "$ref": "#/$defs/PersonQuestionId"
+        }
+      },
+      "required": [
+        "question_id"
+      ]
     },
     "PolicyExplainParams": {
       "description": "Parameters for [`Method::PolicyExplain`].",

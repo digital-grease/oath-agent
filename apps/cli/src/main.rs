@@ -1870,7 +1870,12 @@ enum SessionCommand {
         question: oath_core::ids::PersonQuestionId,
 
         /// Your answer.
-        answer: String,
+        #[arg(required_unless_present = "decline")]
+        answer: Option<String>,
+
+        /// Say that you would rather not answer it: your agent is told so, and goes on without.
+        #[arg(long, conflicts_with_all = ["answer", "paths"])]
+        decline: bool,
 
         #[command(flatten)]
         attached: attaching::Attached,
@@ -2859,6 +2864,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             session,
             question,
             answer,
+            decline: _,
             attached,
             output,
             run,
@@ -2882,14 +2888,12 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                 id: question.to_string(),
             })?;
             let attachments = block_on_multi(attached.here(&runtime, session.id()))?;
-            runtime
-                .answer_question_giving(
-                    oath_core::principal::LOCAL_USER,
-                    asked.id,
-                    answer,
-                    attachments,
-                )
-                .map_err(CliError::Runtime)?;
+            let by = oath_core::principal::LOCAL_USER;
+            match answer {
+                Some(answer) => runtime.answer_question_giving(by, asked.id, answer, attachments),
+                None => runtime.decline_question(by, asked.id),
+            }
+            .map_err(CliError::Runtime)?;
             let paused = oath_store::repository::session::get(
                 &db.reader().map_err(CliError::Store)?,
                 session.id(),

@@ -548,17 +548,23 @@ async fn an_editor_of_the_next_version_is_understood_and_answered_by_this_one() 
         .call(
             "initialize",
             json!({ "protocolVersion": 2, "info": { "name": "newer", "version": "9" },
-                    "capabilities": { "elicitation": { "url": {} } } }),
+                    "capabilities": { "elicitation": { "form": {} } } }),
             &mut Vec::new(),
         )
         .await
         .unwrap();
     assert_eq!(agreed["protocolVersion"], 1);
     std::fs::write(folder.join("AGENTS.md"), "be kind\n").unwrap();
-    editor.open(&folder).await;
-    // It shows a notice, though this version has an editor say so.
+    let servers =
+        json!([{ "name": "no such name", "command": "/bin/true", "args": [], "env": [] }]);
+    let opened = json!({ "cwd": folder, "mcpServers": servers });
+    (editor.call("session/new", opened, &mut Vec::new()).await).expect("a session");
+    // It shows a notice, though this version has an editor say so; and the form it said it does.
     editor
         .until(|m| m["params"]["update"]["sessionUpdate"] == "notice")
+        .await;
+    editor
+        .until(|m| m["method"] == "elicitation/create" && m["params"]["mode"] == "form")
         .await;
     editor.close().await;
     host.stop().await;

@@ -236,18 +236,18 @@ impl TurnRunner<'_> {
                 event_type: oath_core::event::EventType::new("session.question.answered").ok(),
                 ..oath_store::EventQuery::for_session(handle.session_id)
             })?;
-            let files = answers
+            let (files, declined) = answers
                 .into_iter()
                 .find_map(|event| match event.payload {
                     DomainEvent::PersonQuestionAnswered(answer) if answer.question_id == asked => {
-                        Some(answer.files)
+                        Some((answer.files, answer.declined))
                     }
                     _ => None,
                 })
                 .unwrap_or_default();
             let text = format!(
                 "{}{}",
-                crate::questions::answered(&question),
+                crate::questions::answered(&question, declined),
                 crate::questions::answered_with(&files, &|artifact| {
                     String::from_utf8(self.artifacts.get(artifact).ok()?).ok()
                 })

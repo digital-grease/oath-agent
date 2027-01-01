@@ -588,7 +588,7 @@ pub const KEY_BINDINGS: &[KeyBinding] = &[
     KeyBinding {
         keys: "`d`",
         places: &[Place::Panel],
-        help: "deny the selected approval, or decline the sign-in",
+        help: "deny the selected approval, or decline the sign-in or the agent's question",
         action: Action::AnswerDeny,
         chords: &[&[Chord::plain(KeyCode::Char('d'))]],
     },

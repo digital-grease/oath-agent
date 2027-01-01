@@ -2281,6 +2281,21 @@ impl Daemon {
                 ))
             }
 
+            // The person's as an answer is, and grants as little.
+            Request::QuestionDecline(oath_protocol::command::QuestionDeclineParams {
+                question_id,
+            }) => {
+                let by = identified(connection.principal)?;
+                let declined = self.runtime.decline_question(by, question_id)?;
+                self.resume_in_background(declined.session_id);
+                Ok((
+                    Response::QuestionDecline(oath_protocol::command::QuestionAnswerResult {
+                        session_id: declined.session_id,
+                    }),
+                    None,
+                ))
+            }
+
             Request::IntegrationSignIn(oath_protocol::command::IntegrationSignInParams {
                 integration_id,
             }) => {
@@ -4014,6 +4029,7 @@ const fn starts_work(method: Method) -> bool {
             | Method::SessionUndo
             // An answer resumes the turn that waited on it.
             | Method::QuestionAnswer
+            | Method::QuestionDecline
             // A sign-in runs a listener, and its end or a decline resumes
             // the turns that waited.
             | Method::IntegrationSignIn

@@ -669,11 +669,17 @@ fn a_prompt_is_held_while_a_question_waits_however_it_begins_or_wherever_it_was_
 // The agent's question is never answered by a prompt typed before the person
 // chose it: that prompt is held; Enter on it in the panel turns the input box
 // to its answer, labelled with it, the next Enter sending it by `:answer`, and
-// Esc turns it back to a prompt.
+// Esc turns it back to a prompt. `d` says that they would rather not.
 #[test]
 fn the_agents_question_is_answered_only_once_the_person_chose_it() {
     let mut state = client((120, 40));
     question(&mut state);
+    ctrl(&mut state, 'q');
+    assert_eq!(
+        sends(&key(&mut state, KeyCode::Char('d'))),
+        vec![format!(":decline {QUESTION}")]
+    );
+    key(&mut state, KeyCode::Esc);
     assert!(enter(&mut state, "main").is_empty(), "held, not the answer");
     assert_eq!(state.held.as_deref(), Some("main"));
     assert!(enter(&mut state, ":drop").is_empty());

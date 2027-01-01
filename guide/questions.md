@@ -70,6 +70,16 @@ It is hidden from the program again at once, and you are told: a program that
 reads the file the instant it changes may still have seen it.
 [What you save while a program runs](sandbox.md#what-you-save-while-a-program-runs)
 
+### It asked me for a password. Do I give it?
+
+No. What you answer is kept with the session and sent to the model. An agent is
+told never to ask for one, and a question that plainly does is refused to it.
+One put another way may still reach you.
+Give a deployment's key with `oath model key set`, sign in to a server with `oath
+extension login`, and sign in to a site in [the browser's own
+page](browser.md#where-you-are-signed-in). You can say that you would rather not
+answer: `:decline` in the shell, or decline the form in your editor.
+
 ### Can it undo what it did?
 
 `:undo` shows what undoing the latest turn would change, and `:restore` does

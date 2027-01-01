@@ -506,13 +506,19 @@ def client_commands(t, problems, ok):
         a = re.search(r'arguments: "((?:[^"\\]|\\.)*)"', block)
         h = re.search(r'help: "((?:[^"\\]|\\.|\\\n)*)"', block, re.S)
         s = re.search(r'line_shell: ([A-Z_]+|Offered::[A-Za-z]+)', block)
+        f = re.search(r'client: ([A-Z_]+|Offered::[A-Za-z]+)', block)
         e = re.search(r'editor: ([A-Z_]+|Offered::[A-Za-z]+)', block)
-        if not (n and a and h and s and e):
+        if not (n and a and h and s and f and e):
             problems.append(f"CLIENT_COMMANDS: a command not read: {block[:60]!r}")
             continue
-        where = 'both shells' if s.group(1) in ('SHELL', 'Offered::Yes') else 'the full-screen client'
-        if e.group(1) in ('EDITOR', 'Offered::Yes'):
-            where += ', the editor'
+        in_shell = s.group(1) in ('SHELL', 'Offered::Yes')
+        in_client = f.group(1) in ('CLIENT', 'Offered::Yes')
+        where = ', '.join(name for name, offered in (
+            ('both shells', in_shell and in_client),
+            ('the line shell', in_shell and not in_client),
+            ('the full-screen client', in_client and not in_shell),
+            ('the editor', e.group(1) in ('EDITOR', 'Offered::Yes')),
+        ) if offered)
         typed = n.group(1) if not a.group(1) else f"{n.group(1)} {a.group(1)}"
         cells = [f"`{typed}`", where, rust_text(h.group(1))]
         cc_rows.append('| ' + ' | '.join(c.replace('|', '\\|') for c in cells) + ' |')

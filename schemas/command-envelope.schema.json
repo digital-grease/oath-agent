@@ -153,6 +153,11 @@
           "const": "question.answer"
         },
         {
+          "description": "Say that a person would rather not answer their agent's question.",
+          "type": "string",
+          "const": "question.decline"
+        },
+        {
           "description": "Read a task's state.",
           "type": "string",
           "const": "task.inspect"

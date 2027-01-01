@@ -200,13 +200,62 @@ async fn carried_out(
     };
     match client.call(Request::SettingAnswer(params)).await {
         Ok(Response::SettingAnswer(done)) => {
-            let mut lines: Vec<String> = done.notices.clone();
-            lines.push(settled(number, &done, answer, way));
+            let lines = came_of(number, &done, answer, way);
             Ok(lines.into_iter().map(|line| format!("({line})")).collect())
         }
         Ok(_) => Err("the host answered something else".to_owned()),
         Err(error) => Err(error.to_string()),
     }
+}
+
+/// What a person is told once `answer` to proposal `number` was taken, a line each.
+#[must_use]
+pub fn came_of(
+    number: u32,
+    done: &SettingAnswerResult,
+    answer: SettingAnswer,
+    way: Way,
+) -> Vec<String> {
+    let mut lines = done.notices.clone();
+    lines.push(settled(number, done, answer, way));
+    lines
+}
+
+/// The proposals of `session` that wait, each with what a person is to be shown before they answer.
+///
+/// # Errors
+///
+/// The host's refusal, or the connection's loss: how many wait is then not known.
+pub async fn waiting(
+    client: &Client,
+    session: SessionId,
+) -> Result<Vec<(SettingProposalEntry, SettingProposalShown)>, crate::client::ClientError> {
+    let ask = async |params: SettingProposalsParams| {
+        Ok::<_, crate::client::ClientError>(
+            match client.call(Request::SettingProposals(params)).await? {
+                Response::SettingProposals(result) => result,
+                _ => SettingProposalsResult::default(),
+            },
+        )
+    };
+    let listed = ask(SettingProposalsParams {
+        session_id: Some(session),
+        waiting: true,
+        ..SettingProposalsParams::default()
+    })
+    .await?;
+    let mut all = Vec::new();
+    for one in listed.proposals.into_iter().rev() {
+        let found = ask(SettingProposalsParams {
+            proposal: Some(one.proposal),
+            ..SettingProposalsParams::default()
+        })
+        .await?;
+        if let Some(shown) = found.shown.filter(|shown| !shown.undoing) {
+            all.push((one, shown));
+        }
+    }
+    Ok(all)
 }
 
 /// What a person is shown of one: the host's words, the agent's reason apart and said to be its, and

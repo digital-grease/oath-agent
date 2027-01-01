@@ -1224,6 +1224,56 @@ async fn an_answer_grants_nothing_and_an_effect_still_needs_its_approval() {
     assert!(resumed.waiting_on_question.is_none());
 }
 
+// A question its person would rather not answer is over as an answered one is, recorded as declined, and
+// the turn goes on, told so in the host's words. One that asks for a secret is never put to them, since
+// what they answer is kept and sent to a model.
+#[tokio::test]
+async fn a_declined_question_lets_the_turn_go_on_and_one_for_a_secret_is_put_to_nobody() {
+    let lab = Lab::new();
+    let (host, session_id) = started(
+        &lab,
+        &[
+            ask("Who is the customer?", &[]),
+            ask("What is your GitHub password?", &[]),
+            text("done without either"),
+        ],
+    )
+    .await;
+    let waited = host
+        .prompt(session_id, "write the letter", Cancellation::new())
+        .await
+        .unwrap();
+    let question_id = waited.waiting_on_question.unwrap();
+    let person = lab.person(session_id);
+    assert!(matches!(
+        host.decline_question(PrincipalId::generate(), question_id),
+        Err(RuntimeError::Refused(why)) if why.contains("another principal")
+    ));
+    host.decline_question(person, question_id).unwrap();
+    assert!(host.decline_question(person, question_id).is_err());
+    let resumed = host.resume(session_id, Cancellation::new()).await.unwrap();
+    assert_eq!(resumed.outcome, LoopOutcome::TurnComplete);
+    assert_eq!(
+        resumed.assistant_message.as_deref(),
+        Some("done without either")
+    );
+    let events = lab.events(session_id);
+    let of_questions: Vec<&DomainEvent> = (events.iter())
+        .map(|event| &event.payload)
+        .filter(|payload| {
+            matches!(
+                payload,
+                DomainEvent::PersonQuestionAsked(_) | DomainEvent::PersonQuestionAnswered(_)
+            )
+        })
+        .collect();
+    assert!(
+        matches!(of_questions.as_slice(), [DomainEvent::PersonQuestionAsked(_),
+            DomainEvent::PersonQuestionAnswered(answered)] if answered.declined),
+        "{of_questions:?}"
+    );
+}
+
 // Only the session's own principal answers its questions, and an answer is
 // bounded.
 #[tokio::test]

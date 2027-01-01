@@ -43,6 +43,78 @@ struct Door {
     key: Mutex<Option<String>>,
     /// What the page that gave it has.
     secret: String,
+    /// Those at the door of a page whose address has no key.
+    visitors: Option<Visitors>,
+}
+
+/// Who came to a page whose address lets nobody in: each is shown a code, and one is let in once its
+/// person says, somewhere else, that theirs shows it.
+#[derive(Debug)]
+struct Visitors {
+    /// Each one's ticket, and the code it is shown.
+    came: Mutex<Vec<(String, String)>>,
+    /// What its person said of them.
+    said: watch::Sender<Entry>,
+    /// Told each code as it is shown.
+    told: tokio::sync::mpsc::Sender<String>,
+}
+
+/// Whom a page's person let in, and whom they did not.
+#[derive(Debug, Clone, Default)]
+struct Entry {
+    /// The ticket that was let in.
+    let_in: Option<String>,
+    /// Those that are not theirs, or of which they said nothing.
+    refused: Vec<String>,
+}
+
+/// The most that may come before one is let in. **Provisional**: a person opens it twice at most, and
+/// whoever else is on this computer is not to have them asked without end.
+const MOST_VISITORS: usize = 5;
+
+/// How long a visitor waits at one asking. **Provisional**: within what any browser waits.
+const AT_THE_DOOR: Duration = Duration::from_secs(8);
+
+/// What lets one in to a page whose address has no key.
+#[derive(Debug)]
+pub struct Doorkeeper {
+    door: std::sync::Weak<Door>,
+    codes: tokio::sync::mpsc::Receiver<String>,
+}
+
+impl Doorkeeper {
+    /// The next code somebody was shown; none once the page is over.
+    pub async fn next(&mut self) -> Option<String> {
+        self.codes.recv().await
+    }
+
+    /// Let in whoever was shown `code`: its person said it is theirs. Nobody else is from then on.
+    pub fn let_in(&self, code: &str) {
+        self.says(code, |entry, ticket| {
+            if entry.let_in.is_none() {
+                entry.let_in = Some(ticket);
+            }
+        });
+    }
+
+    /// Whoever was shown `code` is told that they are not let in: it is not its person's, or they said
+    /// nothing of it. Opened again, it is another's, with a code of its own.
+    pub fn refuse(&self, code: &str) {
+        self.says(code, |entry, ticket| entry.refused.push(ticket));
+    }
+
+    fn says(&self, code: &str, what: impl FnOnce(&mut Entry, String)) {
+        let door = self.door.upgrade();
+        let Some(visitors) = door.as_ref().and_then(|door| door.visitors.as_ref()) else {
+            return;
+        };
+        let came = visitors.came.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((ticket, _)) = came.iter().find(|(_, shown)| shown == code) {
+            visitors
+                .said
+                .send_modify(|entry| what(entry, ticket.clone()));
+        }
+    }
 }
 
 /// A request that was asked.
@@ -111,16 +183,44 @@ impl Page {
     ///
     /// Why this machine gives it no place.
     pub async fn open() -> std::io::Result<Self> {
+        Self::with(Some(random()?), None).await
+    }
+
+    /// One whose address lets nobody in, with what does: whoever opens it is shown a code.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::open`].
+    pub async fn with_a_code() -> std::io::Result<(Self, Doorkeeper)> {
+        let (told, codes) = tokio::sync::mpsc::channel(MOST_VISITORS);
+        let visitors = Visitors {
+            came: Mutex::default(),
+            said: watch::Sender::new(Entry::default()),
+            told,
+        };
+        let page = Self::with(None, Some(visitors)).await?;
+        let door = Arc::downgrade(&page.door);
+        Ok((page, Doorkeeper { door, codes }))
+    }
+
+    async fn with(key: Option<String>, visitors: Option<Visitors>) -> std::io::Result<Self> {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
         let at = listener.local_addr()?.to_string();
         Ok(Self {
             listener,
             at,
             door: Arc::new(Door {
-                key: Mutex::new(Some(random()?)),
+                key: Mutex::new(key),
                 secret: random()?,
+                visitors,
             }),
         })
+    }
+
+    /// Where it is, which lets nobody in.
+    #[must_use]
+    pub fn place(&self) -> String {
+        format!("http://{}/", self.at)
     }
 
     /// Its address, with the key that lets one page in. None once it was given.
@@ -207,6 +307,13 @@ async fn answered(asked: &Asked, at: &str, door: &Door, watched: &dyn Watched) -
     if asked.method != "POST" || !from_here {
         return Answer::refused("403 Forbidden", "that is asked from its own page alone");
     }
+    if let Some(visitors) = &door.visitors {
+        match asked.path.as_str() {
+            "/visit" => return visitors.comes(),
+            "/wait" => return visitors.waits(&asked.body, &door.secret).await,
+            _ => {}
+        }
+    }
     if asked.path == "/begin" {
         let given = String::from_utf8_lossy(&asked.body).into_owned();
         let mut key = door.key.lock().unwrap_or_else(PoisonError::into_inner);
@@ -227,6 +334,68 @@ async fn answered(asked: &Asked, at: &str, door: &Door, watched: &dyn Watched) -
         Ok(came) => Answer::of("application/json", &came.to_string()),
         Err(why) => Answer::refused("409 Conflict", &why),
     }
+}
+
+impl Visitors {
+    /// Somebody opened the page: they are shown a code, of which its person is told.
+    fn comes(&self) -> Answer {
+        let shut = Answer::refused(
+            "403 Forbidden",
+            "this page was opened already; ask for the browser again where you asked for it",
+        );
+        let mut came = self.came.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.said.borrow().let_in.is_some() || came.len() >= MOST_VISITORS {
+            return shut;
+        }
+        let Ok((ticket, code)) = random().and_then(|ticket| Ok((ticket, a_code()?))) else {
+            return shut;
+        };
+        if self.told.try_send(code.clone()).is_err() {
+            return shut;
+        }
+        came.push((ticket.clone(), code.clone()));
+        Answer::of(
+            "application/json",
+            &json!({ "ticket": ticket, "code": code }).to_string(),
+        )
+    }
+
+    /// Whoever has `ticket` waits to be let in: the page's own secret once they are, and nothing where
+    /// nobody said so yet.
+    async fn waits(&self, ticket: &[u8], secret: &str) -> Answer {
+        let ticket = String::from_utf8_lossy(ticket).into_owned();
+        let is = |other: &str| is_the_same(other, &ticket);
+        let mut said = self.said.subscribe();
+        let settled = said.wait_for(|entry| {
+            entry.let_in.is_some() || entry.refused.iter().any(|refused| is(refused))
+        });
+        let entry = match tokio::time::timeout(AT_THE_DOOR, settled).await {
+            Err(_) => {
+                return Answer::of("application/json", &json!({ "secret": null }).to_string());
+            }
+            Ok(entry) => entry.map(|entry| entry.clone()).unwrap_or_default(),
+        };
+        if entry.let_in.as_deref().is_some_and(is) {
+            return Answer::of("application/json", &json!({ "secret": secret }).to_string());
+        }
+        let why = if entry.refused.iter().any(|refused| is(refused)) {
+            "you did not say that this page is yours; load it again to be asked again"
+        } else {
+            "another page was let in"
+        };
+        Answer::refused("403 Forbidden", why)
+    }
+}
+
+/// A code a person compares at a glance: six digits, in two threes.
+fn a_code() -> std::io::Result<String> {
+    use ring::rand::SecureRandom as _;
+    let mut bytes = [0u8; 8];
+    ring::rand::SystemRandom::new()
+        .fill(&mut bytes)
+        .map_err(|_| std::io::Error::other("this machine gives no random bytes"))?;
+    let number = u64::from_le_bytes(bytes) % 1_000_000;
+    Ok(format!("{:03} {:03}", number / 1_000, number % 1_000))
 }
 
 #[derive(Deserialize)]
@@ -372,6 +541,22 @@ pub async fn show(
         port,
         opened,
     })
+}
+
+/// Serve a page of `watched` until `over` is `true` or whoever tells that is gone, at an address that lets
+/// nobody in: where it is, and what lets one in.
+///
+/// # Errors
+///
+/// As [`show`].
+pub async fn show_with_a_code(
+    watched: Arc<dyn Watched>,
+    over: watch::Receiver<bool>,
+) -> std::io::Result<(String, Doorkeeper)> {
+    let (page, keeper) = Page::with_a_code().await?;
+    let place = page.place();
+    tokio::spawn(page.serve(watched, over));
+    Ok((place, keeper))
 }
 
 /// Open `address` in its person's browser, by a file that only they can read, so that no program
@@ -572,5 +757,74 @@ mod tests {
             assert!(!SCRIPT.contains(never), "{never}");
         }
         assert!(!PAGE.contains("onclick") && !PAGE.contains("<script>"));
+    }
+
+    // An address with no key lets nobody in: whoever opens it is shown a code of their own, and the one
+    // whose code its person says is theirs is let in, and nobody else, before or after.
+    #[tokio::test]
+    async fn an_address_with_no_key_lets_in_whoever_shows_the_code_its_person_names() {
+        let (over, until) = watch::channel(false);
+        let (place, mut keeper) = show_with_a_code(Arc::new(One::default()), until)
+            .await
+            .unwrap();
+        let at = place
+            .trim_start_matches("http://")
+            .trim_end_matches('/')
+            .to_owned();
+        assert!(!place.contains('#'));
+        let headers = format!("host: {at}\r\norigin: http://{at}\r\n");
+        let visit = async || -> Value {
+            let (_, body) = ask(&at, "POST", "/visit", &headers, "").await;
+            serde_json::from_str(&body).unwrap()
+        };
+        let (one, two) = (visit().await, visit().await);
+        let codes = [keeper.next().await.unwrap(), keeper.next().await.unwrap()];
+        assert_eq!(
+            [&codes[0], &codes[1]],
+            [one["code"].as_str().unwrap(), two["code"].as_str().unwrap()]
+        );
+        let (status, _) = ask(&at, "POST", "/begin", &headers, "").await;
+        assert!(status.contains("403"), "{status}");
+        keeper.refuse(&codes[0]);
+        let wait = async |of: &Value| {
+            ask(
+                &at,
+                "POST",
+                "/wait",
+                &headers,
+                of["ticket"].as_str().unwrap(),
+            )
+            .await
+        };
+        let (_, why) = wait(&one).await;
+        assert!(why.contains("load it again"), "{why}");
+        keeper.let_in(&codes[1]);
+        assert!(wait(&one).await.0.contains("403"));
+        let (_, body) = wait(&two).await;
+        let secret = serde_json::from_str::<Value>(&body).unwrap()["secret"].clone();
+        let with = format!("{headers}x-oath: {}\r\n", secret.as_str().unwrap());
+        assert!(
+            ask(&at, "POST", "/list", &with, "{}")
+                .await
+                .0
+                .contains("200")
+        );
+        assert!(
+            ask(&at, "POST", "/visit", &headers, "")
+                .await
+                .0
+                .contains("403")
+        );
+        keeper.let_in(&codes[0]);
+        assert!(
+            wait(&one).await.0.contains("403"),
+            "the first to be let in is the only one"
+        );
+        over.send(true).unwrap();
+        assert_eq!(
+            keeper.next().await,
+            None,
+            "over, so nobody is asked about it"
+        );
     }
 }

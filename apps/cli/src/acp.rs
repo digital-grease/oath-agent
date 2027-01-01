@@ -35,6 +35,10 @@ pub(crate) struct Starting {
 
 #[async_trait::async_trait]
 impl oath_acp::Connector for Starting {
+    fn put_off(&self) -> Option<PathBuf> {
+        crate::accounts::state_root().map(|state| state.join("editor-put-off.json"))
+    }
+
     async fn connect(
         &self,
         client_name: &str,

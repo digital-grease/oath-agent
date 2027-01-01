@@ -26,6 +26,7 @@ mod detach_attach;
 mod doctor;
 mod editor_protocol;
 mod editor_undo;
+mod editor_waiting;
 mod egress_forwarder;
 mod eval_commands;
 mod examples;

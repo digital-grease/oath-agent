@@ -98,9 +98,25 @@ CodeCompanion.nvim, and any other ACP client, can run the same command,
   to be read at once, and `/next <words>` waits for the turn to end and starts
   one of its own. An editor that sends no second prompt until the first has ended
   keeps it itself; `oath session say` from a terminal reaches the turn meanwhile.
-- **Answering.** A question the agent's work asks is put to you in the
-  editor, with "once", "for the task" or "no". A standing answer is given
+- **Answering.** What the agent's work needs your permission for is put to you
+  in the editor, with "once", "for the task" or "no". A standing answer is given
   in the shell or with `oath approval resolve`.
+- **What only you can say.** Some editors answer a permission question by
+  themselves, when set to. So what holds from then on, or says what is so, is a
+  form instead, which no editor fills in for you: whether to trust the folder,
+  whether to follow an instruction file an agent may have changed, a changed tool
+  of a server, which project a memory is for, whether something really happened, a
+  change of your settings. Your agent's own questions are forms too: choose an
+  answer, write your own, answer in the chat, or decline, and it is told that you
+  would rather not say. An editor that shows no forms has each said in the chat,
+  with the command to type.
+- **What waits for you.** `/waiting` lists all of it, each with how it is
+  answered. A form you close is still waiting. "Not now" puts it away for this
+  folder until the thing itself changes.
+- **What is only news**, a wait for a provider's limit, another model answering, a
+  pause, private data read, your settings taken up, is a notice where your editor
+  shows them, and a line in brackets where it does not. It is said as it happens,
+  and not again when you load the session.
 - **Cancelling.** The editor's cancel ends the turn at once, a command it
   was running included, and the prompt ends "cancelled", as does an undo or a
   file's password you were asked for.
@@ -120,13 +136,18 @@ CodeCompanion.nvim, and any other ACP client, can run the same command,
   has a paused one go on and `/programs cancel` ends one.
 - **The browser your agent has.** `/browser` opens a page in your own that shows
   it live, where you can [take it over](browser.md#watching-it-and-taking-it-over)
-  by hand and give it back.
-- **Changes of your settings.** One your agent [proposes](proposals.md) is said as
-  it comes, and waits for you. `/proposals` lists them, `/proposals 3` shows one,
-  and `/proposals yes 3` or `no 3` answers it. oath never puts it to you as one of
-  your editor's own permission questions, which an editor may answer by itself.
+  by hand and give it back. Where your editor opens the page itself, its address
+  lets nobody in: the page shows a code, and shows the browser once you say in the
+  editor that yours shows that code.
+- **Signing in to a server.** Say yes, and your editor opens the server's own
+  sign-in page if it can. Otherwise its address is in the call, to open yourself.
+- **Changes of your settings.** One your agent [proposes](proposals.md) comes as a
+  form that shows it whole, to apply, let go or leave for later. Without forms it
+  is said as it comes: `/proposals` lists them, `/proposals 3` shows one, and
+  `/proposals yes 3` or `no 3` answers it, which works everywhere. oath never puts
+  it to you as one of your editor's own permission questions.
 - **Commands.** `/undo`, `/undo <turn>`, `/undo before <turn>`, `/redo`,
-  `/tell`, `/programs`, `/browser`, `/proposals`, `/now` and `/next`, and each MCP prompt as `/mcp.<integration>.<prompt>`, are offered as
+  `/tell`, `/programs`, `/browser`, `/proposals`, `/waiting`, `/now` and `/next`, and each MCP prompt as `/mcp.<integration>.<prompt>`, are offered as
   the editor's commands.
 - **Files.** A picture, a recording or a file you put in a prompt is given to
   the agent, a file you link from outside the folder too

@@ -84,6 +84,7 @@ fn answer(
                 question_id,
                 answer: words.to_owned(),
                 answered_by: b.principal_id,
+                declined: false,
                 files: Vec::new(),
             }),
         )

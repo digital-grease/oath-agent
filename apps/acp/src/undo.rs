@@ -446,7 +446,8 @@ mod tests {
                 "proposals",
                 "redo",
                 "tell",
-                "undo"
+                "undo",
+                "waiting"
             ]
         );
         assert!(makes("restore"));
@@ -488,6 +489,7 @@ mod tests {
                     || of_programs(&typed)
                     || after(&typed, "/browser").is_some()
                     || after(&typed, "/proposals").is_some()
+                    || after(&typed, "/waiting").is_some()
                     || crate::adapter::saying(&typed).is_ok_and(|(words, _)| words != typed),
                 "{typed} is not read as a command"
             );

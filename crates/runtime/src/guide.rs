@@ -398,10 +398,13 @@ impl Asked {
 #[must_use]
 pub fn find(asked: &str, most: usize) -> Vec<Said> {
     let mut asked = spelled(asked);
+    // A verb of two words is a noun of one: what says how to *back up* is headed *Backup*.
+    let joined: Vec<String> = asked.windows(2).map(<[String]>::concat).collect();
     if asked.iter().any(|w| !OF_A_QUESTION.contains(&w.as_str())) {
         asked.retain(|word| !OF_A_QUESTION.contains(&word.as_str()));
     }
-    let mut asked: Vec<String> = asked.iter().map(|word| root_of(word)).collect();
+    let asked = asked.iter().chain(&joined);
+    let mut asked: Vec<String> = asked.map(|word| root_of(word)).collect();
     asked.sort();
     asked.dedup();
     let asked: Vec<Asked> = asked.into_iter().map(Asked::of).collect();

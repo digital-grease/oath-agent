@@ -692,8 +692,8 @@ pub(crate) struct Answering {
     pub(crate) session: SessionId,
     /// The question answered.
     pub(crate) question: oath_core::ids::PersonQuestionId,
-    /// The person's words.
-    pub(crate) answer: String,
+    /// The person's words; none where they would rather not say.
+    pub(crate) answer: Option<String>,
     /// The files they gave with them.
     pub(crate) attachments: Vec<oath_protocol::command::PromptAttachment>,
     /// How the turn is reported.
@@ -733,11 +733,16 @@ pub(crate) async fn answer(answering: Answering) -> Result<(), CliError> {
             id: question.to_string(),
         });
     }
-    let request = Request::QuestionAnswer(oath_protocol::command::QuestionAnswerParams {
-        question_id: question,
-        answer,
-        attachments,
-    });
+    let request = match answer {
+        Some(answer) => Request::QuestionAnswer(oath_protocol::command::QuestionAnswerParams {
+            question_id: question,
+            answer,
+            attachments,
+        }),
+        None => Request::QuestionDecline(oath_protocol::command::QuestionDeclineParams {
+            question_id: question,
+        }),
+    };
     if waits.snapshot.session.status == oath_protocol::dto::SessionState::Paused {
         if output.no_wait {
             let (client, _events) =

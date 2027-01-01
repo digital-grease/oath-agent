@@ -228,6 +228,64 @@ fn a_change_is_answered_by_what_is_typed_in_an_editor_and_never_by_the_editor() 
     assert!(!all.contains("session/request_permission"), "{all}");
 }
 
+// Where the editor shows its person a form, one that a yes applies is put to them by it, whole, once it
+// is proposed: no editor answers one for them. One that is theirs to make by hand is only said.
+#[test]
+fn a_change_is_answered_by_a_form_in_an_editor_that_shows_one() {
+    let lab = Lab::new();
+    let config = lab.path("config/oath/config.toml");
+    let theme = serde_json::json!([{ "key": "shell.theme", "to": "nord" }]);
+    let runs = serde_json::json!([{ "key": "notify.command", "to": ["/bin/true"] }]);
+    lab.declare(&lab.script("script.json", &[proposing(theme), answer("asked")]));
+    let _daemon = lab.daemon_from(Path::new(env!("CARGO_BIN_EXE_oath")), None);
+    let mut editor = At::start(&lab, &["acp"]);
+    let ask = |id: u32, method: &str, params: serde_json::Value| {
+        serde_json::json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params })
+            .to_string()
+    };
+    let can = serde_json::json!({ "protocolVersion": 1,
+                                  "clientCapabilities": { "elicitation": { "form": {} } } });
+    editor.type_in(&ask(1, "initialize", can), "\"id\":1");
+    let folder = lab.path("ws").display().to_string();
+    let opens = serde_json::json!({ "cwd": folder, "mcpServers": [] });
+    let opened = editor.type_in(&ask(2, "session/new", opens), "\"id\":2");
+    let lines = |printed: &str| -> Vec<serde_json::Value> {
+        printed
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect()
+    };
+    let session = (lines(&opened).iter().find(|line| line["id"] == 2))
+        .and_then(|line| line["result"]["sessionId"].as_str().map(str::to_owned))
+        .unwrap();
+    let says = |id: u32, text: &str| {
+        let words = serde_json::json!([{ "type": "text", "text": text }]);
+        let params = serde_json::json!({ "sessionId": session, "prompt": words });
+        ask(id, "session/prompt", params)
+    };
+    let asked = editor.type_in(&says(3, "make it blue"), "elicitation/create");
+    lab.script("script.json", &[proposing(runs), answer("asked again")]);
+    let form = (lines(&asked).into_iter())
+        .find(|line| line["method"] == "elicitation/create")
+        .unwrap();
+    let message = form["params"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("  `shell.theme`: ") && message.contains("\"you asked for it\""),
+        "{message}"
+    );
+    assert!(!config.exists());
+    let result = serde_json::json!({ "action": "accept", "content": { "answer": "yes" } });
+    let yes = serde_json::json!({ "jsonrpc": "2.0", "id": form["id"], "result": result });
+    editor.type_in(&yes.to_string(), "proposal 1 is applied: it holds");
+    assert!(std::fs::read_to_string(&config).unwrap().contains("nord"));
+
+    let hand = editor.type_in(&says(4, "run a program"), "yours to make by hand");
+    assert!(hand.contains("`/proposals 2` shows it"), "{hand}");
+    assert!(!hand.contains("elicitation/create"), "{hand}");
+    let waits = editor.type_in(&says(5, "/waiting"), "\"id\":5");
+    assert!(waits.contains("`notify.command`"), "{waits}");
+}
+
 // A model server is set up by its person's own hand: the setting's name is typed, its key is asked for
 // where nobody else reads and is kept where the binding says, and it is asked something at their word.
 // The agent hears whether it answered; the key is in nothing that is printed, recorded or sent to a

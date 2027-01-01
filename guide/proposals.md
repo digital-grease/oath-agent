@@ -32,7 +32,8 @@ profile, a theme.
 
 `:proposals` alone lists those that wait, and so do `/proposals` and `oath
 proposal`. A yes is to what you were shown last: if you edit the file in between,
-oath shows you again what the change would do now. What you say yes to holds from
+oath shows you again what the change would do now. An editor that shows forms puts
+one that a yes applies to you as a form too, whole. What you say yes to holds from
 the next turn on, with no restart, and whatever else you have changed in the
 file goes on waiting for [`oath config reload`](configuration.md#when-a-change-takes-effect).
 
