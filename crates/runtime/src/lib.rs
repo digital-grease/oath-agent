@@ -826,6 +826,12 @@ pub fn host_run_folder() -> Option<std::path::PathBuf> {
     use oath_execution::program_agent::start;
     start::host_folder(&start::default_root()?)
 }
+/// The body of the step that lays a sandbox's covers again, which the installed binary's hidden
+/// subcommand runs from outside it.
+pub use oath_execution::sandbox::covers::{
+    OWN_EXECUTABLE, SUBCOMMAND as COVERS_SUBCOMMAND, laid_by as covers_laid_by,
+    run as run_covers_step,
+};
 /// The Landlock step's body, which the installed binary's hidden subcommand
 /// runs inside a sandbox before its command.
 pub use oath_execution::sandbox::landlock::{

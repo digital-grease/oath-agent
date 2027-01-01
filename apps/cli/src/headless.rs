@@ -1014,6 +1014,7 @@ pub(crate) fn turn_of_store(
         })
         .map_err(CliError::Store)?;
     let mut frames = Vec::new();
+    let mut begun = false;
     let mut ended = Ended {
         turn: Some(turn),
         ..Ended::default()
@@ -1046,9 +1047,15 @@ pub(crate) fn turn_of_store(
             recorded_at: Some(envelope.recorded_at),
             data,
         };
-        if turn_of(&frame) != Some(turn) {
+        // What changed under a running process is of no turn, and told with
+        // the one it happened in.
+        let meanwhile = begun && ended.outcome.is_none();
+        if turn_of(&frame) != Some(turn)
+            && !(meanwhile && frame.event == PublicEvent::SandboxCoverChanged)
+        {
             continue;
         }
+        begun = true;
         if frame.event == PublicEvent::TurnCompleted {
             ended = Ended::of(Some(turn), &frame.data);
         }

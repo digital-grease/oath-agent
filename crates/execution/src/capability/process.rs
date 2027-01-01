@@ -1487,6 +1487,11 @@ impl ProcessCapability for LocalProcess {
             summary.push('\n');
             summary.push_str(limit_notice(limit));
         }
+        // Ended by the host, since what it is kept from could not be kept.
+        if let Some(why) = &supervised.uncovered {
+            summary.push('\n');
+            summary.push_str(&uncovered_notice(why));
+        }
         // What it created that the host set aside, told in its result.
         if let Some(notice) = crate::protected::notice(&supervised.protected_paths) {
             summary.push('\n');
@@ -1888,6 +1893,14 @@ pub fn authorizes_launch(authorization: &Authorization, extension_id: ExtensionI
     authorization
         .process()
         .is_some_and(|process| process.extension_id == Some(extension_id))
+}
+
+/// What an agent is told of a process the host ended since one of its sandbox's
+/// covers could not be laid again, or what it kept out may have been taken in:
+/// where a reached bound is ([`limit_notice`]).
+#[must_use]
+pub fn uncovered_notice(why: &str) -> String {
+    format!("The host ended it: {why}. What it had done by then stays done.")
 }
 
 /// What an agent is told of a bound its process's sandbox reached: in `exec`'s

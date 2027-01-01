@@ -119,6 +119,7 @@
 pub mod client;
 pub mod client_commands;
 pub mod command;
+pub mod cover_words;
 pub mod cursor;
 pub mod dto;
 pub mod envelope;

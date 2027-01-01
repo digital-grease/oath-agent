@@ -42,6 +42,7 @@ every folder's path a short digest, the home `~`, and no credential.
 | `sandbox_unavailable` | bubblewrap, or the shell that launches it, is missing, or a trivial sandbox did not run: no command, kernel, skill or server runs | install bubblewrap from the system's packages |
 | `user_namespaces_refused` | the kernel, or AppArmor, refuses unprivileged user namespaces: nothing runs | allow unprivileged user namespaces for bwrap; the finding names where it is set |
 | `cgroup_unavailable` | no delegated cgroup with the memory, pids and cpu controllers: nothing runs | run oath where a systemd user manager answers on the session bus (`loginctl enable-linger $USER` over SSH), or install the user service: `oath daemon install-service --enable` |
+| `cover_not_laid_again` | programs an agent leaves running: each is ended as you save a secret file or replace a repository in its folder, since what hides them could not be put back | allow oath to enter the user namespaces it makes, which a security module of the system may refuse |
 | `prlimit_missing` | nothing runs, since prlimit applies each sandbox's limits | install util-linux |
 | `uv_missing` | Python, kernels and skills that run code | install uv in `/usr/local/bin` or another system directory |
 | `file_program_missing` | nothing: what an agent is not shown of a file it looks at, how an Office file's pages look or what is seen in a video | install what you want of `libreoffice`, `ffmpeg`, `tesseract` and `libheif` |

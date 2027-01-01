@@ -46,8 +46,8 @@ use oath_core::sandbox::SandboxDenialReason;
 use super::landlock::Landlock;
 use super::toolchain::{self, Toolchain};
 use super::{
-    HostBindings, MaskFiles, SandboxBackend, SandboxRefusal, SandboxedChild, SystemLayout,
-    WORKSPACE_TARGET, WorkspaceAccess, derive_spec, with_landlock, with_toolchain,
+    HostBindings, SandboxBackend, SandboxRefusal, SandboxedChild, SystemLayout, WORKSPACE_TARGET,
+    WorkspaceAccess, derive_spec, with_landlock, with_toolchain,
 };
 use crate::secret_paths::SecretRules;
 
@@ -165,19 +165,16 @@ pub async fn run(
         }
         None => None,
     };
-    let mut masks = None;
     if let Some(placed) = &placed {
         spec = with_toolchain(spec, placed);
-        let targets = toolchain::mask_targets(None, Some(placed));
-        if !targets.is_empty() {
-            masks = Some(MaskFiles::write_targets(&targets, None).map_err(|error| {
-                UnrecordedError::Refused(SandboxRefusal::new(
-                    SandboxDenialReason::BackendFailed,
-                    format!("the masks of the person's toolchain: {error}"),
-                ))
-            })?);
-        }
     }
+    let (spec, masks) = super::with_covers(spec, None, placed.as_ref(), &Default::default(), None)
+        .map_err(|error| {
+            UnrecordedError::Refused(SandboxRefusal::new(
+                SandboxDenialReason::BackendFailed,
+                format!("what its covers are made of could not be written: {error}"),
+            ))
+        })?;
     let bindings = HostBindings {
         shared: None,
         tools: None,

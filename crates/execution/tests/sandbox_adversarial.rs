@@ -534,7 +534,9 @@ fn host_sockets_are_absent() {
         std::os::unix::net::UnixListener::bind(lab.workspace.join("host.sock")).unwrap();
     let shell = lab.sh(
         READ,
-        "for p in /run /var/run/docker.sock /run/user /tmp/.X11-unix /run/dbus; do \
+        "[ \"$(ls -A /run /run/oath)\" = \"$(printf '/run:\\noath\\n\\n/run/oath:\\ncovers')\" ] || \
+           echo PRESENT in /run; \
+         for p in /var/run/docker.sock /run/user /tmp/.X11-unix /run/dbus; do \
            test -e $p && echo PRESENT $p; done; \
          find / -path /proc -prune -o -path /usr -prune -o -type s -print 2>/dev/null | \
            while IFS= read -r p; do test -S \"$p\" && echo \"$p\"; done; exit 0",
@@ -545,6 +547,17 @@ fn host_sockets_are_absent() {
         "sockets reachable: {}",
         shell.out
     );
+}
+
+// Tried in a real sandbox: this test's own binary cannot lay a cover again, so
+// the secret's replacement ends the sandbox, and why is said; the installed
+// binary's own trial finds nothing to say.
+#[test]
+fn a_host_with_nothing_to_lay_a_cover_with_is_told_so_by_trying() {
+    let why = runtime()
+        .block_on(oath_execution::sandbox::environment::cover_laid_again())
+        .unwrap_err();
+    assert!(why.contains("nothing that lays covers"), "{why}");
 }
 
 #[test]

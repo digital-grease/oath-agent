@@ -81,13 +81,13 @@ const SETTINGS: &str = "{\"editor.formatOnSave\": true}\n";
 
 /// A person's directories: the data directory, their configuration, a
 /// folder of theirs, and a directory beside it, outside the folder.
-struct Person {
+pub(crate) struct Person {
     dir: Scratch,
     scripts: Cell<u32>,
 }
 
 impl Person {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let dir = Scratch::new();
         for sub in ["data", "run", "state", "config/oath", "project", "outside"] {
             std::fs::create_dir_all(dir.path().join(sub)).unwrap();
@@ -99,15 +99,15 @@ impl Person {
         }
     }
 
-    fn path(&self, sub: &str) -> PathBuf {
+    pub(crate) fn path(&self, sub: &str) -> PathBuf {
         self.dir.path().join(sub)
     }
 
-    fn folder(&self) -> String {
+    pub(crate) fn folder(&self) -> String {
         self.path("project").display().to_string()
     }
 
-    fn write(&self, relative: &str, content: &str) {
+    pub(crate) fn write(&self, relative: &str, content: &str) {
         let path = self.path("project").join(relative);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, content).unwrap();
@@ -127,7 +127,7 @@ impl Person {
         std::os::unix::fs::symlink("notes.md", self.path("project/alias.md")).unwrap();
     }
 
-    fn command(&self, arguments: &[&str]) -> Command {
+    pub(crate) fn command(&self, arguments: &[&str]) -> Command {
         let mut command = crate::scratch::oath_command();
         command
             .arg("--data-dir")
@@ -148,7 +148,7 @@ impl Person {
         execution_waits::succeed(self.oath(arguments), &format!("{arguments:?}"))
     }
 
-    fn session(&self) -> SessionId {
+    pub(crate) fn session(&self) -> SessionId {
         self.succeed(&[
             "session",
             "new",
@@ -162,7 +162,7 @@ impl Person {
         .unwrap()
     }
 
-    fn script(&self, turns: &[Value]) -> String {
+    pub(crate) fn script(&self, turns: &[Value]) -> String {
         let n = self.scripts.get();
         self.scripts.set(n + 1);
         let script = self.path(&format!("script-{n}.json"));
@@ -197,7 +197,7 @@ impl Person {
         Arc::new(Database::open(DatabaseConfig::new(self.path("data/state.db"))).unwrap())
     }
 
-    fn events(&self, session: SessionId) -> Vec<EventEnvelope> {
+    pub(crate) fn events(&self, session: SessionId) -> Vec<EventEnvelope> {
         SqliteEventStore::new(
             self.db(),
             Arc::new(oath_core::event::UpcasterRegistry::builtin()),
@@ -208,7 +208,7 @@ impl Person {
 
     /// How each of `session`'s calls of `tool` ended, in order: what it
     /// observed, or why it failed.
-    fn ended(&self, session: SessionId, tool: &str) -> Vec<Result<String, String>> {
+    pub(crate) fn ended(&self, session: SessionId, tool: &str) -> Vec<Result<String, String>> {
         ended(&self.events(session), tool)
     }
 
@@ -268,14 +268,14 @@ fn patch(path: &str, line: &str) -> Value {
     )
 }
 
-fn shell(script: &str, timeout_ms: u64) -> Value {
+pub(crate) fn shell(script: &str, timeout_ms: u64) -> Value {
     call(
         "exec",
         json!({ "argv": ["/bin/sh", "-c", script], "timeout_ms": timeout_ms }),
     )
 }
 
-fn text(message: &str) -> Value {
+pub(crate) fn text(message: &str) -> Value {
     json!({
         "kind": "RESPOND", "finish_reason": "STOP",
         "items": [{ "kind": "ASSISTANT_TEXT", "text": message }]
@@ -293,7 +293,7 @@ fn waiting_approval(printed: &str) -> String {
 }
 
 /// Wait until `done`, or fail saying `what`.
-fn until(what: &str, mut done: impl FnMut() -> bool) {
+pub(crate) fn until(what: &str, mut done: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(120);
     while !done() {
         assert!(Instant::now() < deadline, "{what}");

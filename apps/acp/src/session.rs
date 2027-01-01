@@ -1809,6 +1809,16 @@ impl Session {
                     }));
                 }
             }
+            // Something a running process is kept from, a secret its person
+            // just saved among them, changed under it: said whoever runs it.
+            PublicEvent::SandboxCoverChanged => {
+                if let (true, Some(said)) = (show, oath_protocol::cover_words::words(frame)) {
+                    effects.push(Effect::Update(SessionUpdate::AgentMessageChunk {
+                        content: ContentBlock::text(format!("[{said}]")),
+                        message_id: frame.cursor.map(|cursor| cursor.to_string()),
+                    }));
+                }
+            }
             // The root's question to the person, shown as what the agent says,
             // and the prompt whose turn asked it ends, so the person's next
             // prompt, which answers it, can be sent: the editor needs nothing

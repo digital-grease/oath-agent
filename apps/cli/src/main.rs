@@ -153,6 +153,7 @@ mod help_text;
 mod instructions;
 mod keys;
 mod mcp_accounts;
+mod namespaces;
 mod open;
 mod profile;
 mod program_sign_in;
@@ -2129,9 +2130,17 @@ fn main() -> ExitCode {
         let status = oath_runtime::run_landlock_step(&arguments);
         return ExitCode::from(u8::try_from(status).unwrap_or(FAILURE));
     }
+    // Outside every sandbox, and about to enter one's mounts to lay what fell off them again: one
+    // thread, and nothing else of the host.
+    if std::env::args_os().nth(1).as_deref() == Some(oath_runtime::COVERS_SUBCOMMAND.as_ref()) {
+        let status = oath_runtime::run_covers_step(namespaces::owner);
+        return ExitCode::from(u8::try_from(status).unwrap_or(FAILURE));
+    }
+    oath_runtime::covers_laid_by(oath_runtime::OWN_EXECUTABLE);
     // First, while there is one thread: nothing this process inherited open
     // may reach a process it starts, the sandbox's included.
     descriptors::close_inherited_on_exec();
+    descriptors::hold_as_many_as_allowed();
     let cli = Cli::parse().finish().unwrap_or_else(|error| error.exit());
     // Inside a sandbox: no log, no data directory, nothing but the relay.
     if let Command::EgressForwarder { .. } = &cli.command {
@@ -5604,11 +5613,13 @@ where
     let cancellation = Cancellation::new();
     let mut heard = runtime.execution_waits().subscribe();
     let mut sign_ins = runtime.execution_waits().subscribe_sign_ins();
+    let mut committed = runtime.committed();
     block_on(async {
         let turn = turn(cancellation.clone());
         tokio::pin!(turn);
         let mut listening = true;
         let mut listening_for_sign_ins = true;
+        let mut listening_for_covers = true;
         let mut interrupted = false;
         let outcome = loop {
             tokio::select! {
@@ -5630,6 +5641,13 @@ where
                         listening_for_sign_ins = false;
                     }
                 },
+                event = committed.recv(), if listening_for_covers => match event {
+                    Ok(event) => tell_changed_cover(&event),
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        listening_for_covers = false;
+                    }
+                },
                 stop = tokio::signal::ctrl_c() => {
                     if stop.is_err() || interrupted {
                         std::process::exit(130);
@@ -5641,9 +5659,20 @@ where
             }
         };
         runtime.shutdown().await;
+        while let Ok(event) = committed.try_recv() {
+            tell_changed_cover(&event);
+        }
         Ok(outcome)
     })?
     .map_err(CliError::Runtime)
+}
+
+/// Say at the terminal, as it happens, that something a running process is kept
+/// from changed under it, a secret its person just saved among them.
+fn tell_changed_cover(event: &oath_store::CommittedEvent) {
+    if let oath_core::event::DomainEvent::SandboxCoverChanged(changed) = &event.payload {
+        eprintln!("  ({})", changed.words());
+    }
 }
 
 /// What a question an execution's call waits on asks its person, as

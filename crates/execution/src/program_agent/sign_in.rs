@@ -684,7 +684,15 @@ impl Outside<'_> {
         if tools.is_some() {
             spec = with_tools(spec);
         }
-        let spec = with_landlock(with_extensions(spec, &mounts), self.landlock);
+        let (spec, masks) = crate::sandbox::with_covers(
+            with_extensions(spec, &mounts),
+            None,
+            None,
+            &extension_bindings(&mounts),
+            self.runtime,
+        )
+        .map_err(host)?;
+        let spec = with_landlock(spec, self.landlock);
         let refused = Arc::new(Refused::default());
         let gateway = if program.destinations.is_empty() {
             None
@@ -710,7 +718,7 @@ impl Outside<'_> {
             extensions: extension_bindings(&mounts),
             reserved: crate::reserved::ReservedDirectories::default(),
             egress: gateway.as_ref().map(|g| g.binding(self.egress)),
-            masks: None,
+            masks: masks.clone(),
             landlock: self.landlock.step().cloned(),
             toolchain: None,
             files: None,
@@ -734,7 +742,7 @@ impl Outside<'_> {
                 talks.is_some() || opens.is_some(),
             )
             .map_err(host)?;
-        let mut child = SandboxedChild::new(spawned, Arc::clone(self.backend));
+        let mut child = SandboxedChild::new(spawned, Arc::clone(self.backend)).holding_masks(masks);
         let talked = async {
             if let (Some(opens), Some(pipe)) = (opens, child.stdin.as_mut()) {
                 // One that has already ended says why as it is read below.

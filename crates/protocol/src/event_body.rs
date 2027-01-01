@@ -309,6 +309,9 @@ pub fn body(event: &DomainEvent) -> Option<Value> {
             "message": refused.message,
             "answered_by": refused.answered_by,
         })),
+        DomainEvent::SandboxCoverChanged(changed) => {
+            serde_json::to_value(crate::dto::CoverChanged::from(changed)).ok()
+        }
         DomainEvent::InferenceNoted(noted) => {
             use crate::dto::ServingNoteKind as Kind;
             use oath_core::inference::ServingNote as Note;

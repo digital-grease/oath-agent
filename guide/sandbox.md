@@ -16,7 +16,8 @@ runs a command unconfined.
   project, no oath data.
 - **Secret paths masked**: `.env` files, private keys and other credential
   files in the folder are there but empty, whatever the grants. A policy
-  file's `secret_paths` adds to the list.
+  file's `secret_paths` adds to the list. They stay so when you save one
+  [while a program runs](#what-you-save-while-a-program-runs).
 - **Its own `localhost` and `/tmp`**, shared by one agent's commands, the
   servers it keeps running and its Python, so a test reaches the server
   started before it. Nothing of another agent's, a worker's or this
@@ -31,6 +32,54 @@ runs a command unconfined.
   and no other: a name that has moved is asked about again. This machine's own
   `localhost` and a cloud's metadata addresses are never reached.
 - **Its own limits**: memory, processes and CPU, in a cgroup of the host's.
+
+## What you save while a program runs
+
+An agent can leave a program running, a development server for one, while
+you go on working in the folder. What is hidden from it, or read-only to it,
+stays so:
+
+- **A secret file you save** is hidden from it again at once, however your
+  editor saves it, and so is one that comes back with a branch you switch to.
+- **A `.git` you make anew** is read-only to it again. A program that had
+  something of the new one open by then is ended, since it could have gone on
+  changing it.
+- **A password you put in a repository's settings**, or a sign-in to a tool in
+  one of [your toolchain's folders](#your-toolchain), is hidden as soon as it is
+  there.
+
+For that oath pauses the program for about a hundredth of a second and then
+lets it go on. If something could not be hidden again, the program is ended,
+never left with it. You are told each time, by the path and the command:
+"`.env` was replaced while `npm run dev` was running. It cannot read it now,
+and may have before it was hidden again".
+
+What this cannot do:
+
+- **Your save can be read in the moment before it is hidden.** The system says
+  that a file was replaced once it has been, so a program that reads it the
+  instant it changes, as one that reloads its settings does, sees it now and
+  then. If a program you do not trust was running when you saved a new key,
+  change the key. One that still has the file open two seconds later is ended,
+  since it could read whatever you save next. A few programs let nobody see
+  what they have open: such a one goes on, and you are told that it may.
+- **A secret file you make where there was none** stays readable to a program
+  already running, until it ends: it may have made the file itself. You are told
+  "`.env` was made while `npm run dev` was running, which can read it until it
+  ends". The next command finds it empty. You are not told of one made in
+  `node_modules`, `target` or another folder that tools fill, or deep in a
+  project of more than ten thousand folders.
+- **A disk or a vault you mount in the folder** is hidden from a program
+  already running, and the next command sees what is in it.
+- **On a network folder,** what was changed from another machine can be read
+  once before it is hidden.
+- **A path that was hidden or read-only when the program began stays so.** If
+  you delete a secret file and the program makes it again, it cannot read it
+  back; if it moves a repository away and clones another to the same place, the
+  clone does not work. The next command can do both.
+- **Where the system keeps oath from putting something back,** each such change
+  ends the program. `oath doctor` tries it and says so beforehand
+  (`cover_not_laid_again`).
 
 ## Your toolchain
 

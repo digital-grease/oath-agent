@@ -16,6 +16,8 @@ mod client_input;
 mod closed_output;
 mod config_commands;
 mod corpus;
+mod covers;
+mod covers_in_use;
 mod daemon_client;
 mod daemon_log;
 mod daemon_routing;

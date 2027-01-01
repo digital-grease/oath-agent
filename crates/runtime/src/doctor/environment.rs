@@ -13,6 +13,9 @@
 //!   kernel's AppArmor restriction named where it is set;
 //! - `cgroup_unavailable`, a defect: no delegated cgroup by any three ways,
 //!   naming each tried and what answered;
+//! - `cover_not_laid_again`, information: a made-up secret, replaced while a
+//!   sandbox was shown its folder, was not hidden from it again, so each program
+//!   an agent has running ends as its person saves one;
 //! - `prlimit_missing`, a defect;
 //! - `uv_missing`, information;
 //! - `file_program_missing`, information: which of the programs that show what only
@@ -127,6 +130,16 @@ pub trait Machine: Send + Sync {
     /// Why it did not run, in the backend's words.
     async fn trivial_sandbox(&self) -> Result<(), String>;
 
+    /// Whether what hides a secret from a sandbox is put back once the file is
+    /// replaced: nothing to say for a machine that does not try.
+    ///
+    /// # Errors
+    ///
+    /// Why it was not.
+    async fn cover_laid_again(&self) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Whether the keyring can be reached, and why not.
     ///
     /// # Errors
@@ -157,6 +170,10 @@ impl Machine for ThisMachine {
 
     async fn trivial_sandbox(&self) -> Result<(), String> {
         sandbox::trivial_sandbox().await
+    }
+
+    async fn cover_laid_again(&self) -> Result<(), String> {
+        sandbox::cover_laid_again().await
     }
 
     fn keyring(&self) -> Result<(), String> {
@@ -242,6 +259,23 @@ pub async fn check(machine: &dyn Machine, socket: Option<Socket<'_>>) -> Vec<Env
     if launcher.is_some() && shell && prlimit && cgroup.is_ok() {
         if let Err(detail) = machine.trivial_sandbox().await {
             found.push(sandbox_failed(&detail, &settings));
+        } else if let Err(why) = machine.cover_laid_again().await {
+            found.push(EnvironmentFinding::new(
+                FindingKind::CoverNotLaidAgain,
+                "secrets saved while a program runs",
+                format!(
+                    "what hides a secret file from an agent's program was not put back once the \
+                     file was replaced ({}): nothing is left uncovered, so each program an agent \
+                     has running in a folder is ended as you save a secret or replace a \
+                     repository in it",
+                    one_line(&why)
+                ),
+                Some(
+                    "allow oath to enter the user namespaces it makes, which a security module \
+                     of the system may refuse"
+                        .to_owned(),
+                ),
+            ));
         }
     } else if let Some(off) = settings.turned_off() {
         // Nothing to try a sandbox with, and the kernel's settings alone
@@ -1039,6 +1073,7 @@ mod tests {
         cgroup: Result<(), String>,
         sandbox: Result<(), String>,
         keyring: Result<(), String>,
+        cover: Result<(), String>,
         tried: std::sync::atomic::AtomicBool,
     }
 
@@ -1050,6 +1085,7 @@ mod tests {
                 cgroup: Ok(()),
                 sandbox: Ok(()),
                 keyring: Ok(()),
+                cover: Ok(()),
                 tried: std::sync::atomic::AtomicBool::new(false),
             };
             for program in [
@@ -1089,6 +1125,9 @@ mod tests {
         async fn trivial_sandbox(&self) -> Result<(), String> {
             self.tried.store(true, std::sync::atomic::Ordering::SeqCst);
             self.sandbox.clone()
+        }
+        async fn cover_laid_again(&self) -> Result<(), String> {
+            self.cover.clone()
         }
         fn keyring(&self) -> Result<(), String> {
             self.keyring.clone()
@@ -1155,6 +1194,22 @@ mod tests {
         let laid = Laid::whole();
         assert!(checked(&laid).is_empty());
         assert!(laid.tried.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    // A host whose sandboxes run and that cannot put back what hides a secret
+    // in one says what that costs, and that nothing is left uncovered.
+    #[test]
+    fn a_host_that_cannot_hide_a_saved_secret_again_says_what_that_ends() {
+        let laid = Laid {
+            cover: Err("entering the sandbox: Permission denied".to_owned()),
+            ..Laid::whole()
+        };
+        let found = checked(&laid);
+        assert_eq!(kinds(&found), ["cover_not_laid_again"], "{found:?}");
+        assert_eq!(found[0].weight(), Weight::Information);
+        for said in ["Permission denied", "nothing is left uncovered", "is ended"] {
+            assert!(found[0].detail.contains(said), "{}", found[0].detail);
+        }
     }
 
     // `bwrap` absent from the system directories of a host laid out under a

@@ -64,6 +64,12 @@ its agent is asked about before it reads one. Say yes to the question if you
 mean it to see what is inside.
 [What a sandbox sees](sandbox.md#what-a-sandbox-sees)
 
+### Can a program it left running read the secret I just saved?
+
+It is hidden from the program again at once, and you are told: a program that
+reads the file the instant it changes may still have seen it.
+[What you save while a program runs](sandbox.md#what-you-save-while-a-program-runs)
+
 ### Can it undo what it did?
 
 `:undo` shows what undoing the latest turn would change, and `:restore` does

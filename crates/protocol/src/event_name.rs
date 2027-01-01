@@ -110,6 +110,9 @@ pub enum PublicEvent {
     InferenceRefused,
     /// Something about how a deployment serves that its person should know.
     InferenceNoted,
+    /// Something a process is kept from, a secret of its person's among them,
+    /// was replaced or made while it ran, and what became of it.
+    SandboxCoverChanged,
     /// Part of an answer, as it is produced.
     ///
     /// Transient: token and output deltas are droppable, and a delta is marked
@@ -312,6 +315,7 @@ impl PublicEvent {
             Self::InferenceWaiting => "inference.waiting",
             Self::InferenceRefused => "inference.refused",
             Self::InferenceNoted => "inference.noted",
+            Self::SandboxCoverChanged => "sandbox.cover.changed",
             Self::AgentOutputDelta => "agent.output.delta",
             Self::AgentThinkingDelta => "agent.thinking.delta",
             Self::AssistantProgressRecorded => "session.assistant_progress.recorded",
@@ -405,6 +409,7 @@ impl PublicEvent {
         Self::InferenceWaiting,
         Self::InferenceRefused,
         Self::InferenceNoted,
+        Self::SandboxCoverChanged,
         Self::AgentOutputDelta,
         Self::AgentThinkingDelta,
         Self::AssistantProgressRecorded,
@@ -864,6 +869,10 @@ pub const fn public_name(event: &DomainEvent) -> Option<PublicEvent> {
         DomainEvent::InferenceWaiting(_) => Some(PublicEvent::InferenceWaiting),
         DomainEvent::InferenceRefused(_) => Some(PublicEvent::InferenceRefused),
         DomainEvent::InferenceNoted(_) => Some(PublicEvent::InferenceNoted),
+        // Exposed: a person must hear that a program they left running may have
+        // read what they just saved. It names paths of their own folder and the
+        // command as its call already showed it, and nothing any file holds.
+        DomainEvent::SandboxCoverChanged(_) => Some(PublicEvent::SandboxCoverChanged),
         // ── A session's end, and the questions a person answers ─────────────
         // Exposed: a client shows a session's end, and must put a scope
         // question in front of the person who answers it. What the question

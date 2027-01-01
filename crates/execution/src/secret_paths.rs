@@ -222,6 +222,23 @@ impl SecretRules {
         self.secret(relative).is_some()
     }
 
+    /// Whether something named `name` may be a secret path, or a folder on the
+    /// way to one, wherever it lies: what is worth judging by its whole path.
+    #[must_use]
+    pub fn may_name(&self, name: &str) -> bool {
+        let lowered = name.to_lowercase();
+        self.added
+            .iter()
+            .map(String::as_str)
+            .chain(BUILT_IN_SECRET_GLOBS.iter().copied())
+            .any(|glob| {
+                // A glob of the whole path, by its last name: a folder on the
+                // way is judged with what is in it.
+                let last = glob.rsplit('/').next().unwrap_or(glob);
+                crate::capability::glob::matches(last, &lowered)
+            })
+    }
+
     /// Whether `relative` is itself a secret path, not judging the
     /// directories it lies within: for a walk, which judged them on its way
     /// down ([`SecretJudge`]). What the globs that read a name alone say of

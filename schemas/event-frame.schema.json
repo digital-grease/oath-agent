@@ -109,6 +109,7 @@
         "inference.waiting",
         "inference.refused",
         "inference.noted",
+        "sandbox.cover.changed",
         "agent.output.delta",
         "agent.thinking.delta",
         "session.assistant_progress.recorded",

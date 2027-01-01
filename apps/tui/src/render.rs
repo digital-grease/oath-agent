@@ -483,6 +483,10 @@ pub fn words(frame: &EventFrame) -> Option<String> {
             oath_protocol::inference_words::words(frame)
                 .map(|said| format!("  {}", said.replace('\n', "\n  ")))
         }
+        // Something a running process is kept from changed under it.
+        "sandbox.cover.changed" => {
+            oath_protocol::cover_words::words(frame).map(|said| format!("  ({said})"))
+        }
         "turn.message.heard" => Some("  (your agent has read what you said)".to_owned()),
         "turn.message.withdrawn" => {
             Some("  (you took back what you said: your agent does not answer it)".to_owned())

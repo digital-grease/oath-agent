@@ -26,6 +26,8 @@
 pub mod bubblewrap;
 #[cfg(target_os = "linux")]
 pub mod cgroup;
+#[cfg(target_os = "linux")]
+pub mod covers;
 // What `oath doctor` asks of the machine's sandbox.
 pub mod environment;
 // The host's own executable, bound from its descriptor.
@@ -801,14 +803,19 @@ pub fn with_masked(
 /// own, `0700`, removed when the last holder lets it go: the sandbox's
 /// prepared options and its launched child hold it while the process runs. An
 /// empty file, read-only, bound over each secret file and, each socket and
-/// FIFO; and each redacted `.git/config`'s copy, read-only, by the target it is
-/// bound at. Nothing in it is secret: the copies are what remains once the
-/// credential is taken out.
+/// FIFO; an empty folder over each secret folder; and each redacted
+/// `.git/config`'s copy, read-only, by the target it is bound at. Its process
+/// is shown it too, read-only at [`covers::TARGET`], for a cover that fell to
+/// be laid again from. Nothing in it is secret: the copies are what remains
+/// once the credential is taken out.
 #[derive(Debug, Clone)]
 pub struct MaskFiles {
     dir: std::sync::Arc<tempfile::TempDir>,
     empty: PathBuf,
+    empty_folder: PathBuf,
     redacted: std::collections::BTreeMap<String, PathBuf>,
+    /// What says which path is masked, for what comes while the process runs.
+    judge: covers::judge::Judge,
 }
 
 impl PartialEq for MaskFiles {
@@ -822,7 +829,8 @@ impl Eq for MaskFiles {}
 impl MaskFiles {
     /// Write the files `launch`'s masks need into a new private directory
     /// within `within`, or the system's temporary directory: the process's
-    /// own runtime directory, which no sandbox mounts.
+    /// own runtime directory, of which no sandbox is shown more than what was
+    /// written for itself.
     ///
     /// # Errors
     ///
@@ -857,21 +865,65 @@ impl MaskFiles {
             std::fs::write(path, content)?;
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o444))
         };
-        let empty = dir.path().join("empty");
+        let empty = dir.path().join(covers::EMPTY);
         read_only(&empty, b"")?;
+        let empty_folder = dir.path().join(covers::EMPTY_FOLDER);
+        std::fs::create_dir(&empty_folder)?;
+        std::fs::set_permissions(&empty_folder, std::fs::Permissions::from_mode(0o555))?;
         let mut redacted = std::collections::BTreeMap::new();
-        for (index, (target, kind)) in masks.iter().enumerate() {
+        for (target, kind) in masks {
             if let crate::protected::MaskKind::Redacted(copy) = kind {
-                let path = dir.path().join(format!("redacted-{index}"));
-                read_only(&path, copy.as_bytes())?;
+                // One for all that come to the same words.
+                let path = dir.path().join(covers::copy_name(copy));
+                if !path.exists() {
+                    read_only(&path, copy.as_bytes())?;
+                }
                 redacted.insert(target.clone(), path);
             }
         }
         Ok(Self {
             dir: std::sync::Arc::new(dir),
             empty,
+            empty_folder,
             redacted,
+            judge: covers::judge::Judge::default(),
         })
+    }
+
+    /// What says which path is masked.
+    pub(in crate::sandbox) const fn judge(&self) -> &covers::judge::Judge {
+        &self.judge
+    }
+
+    /// The same, with a place for each file or folder of `extensions`', and each
+    /// folder of `toolchain`'s, that `spec` shows over a path of another folder,
+    /// which the launch lays it again at: a cover is laid again from here,
+    /// whatever it is.
+    ///
+    /// # Errors
+    ///
+    /// Returns the I/O error that stopped one being made, one of an
+    /// extension's that is not there among them.
+    pub fn showing(
+        self,
+        spec: &SandboxSpec,
+        toolchain: Option<&toolchain::ToolchainBinding>,
+        extensions: &std::collections::BTreeMap<String, PathBuf>,
+    ) -> std::io::Result<Self> {
+        for cover in covers::plan::covers_of(spec) {
+            if let covers::watch::What::Shown(nth) = cover.what
+                && let Some(host) =
+                    covers::plan::host_of(cover.mount, Path::new("/"), toolchain, extensions)
+            {
+                let place = self.dir().join(covers::shown_name(nth));
+                if std::fs::metadata(host)?.is_dir() {
+                    std::fs::create_dir(place)?;
+                } else {
+                    std::fs::File::create_new(place)?;
+                }
+            }
+        }
+        Ok(self)
     }
 
     /// The empty read-only file bound over a secret file, a socket or a
@@ -879,6 +931,12 @@ impl MaskFiles {
     #[must_use]
     pub fn empty(&self) -> &Path {
         &self.empty
+    }
+
+    /// The empty read-only folder bound over a secret folder.
+    #[must_use]
+    pub fn empty_folder(&self) -> &Path {
+        &self.empty_folder
     }
 
     /// The redacted copy bound at `target`, a `.git/config`'s place inside
@@ -893,6 +951,37 @@ impl MaskFiles {
     pub fn dir(&self) -> &Path {
         self.dir.path()
     }
+}
+
+/// `spec` once every mount over its folders is laid, with what its covers are
+/// made of shown to it ([`covers::plan::with_covers`]), and that written: the
+/// files the masks of `launch` and `placed` need, and a place for each of
+/// `extensions` laid over a path of a folder, in a directory of the process's
+/// own within `within`. A spec with no cover is returned as it was, and nothing
+/// is written.
+///
+/// # Errors
+///
+/// Returns the I/O error that stopped a file being written.
+pub fn with_covers(
+    spec: SandboxSpec,
+    launch: Option<&crate::protected::ProtectedLaunch>,
+    placed: Option<&toolchain::Placed>,
+    extensions: &std::collections::BTreeMap<String, PathBuf>,
+    within: Option<&Path>,
+) -> std::io::Result<(SandboxSpec, Option<MaskFiles>)> {
+    let spec = covers::plan::with_covers(spec);
+    if !covers::plan::shows_covers(&spec) {
+        return Ok((spec, None));
+    }
+    let mut files = MaskFiles::write_targets(&toolchain::mask_targets(launch, placed), within)?
+        .showing(
+            &spec,
+            placed.map(toolchain::Placed::binding).as_ref(),
+            extensions,
+        )?;
+    files.judge = covers::judge::Judge::of(launch, placed);
+    Ok((spec, Some(files)))
 }
 
 /// `spec` with network through the egress gateway to `destinations`, and to
@@ -1150,10 +1239,10 @@ pub struct HostBindings {
     /// refused.
     pub egress: Option<EgressBinding>,
     /// What the host wrote for the process's masks, for
-    /// [`MountSource::SecretPath`] and [`MountSource::SecretRedacted`]:
-    /// `None` for a process whose workspace holds nothing to mask, whose
-    /// spec naming a mask is then refused
-    /// for [`MountSource::ChannelMask`] too.
+    /// [`MountSource::SecretPath`], [`MountSource::SecretRedacted`] and
+    /// [`MountSource::ChannelMask`], and what every cover is laid again from,
+    /// for [`MountSource::Covers`]: `None` for a process with no cover, whose
+    /// spec naming one of these is then refused.
     pub masks: Option<MaskFiles>,
     /// The step that applies Landlock's restriction on named sockets inside
     /// the sandbox, for the [`MountSource::HostBinary`] at
@@ -1245,6 +1334,10 @@ pub struct PreparedSandbox {
     executables: Vec<(std::os::fd::RawFd, executable::HostExecutable)>,
     /// The network each launch joins, where its worker's commands share one.
     shared: Option<shared::Shared>,
+    /// What is watched of each launch for as long as it runs, where it has a
+    /// cover.
+    #[cfg(target_os = "linux")]
+    covers: Option<covers::watch::Plan>,
     #[cfg(target_os = "linux")]
     syscall_filter: syscall_filter::SyscallFilterProgram,
     /// The program, sealed, for the trampoline to open.
@@ -1343,6 +1436,9 @@ pub struct Spawned {
     /// the host's own descriptor.
     #[cfg(target_os = "linux")]
     secrets: Option<secret_environment::SealedSecrets>,
+    /// Its covers, watched while it runs, and what is heard of them.
+    #[cfg(target_os = "linux")]
+    covers: Option<(covers::watch::Watching, std::sync::Arc<Falls>)>,
 }
 
 impl Spawned {
@@ -1355,6 +1451,8 @@ impl Spawned {
             cgroup: None,
             #[cfg(target_os = "linux")]
             secrets: None,
+            #[cfg(target_os = "linux")]
+            covers: None,
         }
     }
 
@@ -1365,7 +1463,19 @@ impl Spawned {
             child,
             cgroup: Some(cgroup),
             secrets: None,
+            covers: None,
         }
+    }
+
+    /// The same, its covers watched by `watching` for as long as its process
+    /// runs, which says what falls to `falls`.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn watched(
+        mut self,
+        covers: Option<(covers::watch::Watching, std::sync::Arc<Falls>)>,
+    ) -> Self {
+        self.covers = covers;
+        self
     }
 
     /// The same, holding `secrets` for as long as its process runs.
@@ -1509,6 +1619,64 @@ pub trait SandboxBackend: Send + Sync + std::fmt::Debug {
     }
 }
 
+/// What fell of one sandbox's covers: kept until something asks to be told, and
+/// told it from then on.
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+pub(crate) struct Falls {
+    kept: std::sync::Mutex<(Vec<covers::watch::Fell>, Option<covers::watch::Told>)>,
+    ended: std::sync::OnceLock<String>,
+    replaced: std::sync::Mutex<std::collections::BTreeSet<String>>,
+}
+
+#[cfg(target_os = "linux")]
+impl std::fmt::Debug for Falls {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Falls")
+            .field("ended", &self.ended)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Falls {
+    fn fell(&self, fell: covers::watch::Fell) {
+        if let Some(why) = &fell.ended {
+            let _ = self.ended.set(why.clone());
+        }
+        let read_only = (fell.covers.iter())
+            .filter(|cover| cover.what == covers::watch::What::ReadOnly)
+            .map(|cover| covers::told::place(&cover.path));
+        self.replaced
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend(read_only);
+        let mut kept = self
+            .kept
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match &kept.1 {
+            Some(told) => told(fell),
+            None => kept.0.push(fell),
+        }
+    }
+
+    fn tell(&self, told: covers::watch::Told) {
+        let mut kept = self
+            .kept
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for fell in kept.0.drain(..) {
+            told(fell);
+        }
+        kept.1 = Some(told);
+    }
+
+    fn ended(&self) -> Option<String> {
+        self.ended.get().cloned()
+    }
+}
+
 /// A sandbox's launched child, which ends its sandbox if it is dropped
 /// unstopped.
 ///
@@ -1528,8 +1696,13 @@ pub struct SandboxedChild {
     /// Held until the process is gone.
     #[cfg(target_os = "linux")]
     _secrets: Option<secret_environment::SealedSecrets>,
+    /// Its covers, watched until it is let go of, and what fell of them.
+    #[cfg(target_os = "linux")]
+    covers: Option<(covers::watch::Watching, std::sync::Arc<Falls>)>,
     /// The files bound over its masked paths, held until it is gone.
     _masks: Option<MaskFiles>,
+    /// What it runs, as its person is told it.
+    ran: String,
     backend: std::sync::Arc<dyn SandboxBackend>,
 }
 
@@ -1542,9 +1715,18 @@ impl SandboxedChild {
             cgroup: spawned.cgroup,
             #[cfg(target_os = "linux")]
             _secrets: spawned.secrets,
+            #[cfg(target_os = "linux")]
+            covers: spawned.covers,
             _masks: None,
+            ran: String::new(),
             backend,
         }
+    }
+
+    /// The same, running `ran`, as its person is told it.
+    pub(crate) fn running(mut self, ran: String) -> Self {
+        self.ran = ran;
+        self
     }
 
     /// The same, holding `masks`, its sandbox's mask files, until it is
@@ -1560,6 +1742,42 @@ impl SandboxedChild {
     #[must_use]
     pub fn cgroup(&self) -> Option<&cgroup::SandboxCgroup> {
         self.cgroup.as_ref()
+    }
+
+    /// Tell `told` of each fall of one of its covers from now on, and of those
+    /// already.
+    #[cfg(target_os = "linux")]
+    pub fn telling(&self, told: covers::watch::Told) {
+        if let Some((_, falls)) = &self.covers {
+            falls.tell(told);
+        }
+    }
+
+    /// What was replaced while it ran of what it may not write.
+    #[must_use]
+    pub(crate) fn replaced(&self) -> covers::told::Replaced {
+        #[cfg(target_os = "linux")]
+        if let Some((_, falls)) = &self.covers {
+            let paths = falls
+                .replaced
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            return covers::told::Replaced {
+                paths: paths.clone(),
+                command: self.ran.clone(),
+            };
+        }
+        covers::told::Replaced::default()
+    }
+
+    /// Why its covers ended it, where they did: one could not be laid again.
+    #[must_use]
+    pub fn uncovered(&self) -> Option<String> {
+        #[cfg(target_os = "linux")]
+        if let Some((_, falls)) = &self.covers {
+            return falls.ended();
+        }
+        None
     }
 
     /// What its cgroup counted, read once its processes have ended: nothing

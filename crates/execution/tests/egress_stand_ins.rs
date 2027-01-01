@@ -1560,7 +1560,10 @@ fn a_process_without_a_stand_in_is_tunnelled_untouched_and_never_given_the_autho
         assert!(!environment.contains_key(*name), "{name}");
     }
     assert_eq!(results[1]["exists"], false);
-    assert_eq!(results[1]["listing"], serde_json::json!(["egress.sock"]));
+    assert_eq!(
+        results[1]["listing"],
+        serde_json::json!(["covers", "egress.sock"])
+    );
     // Its own TLS reached the real server, verified by the server's own
     // root: the gateway relayed it untouched.
     assert_eq!(status(&results[2], 0), 200, "{}", results[2]);

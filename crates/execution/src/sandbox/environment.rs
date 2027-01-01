@@ -195,6 +195,101 @@ pub async fn trivial_sandbox() -> Result<(), String> {
         .map_err(|refusal| refusal.detail)
 }
 
+/// Whether what hides a secret from a sandbox is put back once the file is
+/// replaced from outside, tried with a made-up one in a folder of its own, which
+/// is gone afterwards.
+///
+/// # Errors
+///
+/// Why it was not: each program an agent has running is then ended as its
+/// person saves a file that is hidden from it.
+#[cfg(target_os = "linux")]
+pub async fn cover_laid_again() -> Result<(), String> {
+    use tokio::io::AsyncReadExt as _;
+    let said = |e: std::io::Error| e.to_string();
+    let dir = tempfile::tempdir().map_err(said)?;
+    let folder = std::fs::canonicalize(dir.path()).map_err(said)?;
+    std::fs::write(folder.join(".env"), "made up by oath doctor\n").map_err(said)?;
+    let context = crate::capability::CapabilityContext {
+        principal_id: oath_core::ids::PrincipalId::generate(),
+        agent_id: oath_core::ids::AgentId::generate(),
+        task_id: oath_core::ids::TaskId::generate(),
+        session_id: oath_core::ids::SessionId::generate(),
+        workspace_id: oath_core::ids::WorkspaceId::generate(),
+        operation: None,
+    };
+    let fixed = crate::protected::Protection::fixed();
+    let launch = crate::protected::launch_walk(&folder, &fixed, &context, true)
+        .map_err(|refused| refused.to_string())?;
+    let layout = SystemLayout::discover();
+    let spec = super::derive_spec(super::WorkspaceAccess::ReadWrite, false, &layout);
+    let spec = super::with_masked(super::with_protected(spec, &launch), &launch);
+    let (spec, masks) =
+        super::with_covers(spec, Some(&launch), None, &Default::default(), None).map_err(said)?;
+    let bindings = HostBindings {
+        shared: None,
+        tools: None,
+        reader: None,
+        workspace_root: folder.clone(),
+        layout,
+        python_runtime: None,
+        extensions: Default::default(),
+        reserved: Default::default(),
+        egress: None,
+        masks: masks.clone(),
+        landlock: None,
+        toolchain: None,
+        files: None,
+    };
+    let backend: std::sync::Arc<dyn super::SandboxBackend> =
+        std::sync::Arc::new(BubblewrapBackend::locate());
+    let prepared = backend
+        .prepare(&spec, &bindings)
+        .await
+        .map_err(|refusal| refusal.detail)?;
+    let command = CommandLine {
+        program: "/bin/sh".to_owned(),
+        args: vec!["-c".to_owned(), "echo begun; exec sleep 60".to_owned()],
+    };
+    let sandbox = oath_core::ids::SandboxId::generate();
+    let spawned = backend
+        .spawn(&prepared, sandbox, "/", &command, false)
+        .map_err(said)?;
+    let mut child =
+        SandboxedChild::new(spawned, std::sync::Arc::clone(&backend)).holding_masks(masks);
+    let (tell, mut told) = tokio::sync::mpsc::unbounded_channel();
+    child.telling(std::sync::Arc::new(move |fell| {
+        let _ = tell.send(fell);
+    }));
+    let mut stdout = child.stdout.take();
+    let tried = tokio::time::timeout(COVER_TIMEOUT, async {
+        // Its command begins once its covers are watched.
+        if let Some(stdout) = stdout.as_mut() {
+            let _ = stdout.read(&mut [0; 16]).await;
+        }
+        let new = folder.join(".new");
+        std::fs::write(&new, "made up again\n").map_err(said)?;
+        std::fs::rename(&new, folder.join(".env")).map_err(said)?;
+        match told.recv().await {
+            Some(fell) => fell.ended.map_or(Ok(()), Err),
+            None => Err("nothing was heard of it".to_owned()),
+        }
+    })
+    .await;
+    backend.stop(&mut child).await;
+    tried.unwrap_or_else(|_| {
+        Err(format!(
+            "it was not put back in {} seconds",
+            COVER_TIMEOUT.as_secs()
+        ))
+    })
+}
+
+/// How long trying a cover may take. **Provisional**: it takes a few hundredths
+/// of a second.
+#[cfg(target_os = "linux")]
+const COVER_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// The program-name rule `--run` and an evaluation case's required
 /// programs share, `oath_core`'s.
 pub use oath_core::process::{PROGRAM_NAME_MAX, valid_program_name};
@@ -276,12 +371,9 @@ pub async fn version_under(
     let mut masks = None;
     if let Some(placed) = &placed {
         spec = super::with_toolchain(spec, placed);
-        let targets = super::toolchain::mask_targets(None, Some(placed));
-        if !targets.is_empty() {
-            match super::MaskFiles::write_targets(&targets, None) {
-                Ok(written) => masks = Some(written),
-                Err(error) => return Ran::Refused(format!("the masks' files: {error}")),
-            }
+        match super::with_covers(spec, None, Some(placed), &Default::default(), None) {
+            Ok((covered, written)) => (spec, masks) = (covered, written),
+            Err(error) => return Ran::Refused(format!("the masks' files: {error}")),
         }
     }
     let bindings = HostBindings {
