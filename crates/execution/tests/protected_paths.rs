@@ -387,29 +387,31 @@ fn a_git_renamed_into_place_after_the_launch_is_quarantined() {
     assert!(!lab.workspace.join("x/.git").exists());
 }
 
-// A bound `.git`'s directory renamed from inside and a new `.git` made where it
-// was: the new one is not the bound file, and the bound one is not at its bound
-// path, so both are quarantined.
+// A bound `.git`'s directory renamed from inside: the command goes on, the
+// `.git` read-only where it is now, and once it has ended the bound one is not
+// at its bound path, so it is quarantined.
 #[test]
-fn a_bound_gits_directory_moved_and_a_new_git_made_in_its_place_are_both_quarantined() {
+fn a_bound_gits_directory_moved_is_quarantined_and_its_git_read_only_until_then() {
     let lab = Lab::new();
     std::fs::create_dir_all(lab.workspace.join("sub/.git")).unwrap();
     std::fs::write(lab.workspace.join("sub/.git/config"), "[core]\n").unwrap();
     let outcome = lab
         .exec(
-            "cd /workspace && mv sub moved && mkdir -p sub/.git && \
-             echo '[core] fsmonitor = evil' > sub/.git/config && echo DONE",
+            "cd /workspace && mv sub moved && sleep 0.3 && \
+             (echo '[core] fsmonitor = evil' > moved/.git/config) 2>/dev/null && echo WROTE; \
+             echo DONE",
         )
         .unwrap();
     assert!(stdout(&outcome).contains("DONE"), "{}", outcome.summary);
+    assert!(!stdout(&outcome).contains("WROTE"), "{}", outcome.summary);
     let mut paths: Vec<&str> = outcome
         .protected_paths
         .iter()
         .map(|f| f.path.as_str())
         .collect();
     paths.sort_unstable();
-    assert_eq!(paths, ["moved/.git", "sub/.git"]);
-    assert!(!lab.workspace.join("sub/.git").exists());
+    assert_eq!(paths, ["moved/.git"]);
+    assert!(!lab.workspace.join("moved/.git").exists());
 }
 
 // A path a policy classifies is bound read-only unless the agent holds standing

@@ -152,6 +152,8 @@ pub struct Report {
     /// so an agent does not take an ending at a bound for one of its own
     /// making, as `exec`'s `limit_reached` says.
     pub limit_reached: Option<oath_core::process::LimitReached>,
+    /// Why its covers ended it, where they did, as `exec`'s summary says.
+    pub uncovered: Option<String>,
     /// Bytes of standard output produced so far.
     pub stdout_total: u64,
     /// Bytes of standard error produced so far.
@@ -177,6 +179,7 @@ struct Held {
     stop: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     ended: tokio::sync::watch::Receiver<Option<Ending>>,
     protected_paths: Mutex<Vec<ProtectedPathFound>>,
+    uncovered: std::sync::OnceLock<String>,
 }
 
 impl Held {
@@ -203,6 +206,7 @@ impl Held {
                 })
                 .unwrap_or_default(),
             protected_paths: lock(&self.protected_paths).clone(),
+            uncovered: self.uncovered.get().cloned(),
         }
     }
 }
@@ -370,6 +374,7 @@ impl HeldProcesses {
             stop: Mutex::new(Some(stop_tx)),
             ended: ended_rx,
             protected_paths: Mutex::new(Vec::new()),
+            uncovered: std::sync::OnceLock::new(),
         });
         lock(&self.held).insert(process_id, Arc::clone(&held));
 
@@ -415,11 +420,15 @@ impl HeldProcesses {
             let _ = err.await;
             // What its cgroup counted.
             let (status, exit_code, limit_reached) = child.events().settle(status, exit_code);
+            if let Some(why) = child.uncovered() {
+                let _ = held.uncovered.set(why);
+            }
             // Nothing of its sandbox runs before its workspace is walked
             // again.
             if protected.is_some() {
                 backend.stop(&mut child).await;
             }
+            let replaced = child.replaced();
             drop(child);
             let stdout_artifact_id = store(&held.stdout, ArtifactKind::ProcessStdout, &artifacts);
             let stderr_artifact_id = store(&held.stderr, ArtifactKind::ProcessStderr, &artifacts);
@@ -437,7 +446,7 @@ impl HeldProcesses {
             // Its workspace walked before its end is recorded, so a host
             // stopped meanwhile leaves it unended for the next host's
             // recovery to walk.
-            let found = last_walk(protected, &writer, clock.as_ref()).await;
+            let found = last_walk(protected, &replaced, &writer, clock.as_ref()).await;
             record_end(&writer, clock.as_ref(), &owner, process_id, end);
             lock(&held.protected_paths).extend(found);
             let _ = ended_tx.send(Some(Ending {
@@ -767,9 +776,15 @@ pub(crate) fn supervise_channel(adoption: Adoption) -> Channelled {
         let _ = err.await;
         // What its cgroup counted.
         let (status, exit_code, limit_reached) = child.events().settle(status, exit_code);
+        // Beside what it said last, where a failure's report is read.
+        if let Some(why) = child.uncovered() {
+            let said = crate::capability::process::uncovered_notice(&why);
+            lock(&stderr).push(format!("\n{said}\n").as_bytes());
+        }
         if protected.is_some() {
             backend.stop(&mut child).await;
         }
+        let replaced = child.replaced();
         drop(child);
         let stderr_artifact_id = store(&stderr, ArtifactKind::ProcessStderr, &artifacts);
         let end = ProcessEnd {
@@ -785,7 +800,7 @@ pub(crate) fn supervise_channel(adoption: Adoption) -> Channelled {
         abandoned.disarm();
         // Told at its session's next root turn, and walked before its end is
         // recorded, as a held process is.
-        let _ = last_walk(protected, &writer, clock.as_ref()).await;
+        let _ = last_walk(protected, &replaced, &writer, clock.as_ref()).await;
         record_end(&writer, clock.as_ref(), &owner, process_id, end);
         let _ = ended_tx.send(Some(Ending {
             status,
@@ -1010,9 +1025,11 @@ pub fn recover_protected_paths(
 
 /// Walk a process's workspace once more at its end, quarantining what it
 /// created, and record what was found. Nothing for a process with no writable
-/// workspace.
+/// workspace. Of what was `replaced` while it ran, its person is told: it may be
+/// theirs.
 pub(crate) async fn last_walk(
     protected: Option<Arc<ProtectedWatch>>,
+    replaced: &crate::sandbox::covers::told::Replaced,
     writer: &EventWriter,
     clock: &dyn Clock,
 ) -> Vec<ProtectedPathFound> {
@@ -1023,7 +1040,26 @@ pub(crate) async fn last_walk(
     let walked = tokio::task::spawn_blocking(move || walking.check(true))
         .await
         .unwrap_or_default();
-    record_attempt(writer, clock, watch.context(), watch.process_id(), &walked);
+    let (context, process_id) = (watch.context(), watch.process_id());
+    record_attempt(writer, clock, context, process_id, &walked);
+    if let Some(set_aside) = replaced.set_aside(
+        &walked.found,
+        process_id,
+        context.operation.map(|operation| operation.operation_id),
+        watch.kept_in().as_deref(),
+    ) {
+        let event = crate::supervisor::attributed(
+            NewEvent::builder(
+                crate::supervisor::stream_of(context),
+                clock.now(),
+                DomainEvent::SandboxCoverChanged(set_aside),
+            ),
+            context,
+        );
+        if let Err(error) = writer.commit(event, Vec::new()) {
+            tracing::error!(%error, %process_id, "could not record sandbox.cover.changed");
+        }
+    }
     walked.found
 }
 

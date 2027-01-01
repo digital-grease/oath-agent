@@ -93,6 +93,13 @@ ALLOWED: dict[str, set[str]] = {
     },
 }
 
+# Edges a crate's own tests alone may have, among its dev-dependencies and nowhere
+# else: never part of what is built to be run.
+TESTS_ONLY: dict[str, set[str]] = {
+    # The sandboxes whose covers are laid again, driven with the installed binary.
+    "oath-cli": {"oath-execution"},
+}
+
 # External crates `core` must never pull in, by category, with the decision that
 # forbids each. Checked by name because that is what a reviewer would look for.
 FORBIDDEN_IN_CORE: dict[str, str] = {
@@ -309,7 +316,22 @@ def workspace_problems(
             name in manifest.get(section, {}) for section in ("dependencies", "build-dependencies")
         ):
             internal.discard(name)
-        for edge in sorted(internal - ALLOWED[name]):
+        built = declared_dependencies(
+            {
+                key: (
+                    {
+                        platform: {k: v for k, v in table.items() if k != "dev-dependencies"}
+                        for platform, table in value.items()
+                    }
+                    if key == "target"
+                    else value
+                )
+                for key, value in manifest.items()
+                if key != "dev-dependencies"
+            }
+        )
+        tests_only = TESTS_ONLY.get(name, set()) - built
+        for edge in sorted(internal - ALLOWED[name] - tests_only):
             problems.append(
                 f"{name} -> {edge}: forbidden dependency direction "
                 f"(the layers point one way)"

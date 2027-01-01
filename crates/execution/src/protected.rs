@@ -775,6 +775,11 @@ struct Walk<'a> {
     /// it listed, by its change time. `None` for every workspace's walk, which
     /// no bound stops.
     budget: Option<Budget>,
+    /// The names on the way to the one path asked of: in each directory on it,
+    /// nothing else is judged. Empty for a walk of everything.
+    narrow: Vec<OsString>,
+    /// Whether that path is not entered.
+    shallow: bool,
 }
 
 /// What a toolchain folder's walk may still cost, and what it has listed.
@@ -966,10 +971,14 @@ impl<'a> Walk<'a> {
     /// as a repository is itself found, and nothing in it judged.
     fn list(&mut self) -> Result<(), WalkRefusal> {
         let at_root = self.frames.len() == 1;
+        let only = self.narrow.get(self.frames.len() - 1).cloned();
         let listed = {
             let top = self.frames.last().expect("a directory on top");
             let fd = top.fd.as_ref().expect("the top directory is held");
-            read_entries(fd)
+            match &only {
+                Some(only) => entries_named(fd, only),
+                None => read_entries(fd),
+            }
         };
         let entries = match listed {
             Ok(entries) => entries,
@@ -1046,8 +1055,15 @@ impl<'a> Walk<'a> {
         {
             self.repository_on_top(false)?;
         }
+        let last = self.shallow && self.frames.len() == self.narrow.len();
         for (name, listed) in entries {
-            self.entry(name, listed)?;
+            if only.as_ref().is_none_or(|only| *only == name) {
+                self.entry(name, listed)?;
+            }
+        }
+        // Judged itself, and what lies in it not asked of.
+        if last && let Some(top) = self.frames.last_mut() {
+            top.pending.clear();
         }
         Ok(())
     }
@@ -2159,6 +2175,26 @@ fn read_entries_within(fd: &OwnedFd, left: &mut usize) -> Option<Vec<(OsString, 
     Some(entries)
 }
 
+/// The entry `only` of the directory `dir`, and those that say git takes the
+/// directory for a repository, each where it is there: what a walk down to one
+/// path needs of a directory on the way.
+fn entries_named(dir: &OwnedFd, only: &OsStr) -> rustix::io::Result<Vec<(OsString, FileType)>> {
+    let mut entries: Vec<(OsString, FileType)> = Vec::new();
+    for name in [only]
+        .into_iter()
+        .chain(["HEAD", "objects", "refs", "commondir"].map(OsStr::new))
+    {
+        match rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) if entries.iter().all(|(had, _)| had != name) => {
+                entries.push((name.to_owned(), FileType::from_raw_mode(stat.st_mode)));
+            }
+            Ok(_) | Err(rustix::io::Errno::NOENT) => {}
+            Err(errno) => return Err(errno),
+        }
+    }
+    Ok(entries)
+}
+
 /// The entries of the directory `fd` holds, but `.` and `..`, each with the
 /// type the listing gave.
 fn read_entries(fd: &OwnedFd) -> rustix::io::Result<Vec<(OsString, FileType)>> {
@@ -2219,11 +2255,17 @@ fn renamed_in_place(leaf: &OsStr, process_id: ProcessId, walk: u32) -> Option<Os
 /// takes as a repository, which it does not enter, returned apart with whether
 /// a spec can name each; and an editor's settings under a writable mount, found
 /// as a classified path is.
+///
+/// `below` narrows it to one path, and what lies within it where it is `deep`,
+/// or is empty for the whole folder. Narrowed, a directory on the way is not
+/// listed, so that it costs the path's length alone, and the other names a
+/// secret file has are looked for nowhere.
 fn launch_paths(
     root: &Path,
     rules: &Rules,
     writable: bool,
     bounds: Option<crate::isolation::walk::Bounds>,
+    (below, deep): (&str, bool),
 ) -> Result<LaunchPaths, WalkRefusal> {
     let walk = |aliases: Option<std::collections::HashSet<(u64, u64)>>| {
         let mut walk = Walk {
@@ -2240,6 +2282,12 @@ fn launch_paths(
             judge: crate::secret_paths::SecretJudge::new(Arc::clone(&rules.secrets)),
             channels: Vec::new(),
             budget: bounds.map(Budget::new),
+            narrow: below
+                .split('/')
+                .filter(|name| !name.is_empty())
+                .map(OsString::from)
+                .collect(),
+            shallow: !deep,
         };
         walk.run(root).map(|()| {
             let stamps = walk.budget.map(|b| b.stamps).unwrap_or_default();
@@ -2253,7 +2301,7 @@ fn launch_paths(
         .filter(|f| f.links > 1)
         .map(|f| f.identity)
         .collect();
-    if !linked.is_empty() {
+    if !linked.is_empty() && below.is_empty() {
         let masked_whole: Vec<String> = found
             .iter()
             .filter(|f| f.kind == ProtectedPathKind::Secret && f.file_type == FoundType::Directory)
@@ -2325,6 +2373,8 @@ fn after_walk(
         judge: crate::secret_paths::SecretJudge::new(Arc::default()),
         channels: Vec::new(),
         budget: None,
+        narrow: Vec::new(),
+        shallow: false,
     };
     if let Err(refusal) = walk.run(&launch.root) {
         tracing::warn!(process = %process_id, %refusal,
@@ -2481,6 +2531,30 @@ impl ProtectedLaunch {
         &self.masked
     }
 
+    /// What a launch by these rules would mask of the workspace, whose root is
+    /// `root` now, at `below`, a path relative to it, or at a directory it lies
+    /// in, and, where `deep`, within it: judged by the launch's own walk, down to
+    /// that path and no other.
+    ///
+    /// # Errors
+    ///
+    /// As [`launch_walk`]'s.
+    pub fn masked_now(
+        &self,
+        root: &Path,
+        below: &str,
+        deep: bool,
+    ) -> Result<Vec<Mask>, WalkRefusal> {
+        let (found, channels, _) = launch_paths(root, &self.rules, false, None, (below, deep))?;
+        Ok(narrowed_to(masks_of(found, channels)?.0, below))
+    }
+
+    /// What makes a path of the workspace secret.
+    #[must_use]
+    pub const fn secrets(&self) -> &Arc<crate::secret_paths::SecretRules> {
+        &self.rules.secrets
+    }
+
     /// Whether the workspace is mounted writable, so its protected paths
     /// are watched until its process ends.
     #[must_use]
@@ -2509,7 +2583,7 @@ pub fn launch_walk(
     writable: bool,
 ) -> Result<ProtectedLaunch, WalkRefusal> {
     let rules = protection.rules(context);
-    let (found, channels, _) = launch_paths(root, &rules, writable, None)?;
+    let (found, channels, _) = launch_paths(root, &rules, writable, None, ("", true))?;
     let (masked, bound) = masks_of(found, channels)?;
     Ok(ProtectedLaunch {
         root: root.to_path_buf(),
@@ -2525,6 +2599,12 @@ pub fn launch_walk(
         masked,
         writable,
     })
+}
+
+/// Those of `masks` at `below`, within it, or at a directory it lies in.
+fn narrowed_to(mut masks: Vec<Mask>, below: &str) -> Vec<Mask> {
+    masks.retain(|mask| within(&mask.relative, below) || within(below, &mask.relative));
+    masks
 }
 
 /// What a launch's walk found, as the masks it lays and the paths it binds
@@ -2581,6 +2661,12 @@ impl ToolchainWalk {
         &self.masked
     }
 
+    /// The same, those at `below`, within it, or at a directory it lies in.
+    #[must_use]
+    pub fn masked_at(self, below: &str) -> Vec<Mask> {
+        narrowed_to(self.masked, below)
+    }
+
     /// Each directory listed, by its change time.
     #[must_use]
     pub fn stamps(&self) -> &[DirectoryStamp] {
@@ -2606,7 +2692,9 @@ impl ToolchainWalk {
 /// `.git/config` holding a credential among them as its redacted copy; nothing
 /// is granted, since no grant names a path in a toolchain folder. Bounded as
 /// the host's walks are, `bounds`, every directory listed stamped, so the walk
-/// is kept and made again only when one changes.
+/// is kept and made again only when one changes. Of `below` alone, where it
+/// names a path, and what lies within it where it says so, as
+/// [`ProtectedLaunch::masked_now`] is.
 ///
 /// # Errors
 ///
@@ -2615,6 +2703,7 @@ pub fn toolchain_walk(
     root: &Path,
     secrets: Arc<crate::secret_paths::SecretRules>,
     bounds: crate::isolation::walk::Bounds,
+    below: (&str, bool),
 ) -> Result<ToolchainWalk, WalkRefusal> {
     let rules = Rules {
         globs: Arc::new(Vec::new()),
@@ -2624,7 +2713,7 @@ pub fn toolchain_walk(
         reading: Vec::new(),
         editors: false,
     };
-    let (found, channels, stamps) = launch_paths(root, &rules, false, Some(bounds))?;
+    let (found, channels, stamps) = launch_paths(root, &rules, false, Some(bounds), below)?;
     let (masked, _) = masks_of(found, channels)?;
     Ok(ToolchainWalk { masked, stamps })
 }
@@ -2702,6 +2791,12 @@ impl ProtectedWatch {
     #[must_use]
     pub const fn process_id(&self) -> ProcessId {
         self.process_id
+    }
+
+    /// The folder what it sets aside is kept in, where the host keeps any.
+    #[must_use]
+    pub fn kept_in(&self) -> Option<PathBuf> {
+        self.quarantine.process_dir(self.process_id)
     }
 
     /// Whose authority it ran under.
@@ -3010,7 +3105,8 @@ fn told(found: &[ProtectedPathFound], count: usize, incomplete: bool) -> Option<
     };
     Some(format!(
         "The process created protected path(s) it was not granted, which the host set aside \
-         rather than leave writable: {}{}. Nothing was deleted; a person may move one back. \
+         rather than leave writable: {}{}. Nothing was deleted; a person may move one back, \
+         and one that was there before may be their own, put there while the process ran. \
          A `.git`, a `.oath` or a directory git takes as a repository is changed through the \
          person, not a process, and a path a policy classifies, or an editor's settings, needs \
          workspace.protected_path_write.{unreadable}{partial}",

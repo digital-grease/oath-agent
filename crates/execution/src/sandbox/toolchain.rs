@@ -356,6 +356,8 @@ pub struct Placed {
     pub cache: Option<BuildCache>,
     /// Each folder declared and not bound at this launch, and why.
     pub left_out: Vec<(String, String)>,
+    /// What the folders were judged by.
+    pub rules: Arc<SecretRules>,
 }
 
 impl Placed {
@@ -553,6 +555,7 @@ impl Toolchain {
         let mut placed = Placed {
             cache: self.cache.clone(),
             left_out: self.refused.clone(),
+            rules: Arc::clone(secrets),
             ..Placed::default()
         };
         let mut bound = Vec::new();
@@ -590,34 +593,12 @@ impl Toolchain {
     ) -> Result<Vec<(String, MaskKind)>, String> {
         still_holds(folder, reserved)?;
         let walked = self.walked(folder, secrets)?;
-        let mut masks: Vec<(String, MaskKind)> = walked
-            .masked()
-            .iter()
-            .map(|mask| {
-                (
-                    format!("{}/{}", folder.target, mask.relative),
-                    mask.kind.clone(),
-                )
-            })
-            .collect();
-        for (name, judged) in judge_cargo_configurations(&folder.host)? {
-            let target = format!("{}/{name}", folder.target);
-            if masks.iter().any(|(t, _)| *t == target) {
-                continue;
-            }
-            match judged {
-                CargoConfig::Clean => {}
-                CargoConfig::Redacted(copy) => masks.push((target, MaskKind::Redacted(copy))),
-                CargoConfig::Masked => {
-                    tracing::warn!(folder = %folder.declared, file = %name,
-                        "a toolchain folder's cargo configuration cannot be judged, and is \
-                         masked whole");
-                    masks.push((target, MaskKind::SecretFile));
-                }
-            }
-        }
-        masks.sort_by(|a, b| a.0.cmp(&b.0));
-        Ok(masks)
+        let mut masks = walked.masked().to_vec();
+        with_cargo_configurations(&mut masks, &folder.host)?;
+        Ok(masks
+            .into_iter()
+            .map(|mask| (format!("{}/{}", folder.target, mask.relative), mask.kind))
+            .collect())
     }
 
     /// `folder`'s walk by `secrets`: the kept one while it holds, else a new
@@ -653,6 +634,7 @@ impl Toolchain {
             &folder.host,
             Arc::clone(secrets),
             crate::isolation::walk::Bounds::TOOLCHAIN,
+            ("", true),
         )
         .map_err(|refusal| (folder_refusal(&refusal), root_stamp));
         let result = walked.clone().map_err(|(why, _)| why);
@@ -802,6 +784,57 @@ fn still_holds(folder: &ToolchainFolder, reserved: &ReservedDirectories) -> Resu
     reserved
         .check_root(&folder.host)
         .map_err(|refused| refused.to_string())
+}
+
+/// What a launch would mask of the toolchain folder at `root` as it is now, by
+/// `secrets`: at `below`, a path relative to it, or at a folder it lies in, and,
+/// where `deep`, within it.
+///
+/// # Errors
+///
+/// Why it cannot be judged.
+pub(crate) fn masked_now(
+    root: &Path,
+    secrets: &Arc<SecretRules>,
+    below: &str,
+    deep: bool,
+) -> Result<Vec<Mask>, String> {
+    let bounds = crate::isolation::walk::Bounds::TOOLCHAIN;
+    let secrets = Arc::clone(secrets);
+    let mut masks = crate::protected::toolchain_walk(root, secrets, bounds, (below, deep))
+        .map_err(|refusal| folder_refusal(&refusal))?
+        .masked_at(below);
+    if CARGO_CONFIGURATIONS.contains(&below) {
+        with_cargo_configurations(&mut masks, root)?;
+        masks.retain(|mask| mask.relative == below);
+    }
+    Ok(masks)
+}
+
+/// `masks` of the folder at `root` with its cargo configurations that hold a
+/// credential, but for one masked already, in path order.
+fn with_cargo_configurations(masks: &mut Vec<Mask>, root: &Path) -> Result<(), String> {
+    for (name, judged) in judge_cargo_configurations(root)? {
+        if masks.iter().any(|mask| mask.relative == name) {
+            continue;
+        }
+        let kind = match judged {
+            CargoConfig::Clean => continue,
+            CargoConfig::Redacted(copy) => MaskKind::Redacted(copy),
+            CargoConfig::Masked => {
+                tracing::warn!(folder = %root.display(), file = %name,
+                    "a toolchain folder's cargo configuration cannot be judged, and is masked \
+                     whole");
+                MaskKind::SecretFile
+            }
+        };
+        masks.push(Mask {
+            relative: name.to_owned(),
+            kind,
+        });
+    }
+    masks.sort_by(|a, b| a.relative.cmp(&b.relative));
+    Ok(())
 }
 
 /// Judge each cargo configuration at the top of the folder at `root`, each read
@@ -1181,8 +1214,8 @@ mod tests {
             entries: 40,
             ..Bounds::TOOLCHAIN
         };
-        assert!(crate::protected::toolchain_walk(&root, built_in(), host).is_err());
-        assert!(crate::protected::toolchain_walk(&root, built_in(), toolchain).is_ok());
+        assert!(crate::protected::toolchain_walk(&root, built_in(), host, ("", true)).is_err());
+        assert!(crate::protected::toolchain_walk(&root, built_in(), toolchain, ("", true)).is_ok());
     }
 
     // Each `PATH` entry is mapped as its folder is, and one in a folder refused
@@ -1289,7 +1322,8 @@ mod tests {
             entries: 4,
             time: std::time::Duration::from_secs(60),
         };
-        let refused = crate::protected::toolchain_walk(&root, built_in(), bounds).unwrap_err();
+        let refused =
+            crate::protected::toolchain_walk(&root, built_in(), bounds, ("", true)).unwrap_err();
         assert!(matches!(refused, WalkRefusal::Bounded(_)), "{refused:?}");
         assert!(
             refused.to_string().contains("more than 4 entries"),
@@ -1300,12 +1334,14 @@ mod tests {
             entries: 100,
             time: std::time::Duration::ZERO,
         };
-        let refused = crate::protected::toolchain_walk(&root, built_in(), late).unwrap_err();
+        let refused =
+            crate::protected::toolchain_walk(&root, built_in(), late, ("", true)).unwrap_err();
         assert!(refused.to_string().contains("longer than"), "{refused}");
         let whole = crate::protected::toolchain_walk(
             &root,
             built_in(),
             crate::isolation::walk::Bounds::HOST,
+            ("", true),
         )
         .unwrap();
         assert!(whole.holds_under(&root));

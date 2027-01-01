@@ -225,6 +225,9 @@ pub fn body(event: &DomainEvent) -> Option<Value> {
                 "withheld": counts.withheld(),
             })),
         })),
+        DomainEvent::SandboxCoverChanged(changed) => {
+            serde_json::to_value(crate::dto::CoverChanged::from(changed)).ok()
+        }
         DomainEvent::ToolCallRequested(requested) => Some(json!({
             "operation_id": requested.operation_id,
             "tool_name": requested.tool_name,

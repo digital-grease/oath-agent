@@ -747,6 +747,7 @@
         "operation.resolved",
         "task.state.updated",
         "inference.invocation.completed",
+        "sandbox.cover.changed",
         "agent.output.delta",
         "daemon.stopping",
         "session.caught_up",

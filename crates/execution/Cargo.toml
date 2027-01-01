@@ -70,7 +70,7 @@ zbus-secret-service-keyring-store = { workspace = true }
 command-fds = { workspace = true }
 libc = { workspace = true }
 # `system` for the host's memory, which bounds a sandbox's.
-rustix = { workspace = true, features = ["system"] }
+rustix = { workspace = true, features = ["system", "mount", "thread", "event", "pipe", "time"] }
 # The sandbox's syscall filter's program.
 seccompiler = { workspace = true }
 # Landlock's restriction on connecting to a named socket, applied by the

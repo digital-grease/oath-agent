@@ -295,6 +295,15 @@ const STEP_FD: &str = "5";
 /// from and binds no descriptor twice.
 const FORWARDER_FD: &str = "6";
 
+/// The descriptor a command waits on until its sandbox's covers are watched, which bubblewrap's
+/// `--block-fd` reads once the sandbox is built. Past the one digit every shell can name, since
+/// none has to: the trampoline's opens nothing at it and leaves it as it was given.
+const HOLD_FD: &str = "10";
+
+/// [`HOLD_FD`] as a number, for the mapping.
+#[cfg(target_os = "linux")]
+const HOLD_DESCRIPTOR: std::os::fd::RawFd = 10;
+
 /// The options that bind the host's executable `executable` read-only at
 /// `target`: from the descriptor the host holds, mapped onto `descriptor`,
 /// never its path, for the host's own ([`super::executable`]); by its path for
@@ -723,8 +732,8 @@ impl BubblewrapBackend {
                             push(&["--ro-bind".as_ref(), masks.empty().as_os_str(), target]);
                         }
                         Ok(metadata) if metadata.is_dir() => {
-                            push(&["--tmpfs".as_ref(), target]);
-                            push(&["--remount-ro".as_ref(), target]);
+                            let empty = masks.empty_folder().as_os_str();
+                            push(&["--ro-bind".as_ref(), empty, target]);
                         }
                         _ => {
                             return Err(SandboxRefusal::new(
@@ -800,6 +809,43 @@ impl BubblewrapBackend {
                         ));
                     }
                     push(&["--ro-bind".as_ref(), masks.empty().as_os_str(), target]);
+                }
+                // What a cover that fell is laid again from, read-only
+                // whatever the spec says: what the host wrote for this
+                // process, and each file of an extension's shown over a path
+                // of a folder, once more, over the place made for it there.
+                MountSource::Covers => {
+                    let Some(masks) = &bindings.masks else {
+                        return Err(unenforced(
+                            "covers laid again as they fall, which this host wrote nothing for",
+                        ));
+                    };
+                    push(&["--ro-bind".as_ref(), masks.dir().as_os_str(), target]);
+                    for cover in super::covers::plan::covers_of(spec) {
+                        let super::covers::watch::What::Shown(nth) = cover.what else {
+                            continue;
+                        };
+                        let Some(host) = super::covers::plan::host_of(
+                            cover.mount,
+                            &bindings.workspace_root,
+                            bindings.toolchain.as_ref(),
+                            &bindings.extensions,
+                        ) else {
+                            return Err(SandboxRefusal::new(
+                                SandboxDenialReason::BackendFailed,
+                                format!(
+                                    "no extension directory is bound for the mount at {}",
+                                    cover.mount.target
+                                ),
+                            ));
+                        };
+                        let place = format!(
+                            "{target_text}/{}",
+                            super::covers::shown_name(nth),
+                            target_text = mount.target
+                        );
+                        push(&["--ro-bind".as_ref(), host.as_os_str(), place.as_ref()]);
+                    }
                 }
             }
             // A merged-`/usr` host's top-level links point into `/usr`, so
@@ -1388,14 +1434,17 @@ impl BubblewrapBackend {
     /// The trampoline's argument vector, after the shell: the script, its
     /// name, the cgroup, the score its processes are given in the kernel's
     /// choice under memory pressure, whether a process's secrets are on
-    /// descriptor 4, bubblewrap and its arguments, and the command. Pure, so
-    /// the launch can be read and tested without running anything.
+    /// descriptor 4, bubblewrap and its arguments, whether the command waits
+    /// until its covers are watched, and the command. Pure, so the launch can
+    /// be read and tested without running anything.
     #[must_use]
+    #[allow(clippy::too_many_arguments)]
     pub fn trampoline_arguments(
         prepared: &PreparedSandbox,
         cgroup: &Path,
         oom_score_adj: i32,
         secrets: bool,
+        held: bool,
         cwd: &str,
         program: &str,
         args: &[String],
@@ -1420,6 +1469,10 @@ impl BubblewrapBackend {
             out.push("--args".into());
             out.push(super::secret_environment::SECRETS_FD.into());
         }
+        if held {
+            out.push("--block-fd".into());
+            out.push(HOLD_FD.into());
+        }
         out.push("--chdir".into());
         out.push(cwd.into());
         out.push("--".into());
@@ -1431,12 +1484,14 @@ impl BubblewrapBackend {
 
     /// The trampoline's command: its arguments, an empty environment, and
     /// the filter's description, and a process's secrets', mapped onto
-    /// descriptors 3 and 4 of the launcher alone.
+    /// descriptors 3 and 4 of the launcher alone; and `hold`, what the command
+    /// waits on before it begins.
     #[cfg(target_os = "linux")]
     fn command(
         prepared: &PreparedSandbox,
         cgroup: &Path,
         secrets: Option<&super::secret_environment::SealedSecrets>,
+        hold: Option<std::os::fd::OwnedFd>,
         cwd: &str,
         program: &str,
         args: &[String],
@@ -1449,6 +1504,7 @@ impl BubblewrapBackend {
                 cgroup,
                 super::oom_score_adj_for_sandboxes(),
                 secrets.is_some(),
+                hold.is_some(),
                 cwd,
                 program,
                 args,
@@ -1467,6 +1523,12 @@ impl BubblewrapBackend {
             mappings.push(FdMapping {
                 parent_fd: secrets.reopen()?,
                 child_fd: SECRETS_DESCRIPTOR,
+            });
+        }
+        if let Some(parent_fd) = hold {
+            mappings.push(FdMapping {
+                parent_fd,
+                child_fd: HOLD_DESCRIPTOR,
             });
         }
         // The host's own executable, for each mount bound from its
@@ -1503,8 +1565,8 @@ impl BubblewrapBackend {
                 format!("the sandbox's cgroup could not be made: {e}"),
             ))
         })?;
-        let mut command =
-            Self::command(prepared, cgroup.path(), None, "/", "true", &[]).map_err(|e| {
+        let mut command = Self::command(prepared, cgroup.path(), None, None, "/", "true", &[])
+            .map_err(|e| {
                 Trial::Refused(SandboxRefusal::new(
                     SandboxDenialReason::RestrictionUnavailable,
                     format!("the syscall filter could not be given to the launch: {e}"),
@@ -1585,6 +1647,19 @@ impl BubblewrapBackend {
             wrapper: Self::wrapper_with(spec, bindings),
             masks: bindings.masks.clone(),
             executables: host_binary_descriptors(spec, bindings),
+            covers: bindings
+                .masks
+                .as_ref()
+                .filter(|_| super::covers::plan::shows_covers(spec))
+                .map(|masks| super::covers::watch::Plan::of(spec, bindings, masks))
+                .transpose()
+                .map_err(|e| {
+                    SandboxRefusal::new(
+                        SandboxDenialReason::BackendFailed,
+                        format!("a folder it is shown cannot be held open: {e}"),
+                    )
+                })?
+                .flatten(),
             syscall_filter,
             sealed_filter,
         })
@@ -1638,7 +1713,10 @@ impl BubblewrapBackend {
 #[cfg(target_os = "linux")]
 impl BubblewrapBackend {
     /// Launch `command` through the trampoline into a cgroup of its own,
-    /// `sandbox-<sandbox id>`, made with the spec's limits first.
+    /// `sandbox-<sandbox id>`, made with the spec's limits first. In a sandbox
+    /// with a cover the command begins once its covers are watched, and one
+    /// whose covers cannot be is ended before it does
+    /// ([`super::covers::watch::Watching`]).
     fn launch(
         &self,
         prepared: &PreparedSandbox,
@@ -1651,10 +1729,20 @@ impl BubblewrapBackend {
         let subtree = super::cgroup::HostSubtree::host()
             .map_err(|refusal| std::io::Error::other(refusal.detail))?;
         let cgroup = subtree.sandbox(&cgroup_name(sandbox), &prepared.spec.limits)?;
+        // Held here until the child is: a launch that fails part way kills it
+        // before what its command waits on is let go of.
+        let (hold, release) = match &prepared.covers {
+            Some(_) => {
+                let (hold, release) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC)?;
+                (Some(hold), Some(release))
+            }
+            None => (None, None),
+        };
         let mut launch = Self::command(
             prepared,
             cgroup.path(),
             secrets.as_ref(),
+            hold,
             cwd,
             &command.program,
             &command.args,
@@ -1664,7 +1752,24 @@ impl BubblewrapBackend {
         }
         launch.stdout(Stdio::piped()).stderr(Stdio::piped());
         let child = launcher::spawn(launch)?;
-        Ok(Spawned::placed(child, cgroup).holding(secrets))
+        let watched = match (&prepared.covers, release, child.id()) {
+            (Some(plan), Some(release), Some(launcher)) => {
+                let falls = std::sync::Arc::new(super::Falls::default());
+                let told = std::sync::Arc::clone(&falls);
+                let launched = super::covers::watch::Launched { launcher, release };
+                let watching = super::covers::watch::Watching::launched(
+                    plan.clone(),
+                    launched,
+                    cgroup.path(),
+                    std::sync::Arc::new(move |fell| told.fell(fell)),
+                )?;
+                Some((watching, falls))
+            }
+            _ => None,
+        };
+        Ok(Spawned::placed(child, cgroup)
+            .holding(secrets)
+            .watched(watched))
     }
 
     /// The sealed `--setenv` arguments of `secrets`, which must be exactly
@@ -1841,6 +1946,15 @@ impl SandboxBackend for BubblewrapBackend {
         if let Some(refusal) = self.unavailable() {
             return Err(refusal);
         }
+        // A cover falls as what it lies on is replaced from outside, so none
+        // is relied on that could not be laid again.
+        if !super::covers::plan::covers_of(spec).is_empty()
+            && !super::covers::plan::shows_covers(spec)
+        {
+            return Err(unenforced(
+                "a cover over a path of a folder with nothing to lay it again from",
+            ));
+        }
         let prepared = self.prepared(spec, bindings)?;
         #[cfg(target_os = "linux")]
         self.trial(&prepared)
@@ -1996,9 +2110,26 @@ async fn stop_cgroup(child: &mut SandboxedChild) {
 }
 
 /// A child of `parent`, read from `/proc`. A sandbox's launcher has one, the
-/// namespace's init, and the init has one, the command.
+/// namespace's init, and the init has one, the command. The kernel's own lists
+/// of them are asked, one for each thread, which costs a hundredth of a look at
+/// every process there is, and that only where it keeps none.
 #[cfg(target_os = "linux")]
 pub(super) fn child_of(parent: u32) -> Option<u32> {
+    let mut listed = false;
+    for thread in std::fs::read_dir(format!("/proc/{parent}/task"))
+        .ok()?
+        .flatten()
+    {
+        if let Ok(children) = std::fs::read_to_string(thread.path().join("children")) {
+            listed = true;
+            if let Some(child) = children.split_whitespace().next() {
+                return child.parse().ok();
+            }
+        }
+    }
+    if listed {
+        return None;
+    }
     std::fs::read_dir("/proc")
         .ok()?
         .flatten()
@@ -2046,10 +2177,11 @@ fn innermost_pid(status: &str) -> Option<u32> {
         .ok()
 }
 
-/// The parent of `pid`, from `/proc/<pid>/stat`.
+/// The parent of `pid`, from `/proc/<pid>/stat`, whose name in it need be no text.
 #[cfg(target_os = "linux")]
 fn parent_of(pid: u32) -> Option<u32> {
-    parse_parent(&std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
+    let line = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
+    parse_parent(&String::from_utf8_lossy(&line))
 }
 
 /// The parent field of a `/proc/<pid>/stat` line. The command name is in
@@ -3158,14 +3290,12 @@ mod tests {
                 .any(|w| w == ["--ro-bind", empty.as_str(), "/workspace/.env"]),
             "{rendered:?}"
         );
+        let folder = masks.empty_folder().to_string_lossy().into_owned();
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0);
         assert!(
-            rendered.windows(4).any(|w| w
-                == [
-                    "--tmpfs",
-                    "/workspace/vault",
-                    "--remount-ro",
-                    "/workspace/vault"
-                ]),
+            rendered
+                .windows(3)
+                .any(|w| w == ["--ro-bind", folder.as_str(), "/workspace/vault"]),
             "{rendered:?}"
         );
         let copy = copy.to_string_lossy().into_owned();
@@ -4078,6 +4208,7 @@ mod tests {
         // holding references reads them from descriptor 4.
         let spec = derive_spec(WorkspaceAccess::Hidden, false, &bindings().layout);
         let prepared = PreparedSandbox {
+            covers: None,
             spec: spec.clone(),
             launcher: PathBuf::from("/usr/bin/bwrap"),
             options: BubblewrapBackend::options(&spec, &bindings()).unwrap(),
@@ -4093,12 +4224,13 @@ mod tests {
             )
             .unwrap(),
         };
-        let render = |secrets: bool| -> Vec<String> {
+        let render_held = |secrets: bool, held: bool| -> Vec<String> {
             BubblewrapBackend::trampoline_arguments(
                 &prepared,
                 Path::new("/cg"),
                 500,
                 secrets,
+                held,
                 "/",
                 "env",
                 &[],
@@ -4107,6 +4239,13 @@ mod tests {
             .map(|o| o.to_string_lossy().into_owned())
             .collect()
         };
+        let render = |secrets: bool| render_held(secrets, false);
+        // A command whose covers are watched waits to be told, and no other.
+        let held = render_held(true, true);
+        let block = held.iter().position(|a| a == "--block-fd").unwrap();
+        assert_eq!(held[block + 1], "10");
+        assert!(block < held.iter().position(|a| a == "--chdir").unwrap());
+        assert!(!render(true).iter().any(|a| a == "--block-fd"));
         let plain = render(false);
         assert_eq!(plain[4], "500", "the score");
         assert_eq!(plain[5], "", "no secrets for a process holding none");

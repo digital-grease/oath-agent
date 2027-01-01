@@ -205,6 +205,10 @@ pub enum FindingKind {
     /// unprivileged user namespaces turned off, or its AppArmor restriction
     /// on them, which the finding names where it is set.
     UserNamespacesRefused,
+    /// What hides a secret from a sandbox was not put back once the file was
+    /// replaced from outside: each program an agent has running is ended as its
+    /// person saves one.
+    CoverNotLaidAgain,
     /// No delegated cgroup with the memory, pids and cpu controllers by any
     /// three ways.
     CgroupUnavailable,
@@ -287,6 +291,7 @@ impl FindingKind {
             Self::RestoreContentMissing => "restore_content_missing",
             Self::RestorePointsHeld => "restore_points_held",
             Self::SandboxUnavailable => "sandbox_unavailable",
+            Self::CoverNotLaidAgain => "cover_not_laid_again",
             Self::UserNamespacesRefused => "user_namespaces_refused",
             Self::CgroupUnavailable => "cgroup_unavailable",
             Self::PrlimitMissing => "prlimit_missing",
@@ -364,6 +369,7 @@ impl FindingKind {
             | Self::EnvironmentLinkedToCache
             | Self::RestorePointsHeld
             | Self::UvMissing
+            | Self::CoverNotLaidAgain
             | Self::KeyringUnreachable
             | Self::DeploymentUnreachable
             | Self::ExecutableReplaced

@@ -417,6 +417,10 @@ pub fn describe(frame: &EventFrame) -> String {
 #[must_use]
 pub fn words(frame: &EventFrame) -> Option<String> {
     match frame.event.as_str() {
+        // Something a running process is kept from changed under it.
+        "sandbox.cover.changed" => {
+            oath_protocol::cover_words::words(frame).map(|said| format!("  ({said})"))
+        }
         "session.user_message.received" => {
             let said = text_of(frame, "content").map(|text| format!("> {text}"));
             // The MCP prompt the person invoked with it: its name and where its

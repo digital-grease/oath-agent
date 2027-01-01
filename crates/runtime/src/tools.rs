@@ -2592,6 +2592,10 @@ fn render_control(outcome: ControlOutcome) -> Success {
             described.push('\n');
             described.push_str(oath_execution::capability::process::limit_notice(limit));
         }
+        if let Some(why) = &report.uncovered {
+            described.push('\n');
+            described.push_str(&oath_execution::capability::process::uncovered_notice(why));
+        }
         // What it created that the host set aside, told where its end is.
         if let Some(notice) = oath_execution::protected::notice(&report.protected_paths) {
             described.push('\n');
@@ -3385,6 +3389,7 @@ mod tests {
             program: "python3".to_owned(),
             status: ProcessStatus::Failed,
             exit_code: None,
+            uncovered: None,
             limit_reached,
             stdout_total: 0,
             stderr_total: 0,

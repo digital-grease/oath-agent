@@ -766,6 +766,12 @@ pub use oath_execution::egress::forwarder::{
 /// fixtures do before their temporary directories are removed, the command
 /// line's among them, which reaches the execution crate only through this one.
 pub use oath_execution::isolation::make_removable;
+/// The body of the step that lays a sandbox's covers again, which the installed binary's hidden
+/// subcommand runs from outside it.
+pub use oath_execution::sandbox::covers::{
+    OWN_EXECUTABLE, SUBCOMMAND as COVERS_SUBCOMMAND, laid_by as covers_laid_by,
+    run as run_covers_step,
+};
 /// The host's own executable, opened at its start and bound into its
 /// sandboxes from that descriptor, never its path.
 pub use oath_execution::sandbox::executable::HostExecutable;

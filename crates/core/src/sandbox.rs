@@ -107,6 +107,15 @@ pub enum MountSource {
     /// the path inside the sandbox; no host path is recorded. Placed since the
     /// milestone's, git's own sockets inside a `.git` among them.
     ChannelMask,
+    /// What the sandbox's covers are made of, always read-only at
+    /// `/run/oath/covers`: an empty file, an empty folder, each copy without
+    /// its credential, and again each file of an extension's shown over a path
+    /// of a folder. A cover is a mount over one path of a folder the sandbox is
+    /// shown, and the kernel takes one off when that path is replaced from
+    /// outside; the host then lays it again from here. In every sandbox that
+    /// has a cover, and only there. Symbolic: where the folder is on the host
+    /// is not recorded.
+    Covers,
     /// A toolchain folder a person declared in their own or the system's
     /// `config.toml`, such as `~/.rustup`, always read-only. Its target is the
     /// declared form's place inside, `~/` mapped to the sandbox's home, so the
@@ -496,6 +505,53 @@ pub enum ProtectedPathKind {
     Unreadable,
 }
 
+/// What one of a sandbox's covers is for, as `sandbox.cover.changed` records it.
+/// Closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum CoverKind {
+    /// It hides a secret file or folder.
+    Secret,
+    /// It shows a repository's settings without the credential in them.
+    Credential,
+    /// It holds read-only what no process may change.
+    ReadOnly,
+    /// It keeps a socket or a FIFO of a program outside out of reach.
+    Channel,
+    /// It shows a program as it was approved, in place of the file there.
+    Program,
+}
+
+/// What became of a path one of a sandbox's covers lies over, or would have, as
+/// `sandbox.cover.changed` records it. Closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum CoverOutcome {
+    /// What was there was replaced, which took the cover off, and it was laid
+    /// again.
+    LaidAgain,
+    /// A secret came where there was none, somewhere the process cannot write,
+    /// and was hidden from it.
+    Hidden,
+    /// A secret came where there was none, somewhere the process can write, so
+    /// that it may be the process's own: it is left readable to it.
+    LeftReadable,
+    /// The sandbox was ended, since a cover could not be laid again or what it
+    /// had kept out may have been taken in.
+    Ended,
+    /// What was there was replaced, and what came is there no longer: the
+    /// process may have read it, or taken it to where it can.
+    NoLongerThere,
+    /// Each is hidden again, and the process may still have open what it opened
+    /// before that.
+    MayBeOpen,
+    /// The process has ended, and what was put there while it ran was set
+    /// aside: whether its person or the process did, the host cannot tell.
+    SetAside,
+}
+
 /// What the host did with a protected path a process created, as
 /// `workspace.protected_path.attempted` records it. Closed.
 ///
@@ -726,6 +782,7 @@ mod tests {
                 "/home/agent/.cache/oath-build",
                 "BUILD_CACHE",
             ),
+            (MountSource::Covers, "/run/oath/covers", "COVERS"),
         ] {
             let mut mounted = completed();
             mounted.mounts.push(SandboxMount {

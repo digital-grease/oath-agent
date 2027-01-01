@@ -563,6 +563,13 @@ fn attributes_of(payload: &DomainEvent) -> Vec<(&'static str, String)> {
             put("limit_reached", e.limit_reached.as_ref().and_then(word))
         }
         DomainEvent::EgressDenied(e) => put("reason", word(&e.reason)),
+        DomainEvent::SandboxCoverChanged(e) => {
+            put("outcome", word(&e.outcome));
+            let mut kinds: Vec<String> = e.covers.iter().filter_map(|c| word(&c.kind)).collect();
+            kinds.sort();
+            kinds.dedup();
+            put("kinds", Some(kinds.join(",")));
+        }
         DomainEvent::ProtectedPathAttempt(e) => {
             let mut kinds: Vec<String> = e.paths.iter().filter_map(|p| word(&p.kind)).collect();
             kinds.sort();

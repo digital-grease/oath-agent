@@ -4457,6 +4457,152 @@ impl From<oath_core::inference::RetryReason> for ProviderErrorClass {
     }
 }
 
+/// What one of the covers of a process's sandbox is for, in `sandbox.cover.changed`. A deliberate
+/// copy, for the reason given on [`SessionState`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum CoverKind {
+    /// It hides a secret.
+    Secret,
+    /// It shows a repository's settings without the credential in them.
+    Credential,
+    /// It holds read-only what no process may change.
+    ReadOnly,
+    /// It keeps a socket or a FIFO of a program outside out of reach.
+    Channel,
+    /// It shows a program as it was approved, in place of the file there.
+    Program,
+}
+
+/// What became of the paths `sandbox.cover.changed` names. A deliberate copy, for the reason given
+/// on [`SessionState`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum CoverOutcome {
+    /// Each was replaced, and is covered again.
+    LaidAgain,
+    /// Each is a secret that came where there was none, and is hidden from the process.
+    Hidden,
+    /// Each is a secret that came where there was none and may be the process's own, so it is left
+    /// readable to it.
+    LeftReadable,
+    /// The process was ended.
+    Ended,
+    /// Each was replaced, and what came is there no longer: the process may have read it, or taken
+    /// it to where it can.
+    NoLongerThere,
+    /// Each is hidden again, and the process may still have open what it opened before that.
+    MayBeOpen,
+    /// The process has ended, and what was put there while it ran was set aside.
+    SetAside,
+}
+
+/// One path of [`CoverChanged`]'s.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct CoverPath {
+    /// The path, relative to the session's folder, or from `~`.
+    pub path: String,
+    /// What the cover is for.
+    pub kind: CoverKind,
+}
+
+/// The body of `sandbox.cover.changed`: something a process is kept from was replaced or made while
+/// it ran, and what became of it ([`crate::cover_words::words`] says it as a person is told).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct CoverChanged {
+    /// The process.
+    pub process_id: oath_core::ids::ProcessId,
+    /// What it runs, shortened.
+    pub command: String,
+    /// What became of the paths.
+    pub outcome: CoverOutcome,
+    /// The first of them.
+    pub covers: Vec<CoverPath>,
+    /// How many there were in all.
+    pub count: u32,
+    /// Why the process was ended, where it was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// The folder what was set aside is kept in, to be moved back from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept_in: Option<String>,
+}
+
+impl From<&oath_core::event::SandboxCoverChanged> for CoverChanged {
+    fn from(changed: &oath_core::event::SandboxCoverChanged) -> Self {
+        use oath_core::sandbox::{CoverKind as Kind, CoverOutcome as Outcome};
+        Self {
+            process_id: changed.process_id,
+            command: changed.command.clone(),
+            outcome: match changed.outcome {
+                Outcome::LaidAgain => CoverOutcome::LaidAgain,
+                Outcome::Hidden => CoverOutcome::Hidden,
+                Outcome::LeftReadable => CoverOutcome::LeftReadable,
+                Outcome::Ended => CoverOutcome::Ended,
+                Outcome::NoLongerThere => CoverOutcome::NoLongerThere,
+                Outcome::MayBeOpen => CoverOutcome::MayBeOpen,
+                Outcome::SetAside => CoverOutcome::SetAside,
+            },
+            covers: changed
+                .covers
+                .iter()
+                .map(|cover| CoverPath {
+                    path: cover.path.clone(),
+                    kind: match cover.kind {
+                        Kind::Secret => CoverKind::Secret,
+                        Kind::Credential => CoverKind::Credential,
+                        Kind::ReadOnly => CoverKind::ReadOnly,
+                        Kind::Channel => CoverKind::Channel,
+                        Kind::Program => CoverKind::Program,
+                    },
+                })
+                .collect(),
+            count: changed.count,
+            reason: changed.reason.clone(),
+            kept_in: changed.kept_in.clone(),
+        }
+    }
+}
+
+impl From<CoverChanged> for oath_core::event::SandboxCoverChanged {
+    fn from(changed: CoverChanged) -> Self {
+        use oath_core::sandbox::{CoverKind as Kind, CoverOutcome as Outcome};
+        Self {
+            process_id: changed.process_id,
+            operation_id: None,
+            command: changed.command,
+            outcome: match changed.outcome {
+                CoverOutcome::LaidAgain => Outcome::LaidAgain,
+                CoverOutcome::Hidden => Outcome::Hidden,
+                CoverOutcome::LeftReadable => Outcome::LeftReadable,
+                CoverOutcome::Ended => Outcome::Ended,
+                CoverOutcome::NoLongerThere => Outcome::NoLongerThere,
+                CoverOutcome::MayBeOpen => Outcome::MayBeOpen,
+                CoverOutcome::SetAside => Outcome::SetAside,
+            },
+            covers: changed
+                .covers
+                .into_iter()
+                .map(|cover| oath_core::event::CoverChange {
+                    path: cover.path,
+                    kind: match cover.kind {
+                        CoverKind::Secret => Kind::Secret,
+                        CoverKind::Credential => Kind::Credential,
+                        CoverKind::ReadOnly => Kind::ReadOnly,
+                        CoverKind::Channel => Kind::Channel,
+                        CoverKind::Program => Kind::Program,
+                    },
+                })
+                .collect(),
+            count: changed.count,
+            exposed_micros: 0,
+            paused_micros: 0,
+            reason: changed.reason,
+            kept_in: changed.kept_in,
+        }
+    }
+}
+
 /// Why a task was not continued by itself, as the wire describes it. A
 /// deliberate copy, for the reason given on [`SessionState`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]

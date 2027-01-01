@@ -38,7 +38,8 @@ use crate::kernel::{KernelEndReason, KernelSnapshot, PythonKernel, SkippedVariab
 use crate::operation::{OperationResolution, OperationStatus, RecoveryStrategy};
 use crate::process::{CommandLine, LimitReached, ProcessLifecycleClass, ProcessStatus};
 use crate::sandbox::{
-    ProtectedPathKind, QuarantineOutcome, SandboxBackendKind, SandboxDenialReason, SyscallFilter,
+    CoverKind, CoverOutcome, ProtectedPathKind, QuarantineOutcome, SandboxBackendKind,
+    SandboxDenialReason, SyscallFilter,
 };
 use crate::session::{LoopOutcome, TurnStatus};
 use crate::task::{TaskStateField, TaskStatus};
@@ -2305,6 +2306,211 @@ pub struct ProtectedPathAttempt {
     pub incomplete: bool,
 }
 
+/// A path one of a sandbox's covers lies over was replaced while its process
+/// ran, or a secret came where there was none, and what became of it. On the
+/// stream of the operation that ran the process, or its task's, as
+/// `process.ended` is.
+///
+/// A cover is what hides a secret in a folder the sandbox is shown, or holds
+/// read-only what no process may change. Nothing of what any file holds is
+/// recorded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct SandboxCoverChanged {
+    /// The process.
+    pub process_id: ProcessId,
+    /// The operation that ran it, when one did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_id: Option<OperationId>,
+    /// What it runs, as a person is told it: at most [`Self::COMMAND_CHARS`]
+    /// characters.
+    pub command: String,
+    /// What became of the paths.
+    pub outcome: CoverOutcome,
+    /// The first [`Self::LISTED_PATHS`] of them; none where the sandbox was
+    /// ended before they could be told.
+    pub covers: Vec<CoverChange>,
+    /// How many there were in all.
+    pub count: u32,
+    /// How long the process ran on, from when the host was told to when it was
+    /// paused, in microseconds: at least so long could it have reached them.
+    pub exposed_micros: u64,
+    /// How long it was paused, in microseconds.
+    pub paused_micros: u64,
+    /// Why its sandbox was ended, where it was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// The folder what was set aside is kept in, for its person to move it back
+    /// from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept_in: Option<String>,
+}
+
+/// One path a cover lies over, or would have.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct CoverChange {
+    /// The path: relative to the workspace's root in the workspace, and from
+    /// `~` or whole in a toolchain folder.
+    pub path: String,
+    /// What the cover is for.
+    pub kind: CoverKind,
+}
+
+impl SandboxCoverChanged {
+    /// How many paths are named. **Provisional**: a branch switched may replace
+    /// any number.
+    pub const LISTED_PATHS: usize = 20;
+
+    /// The most characters of a command named. **Provisional**: a line of a
+    /// terminal.
+    pub const COMMAND_CHARS: usize = 80;
+
+    /// The most characters of a reason kept. **Provisional.**
+    pub const REASON_CHARS: usize = 400;
+
+    /// The same, its paths, its command and its reason kept to their bounds.
+    #[must_use]
+    pub fn bounded(mut self) -> Self {
+        let cut = |text: &str, most: usize| {
+            if text.chars().count() <= most {
+                text.to_owned()
+            } else {
+                let kept: String = text.chars().take(most - 1).collect();
+                format!("{kept}…")
+            }
+        };
+        self.count = u32::try_from(self.covers.len()).unwrap_or(u32::MAX);
+        self.covers.truncate(Self::LISTED_PATHS);
+        for cover in &mut self.covers {
+            cover.path = listed_path(&cover.path);
+        }
+        self.command = cut(self.command.trim(), Self::COMMAND_CHARS);
+        self.reason = self.reason.map(|why| cut(&why, Self::REASON_CHARS));
+        self
+    }
+
+    /// What the person is told of it, and the agent where its process was
+    /// ended: one wording for every client.
+    #[must_use]
+    pub fn words(&self) -> String {
+        let command = format!("`{}`", crate::text::reveal(&self.command));
+        if self.outcome == CoverOutcome::Ended {
+            let why = self.reason.as_deref().map_or_else(
+                || "what hides your secrets from it could not be put back".to_owned(),
+                |why| crate::text::reveal(why).into_owned(),
+            );
+            return format!("{command} was ended: {why}");
+        }
+        let mut said = Vec::new();
+        for kind in [
+            CoverKind::Secret,
+            CoverKind::Credential,
+            CoverKind::ReadOnly,
+            CoverKind::Channel,
+            CoverKind::Program,
+        ] {
+            let of: Vec<&str> = (self.covers.iter())
+                .filter(|cover| cover.kind == kind)
+                .map(|cover| cover.path.as_str())
+                .collect();
+            if of.is_empty() {
+                continue;
+            }
+            let several = of.len() > 1;
+            let (was, is, it) = if several {
+                ("were", "are", "them")
+            } else {
+                ("was", "is", "it")
+            };
+            let they = if several { "they" } else { "it" };
+            let named = named(&of);
+            if self.outcome == CoverOutcome::SetAside {
+                let from = self.kept_in.as_deref().map_or_else(String::new, |folder| {
+                    format!(": move {it} back from {}", crate::text::reveal(folder))
+                });
+                said.push(format!(
+                    "{named} {was} replaced while {command} was running, which has ended. oath \
+                     cannot tell whether you or the program put {it} there, so {they} {was} set \
+                     aside. Nothing was deleted; if {they} {is} yours{from}"
+                ));
+                continue;
+            }
+            said.push(match (self.outcome, kind) {
+                (CoverOutcome::NoLongerThere, _) => format!(
+                    "{named} {was} replaced while {command} was running, and {is} there no \
+                     longer. It may have read {it}, or taken {it} to where it can"
+                ),
+                (CoverOutcome::MayBeOpen, _) => format!(
+                    "{command} may still have {named} open from the moment {they} {was} \
+                     replaced, and read what you save there until it ends"
+                ),
+                (CoverOutcome::Hidden, CoverKind::ReadOnly) => format!(
+                    "{named} {is} another name of a file no program may change, and {command} \
+                     cannot change it by that name either"
+                ),
+                (CoverOutcome::Hidden, CoverKind::Credential) => format!(
+                    "a password was put in {named} while {command} was running. It cannot read \
+                     it now, and may have before it was hidden"
+                ),
+                (CoverOutcome::Hidden, _) => format!(
+                    "{named} {was} made while {command} was running. It cannot read {it} now, \
+                     and may have before {they} {was} hidden"
+                ),
+                (CoverOutcome::LeftReadable, _) => format!(
+                    "{named} {was} made while {command} was running, which can read {it} until \
+                     it ends"
+                ),
+                (_, CoverKind::Secret) => format!(
+                    "{named} {was} replaced while {command} was running. It cannot read {it} \
+                     now, and may have before {they} {was} hidden again"
+                ),
+                (_, CoverKind::Credential) => format!(
+                    "{named} {was} replaced while {command} was running. It cannot read the \
+                     password in {it} now, and may have before {they} {was} hidden again"
+                ),
+                (_, CoverKind::ReadOnly) => format!(
+                    "{named} {was} replaced while {command} was running, which still cannot \
+                     change {it}"
+                ),
+                (_, CoverKind::Channel) => format!(
+                    "{named} {was} replaced while {command} was running, and {is} out of its \
+                     reach again"
+                ),
+                (_, CoverKind::Program) => format!(
+                    "{named} {was} replaced while {command} was running, which goes on with \
+                     what was approved until it is started again"
+                ),
+            });
+        }
+        let unlisted = usize::try_from(self.count)
+            .unwrap_or(usize::MAX)
+            .saturating_sub(self.covers.len());
+        if unlisted > 0 {
+            said.push(format!("and {unlisted} more paths alike"));
+        }
+        said.join("; ")
+    }
+}
+
+/// Paths as a sentence names them: the first three, and how many more.
+fn named(paths: &[&str]) -> String {
+    const SHOWN: usize = 3;
+    let mut named: Vec<String> = paths
+        .iter()
+        .take(SHOWN)
+        .map(|path| format!("`{}`", crate::text::reveal(path)))
+        .collect();
+    if paths.len() > SHOWN {
+        named.push(format!("{} more", paths.len() - SHOWN));
+    }
+    match named.pop() {
+        Some(last) if !named.is_empty() => format!("{} and {last}", named.join(", ")),
+        Some(only) => only,
+        None => String::new(),
+    }
+}
+
 /// One protected path a process created, relative to its workspace's root.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
@@ -3950,6 +4156,9 @@ pub enum DomainEvent {
     /// See [`SandboxDenied`].
     #[serde(rename = "sandbox.denied")]
     SandboxDenied(SandboxDenied),
+    /// See [`SandboxCoverChanged`].
+    #[serde(rename = "sandbox.cover.changed")]
+    SandboxCoverChanged(SandboxCoverChanged),
     /// See [`ProtectedPathAttempt`].
     #[serde(rename = "workspace.protected_path.attempted")]
     ProtectedPathAttempt(ProtectedPathAttempt),
@@ -4376,6 +4585,7 @@ impl DomainEvent {
             Self::ProcessStarted(_) => "process.started",
             Self::ProcessEnded(_) => "process.ended",
             Self::SandboxDenied(_) => "sandbox.denied",
+            Self::SandboxCoverChanged(_) => "sandbox.cover.changed",
             Self::ProtectedPathAttempt(_) => "workspace.protected_path.attempted",
             Self::EgressDenied(_) => "egress.denied",
             Self::EgressUsed(_) => "egress.used",
@@ -4870,6 +5080,21 @@ mod tests {
                 operation_id: Some(OperationId::generate()),
                 extension_id: None,
                 plugin_instance_id: None,
+            }),
+            DomainEvent::SandboxCoverChanged(SandboxCoverChanged {
+                process_id: ProcessId::generate(),
+                operation_id: Some(OperationId::generate()),
+                command: "npm run dev".into(),
+                outcome: CoverOutcome::LaidAgain,
+                covers: vec![CoverChange {
+                    path: ".env".into(),
+                    kind: CoverKind::Secret,
+                }],
+                count: 1,
+                exposed_micros: 120,
+                paused_micros: 6_000,
+                reason: None,
+                kept_in: None,
             }),
             DomainEvent::TaskDeliverableProduced(TaskDeliverableProduced {
                 task_id: TaskId::generate(),
@@ -6102,11 +6327,117 @@ mod tests {
                 DomainEvent::TaskContinuationHeld(_) => 153,
                 DomainEvent::StoreRestored(_) => 154,
                 DomainEvent::SessionReasoningSet(_) => 155,
+                DomainEvent::SandboxCoverChanged(_) => 156,
             }
         }
         let listed: std::collections::BTreeSet<usize> =
             all_variants().iter().map(ordinal).collect();
-        assert_eq!(listed.len(), 156);
+        assert_eq!(listed.len(), 157);
+    }
+
+    // What a person is told of a cover that changed says what happened to which
+    // paths and what it means, whichever they are and however many.
+    #[test]
+    fn a_changed_cover_is_told_in_a_persons_words() {
+        let told = |outcome, covers: &[(&str, CoverKind)], reason: Option<&str>| {
+            SandboxCoverChanged {
+                process_id: ProcessId::generate(),
+                operation_id: None,
+                command: "npm run dev".into(),
+                outcome,
+                covers: covers
+                    .iter()
+                    .map(|(path, kind)| CoverChange {
+                        path: (*path).to_owned(),
+                        kind: *kind,
+                    })
+                    .collect(),
+                count: 0,
+                exposed_micros: 0,
+                paused_micros: 0,
+                reason: reason.map(str::to_owned),
+                kept_in: Some("~/.local/share/oath/quarantine/x".into()),
+            }
+            .bounded()
+            .words()
+        };
+        use CoverKind::{ReadOnly, Secret};
+        for (outcome, covers, reason, words) in [
+            (
+                CoverOutcome::LaidAgain,
+                &[(".env", Secret)][..],
+                None,
+                "`.env` was replaced while `npm run dev` was running. It cannot read it now, and \
+                 may have before it was hidden again",
+            ),
+            (
+                CoverOutcome::LaidAgain,
+                &[(".env", Secret), ("keys", Secret), (".git", ReadOnly)],
+                None,
+                "`.env` and `keys` were replaced while `npm run dev` was running. It cannot read \
+                 them now, and may have before they were hidden again; `.git` was replaced while \
+                 `npm run dev` was running, which still cannot change it",
+            ),
+            (
+                CoverOutcome::LeftReadable,
+                &[(".env", Secret)],
+                None,
+                "`.env` was made while `npm run dev` was running, which can read it until it ends",
+            ),
+            (
+                CoverOutcome::Hidden,
+                &[("~/.cargo/credentials.toml", Secret)],
+                None,
+                "`~/.cargo/credentials.toml` was made while `npm run dev` was running. It cannot \
+                 read it now, and may have before it was hidden",
+            ),
+            (
+                CoverOutcome::Ended,
+                &[],
+                Some("it held `.git/config` open"),
+                "`npm run dev` was ended: it held `.git/config` open",
+            ),
+            (
+                CoverOutcome::NoLongerThere,
+                &[(".env", Secret)],
+                None,
+                "`.env` was replaced while `npm run dev` was running, and is there no longer. It \
+                 may have read it, or taken it to where it can",
+            ),
+            (
+                CoverOutcome::MayBeOpen,
+                &[(".env", Secret)],
+                None,
+                "`npm run dev` may still have `.env` open from the moment it was replaced, and \
+                 read what you save there until it ends",
+            ),
+            (
+                CoverOutcome::Hidden,
+                &[("x", ReadOnly)],
+                None,
+                "`x` is another name of a file no program may change, and `npm run dev` cannot \
+                 change it by that name either",
+            ),
+            (
+                CoverOutcome::SetAside,
+                &[(".vscode", ReadOnly)],
+                None,
+                "`.vscode` was replaced while `npm run dev` was running, which has ended. oath \
+                 cannot tell whether you or the program put it there, so it was set aside. Nothing \
+                 was deleted; if it is yours: move it back from ~/.local/share/oath/quarantine/x",
+            ),
+        ] {
+            assert_eq!(told(outcome, covers, reason), words);
+        }
+        // A branch switched may replace any number.
+        let names: Vec<String> = (0..30).map(|i| format!("{i}.pem")).collect();
+        let many: Vec<(&str, CoverKind)> = names.iter().map(|n| (n.as_str(), Secret)).collect();
+        let said = told(CoverOutcome::LaidAgain, &many, None);
+        assert!(
+            said.starts_with("`0.pem`, `1.pem`, `2.pem` and 17 more were replaced"),
+            "{said}"
+        );
+        assert!(said.ends_with("; and 10 more paths alike"), "{said}");
     }
 
     // A message that was not cut off and a listing that changed no definition,
@@ -6349,9 +6680,9 @@ mod tests {
         // changed; held sign-in, its decline and the collection; tools accepted
         // and an account changed; restore point taken, closed and expired, and
         // a restore started, completed and rolled back; task held for its
-        // person; restore of the store from a backup; and a session's reasoning
-        // level.
-        assert_eq!(all_variants().len(), 156);
+        // person; restore of the store from a backup; a session's reasoning
+        // level; and a sandbox's cover that changed.
+        assert_eq!(all_variants().len(), 157);
     }
 
     #[test]
@@ -6551,6 +6882,7 @@ mod tests {
                 "remote_task.message.sent",
                 "remote_task.updated",
                 "runtime.checkpoint.created",
+                "sandbox.cover.changed",
                 "sandbox.denied",
                 "secret.reveal.requested",
                 "session.archived",

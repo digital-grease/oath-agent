@@ -49,6 +49,10 @@ pub use payload::{
     names_may_coincide,
 };
 pub use payload::{
+    CoverChange, EgressDenied, EgressUsed, ProtectedPathAttempt, ProtectedPathFound,
+    SandboxCoverChanged, SecretRevealRequested,
+};
+pub use payload::{
     CredentialBindingRecorded, CredentialBindingRevoked, DeploymentHealthChanged, DisableCause,
     ExtensionDisabled, ExtensionEnabled, ExtensionInstalled, ExtensionPluginHealthChanged,
     ExtensionPluginStarted, ExtensionPluginStopped, InferenceCapabilityRecorded,
@@ -56,9 +60,6 @@ pub use payload::{
     InferenceModelRecorded, InstallCause, IntegrationCardRecorded, IntegrationCatalogUpdated,
     RouteLeaseEnded, RouteLeaseStarted, SessionReasoningSet, SessionRoutePinned,
     SessionRouteUnpinned, SkillActivated, SkillReferenceLoaded,
-};
-pub use payload::{
-    EgressDenied, EgressUsed, ProtectedPathAttempt, ProtectedPathFound, SecretRevealRequested,
 };
 pub use payload::{
     EmbeddingSpaceCreated, MemoryConsolidationCompleted, MemoryConsolidationStarted, MemoryCreated,

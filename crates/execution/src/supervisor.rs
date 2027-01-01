@@ -299,10 +299,39 @@ pub struct Supervised {
     /// The cgroup limit its sandbox reached, as its end records it, which its
     /// result tells the agent.
     pub limit_reached: Option<oath_core::process::LimitReached>,
+    /// Why its covers ended it, where they did, which its result tells the
+    /// agent.
+    pub uncovered: Option<String>,
     /// Each toolchain folder the person declared that its sandbox did not
     /// bind, and why, which its result tells the agent, since a program
     /// from it is then not found, or found without its files.
     pub toolchain_left_out: Vec<(String, String)>,
+}
+
+/// The stream a process's events go on: its operation's, else its task's.
+pub(crate) fn stream_of(context: &CapabilityContext) -> StreamRef {
+    match context.operation {
+        Some(operation) => StreamRef::operation(operation.operation_id),
+        None => StreamRef::task(context.task_id),
+    }
+}
+
+/// Attach a context's identities to an event about its process.
+pub(crate) fn attributed(
+    builder: oath_core::event::NewEventBuilder,
+    context: &CapabilityContext,
+) -> NewEvent {
+    let builder = builder
+        .principal(context.principal_id)
+        .session(context.session_id)
+        .task(context.task_id)
+        .agent(context.agent_id)
+        .workspace(context.workspace_id);
+    match context.operation {
+        Some(operation) => builder.caused_by(operation.requested_by),
+        None => builder,
+    }
+    .build()
 }
 
 /// A process registered with its sandbox prepared, before it runs.
@@ -612,6 +641,7 @@ impl ProcessSupervisor {
             &launch.command,
             false,
             &launch.elevated,
+            Some((context, process_id)),
         ) {
             Ok(child) => child,
             Err(error) => {
@@ -656,7 +686,8 @@ impl ProcessSupervisor {
             return Vec::new();
         }
         self.backend.stop(child).await;
-        crate::background::last_walk(protected, &self.writer, self.clock.as_ref()).await
+        let replaced = child.replaced();
+        crate::background::last_walk(protected, &replaced, &self.writer, self.clock.as_ref()).await
     }
 
     /// Launch a process the supervisor keeps rather than waits for: registered
@@ -709,6 +740,7 @@ impl ProcessSupervisor {
             &launch.command,
             true,
             &launch.elevated,
+            Some((context, process_id)),
         ) {
             Ok(child) => child,
             Err(error) => {
@@ -824,6 +856,7 @@ impl ProcessSupervisor {
             &launch.command,
             true,
             &launch.elevated,
+            Some((context, process_id)),
         ) {
             Ok(child) => child,
             Err(error) => {
@@ -883,8 +916,18 @@ impl ProcessSupervisor {
             spec = crate::sandbox::with_python_runtime(spec);
         }
         spec = crate::sandbox::with_extensions(spec, &extensions);
+        let (spec, masks) = crate::sandbox::with_covers(
+            spec,
+            None,
+            None,
+            &crate::sandbox::extension_bindings(&extensions),
+            self.masks.as_deref(),
+        )
+        .map_err(|error| CapabilityError::ProcessFailed {
+            detail: format!("what its covers are made of could not be written: {error}"),
+        })?;
         // A run's sandbox is restricted as an agent's is.
-        spec = self.restricted(spec);
+        let spec = self.restricted(spec);
         let spec_digest = oath_store::artifact::content_digest(&spec.canonical_bytes());
         let bindings = HostBindings {
             // Hidden: the sandbox mounts no workspace, so none is bound.
@@ -894,7 +937,7 @@ impl ProcessSupervisor {
             extensions: crate::sandbox::extension_bindings(&extensions),
             reserved: self.reserved.clone(),
             egress: None,
-            masks: None,
+            masks,
             landlock: self.landlock_step(),
             toolchain: None,
         };
@@ -1016,6 +1059,7 @@ impl ProcessSupervisor {
             &launch.command,
             true,
             &Elevated::none(),
+            None,
         ) {
             Ok(child) => child,
             Err(error) => {
@@ -1049,7 +1093,9 @@ impl ProcessSupervisor {
 
     /// Launch through the backend, holding the child so that dropping it
     /// unstopped ends its sandbox: a sandbox never outlives the host that
-    /// started it.
+    /// started it. `whose` it is, for its person to be told of what becomes of
+    /// its covers.
+    #[allow(clippy::too_many_arguments)]
     fn spawn(
         &self,
         prepared: &crate::sandbox::PreparedSandbox,
@@ -1058,6 +1104,7 @@ impl ProcessSupervisor {
         command: &CommandLine,
         stdin: bool,
         elevated: &Elevated,
+        whose: Option<(&CapabilityContext, ProcessId)>,
     ) -> std::io::Result<SandboxedChild> {
         // The values go in the launcher's environment, by the backend, and
         // never on a command line.
@@ -1069,9 +1116,53 @@ impl ProcessSupervisor {
         self.backend
             .spawn_with_secrets(prepared, sandbox, cwd, command, stdin, &secrets)
             .map(|spawned| {
-                SandboxedChild::new(spawned, Arc::clone(&self.backend))
+                let child = SandboxedChild::new(spawned, Arc::clone(&self.backend))
                     .holding_masks(prepared.masks().cloned())
+                    .running(crate::sandbox::covers::told::command(command));
+                if let Some((context, process_id)) = whose {
+                    self.tell_of_covers(&child, context, process_id, command);
+                }
+                child
             })
+    }
+
+    /// Record what becomes of `child`'s covers for as long as it runs, which
+    /// its person is told as it happens.
+    fn tell_of_covers(
+        &self,
+        child: &SandboxedChild,
+        context: &CapabilityContext,
+        process_id: ProcessId,
+        command: &CommandLine,
+    ) {
+        #[cfg(target_os = "linux")]
+        {
+            let (context, command) = (*context, crate::sandbox::covers::told::command(command));
+            let (writer, clock) = (Arc::clone(&self.writer), Arc::clone(&self.clock));
+            child.telling(Arc::new(move |fell| {
+                let changed = crate::sandbox::covers::told::changed(
+                    fell,
+                    process_id,
+                    context.operation.map(|operation| operation.operation_id),
+                    command.clone(),
+                );
+                if let Err(error) = writer.commit(
+                    attributed(
+                        NewEvent::builder(
+                            stream_of(&context),
+                            clock.now(),
+                            DomainEvent::SandboxCoverChanged(changed),
+                        ),
+                        &context,
+                    ),
+                    Vec::new(),
+                ) {
+                    tracing::error!(%error, %process_id, "could not record sandbox.cover.changed");
+                }
+            }));
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = (child, context, process_id, command);
     }
 
     /// Mark a registered process's operation dispatched, before it is
@@ -1292,10 +1383,17 @@ impl ProcessSupervisor {
                 }
             }
         };
-        let (protected, written) = self.protect(spec, launch.as_ref(), placed.as_ref());
-        spec = protected;
-        let masks = match written {
-            Ok(written) => written,
+        let masks = match self.protect(
+            spec,
+            launch.as_ref(),
+            placed.as_ref(),
+            python_runtime.is_some(),
+            extensions,
+        ) {
+            Ok((protected, written)) => {
+                spec = protected;
+                written
+            }
             Err(refusal) => {
                 // Nothing to mask with: refused rather than run with a
                 // secret path readable.
@@ -1305,10 +1403,6 @@ impl ProcessSupervisor {
                 });
             }
         };
-        if python_runtime.is_some() {
-            spec = crate::sandbox::with_python_runtime(spec);
-        }
-        spec = crate::sandbox::with_extensions(spec, extensions);
         // Landlock's restriction on named sockets, where the kernel offers
         // it, and otherwise said not to be.
         spec = self.restricted(spec);
@@ -1476,8 +1570,9 @@ impl ProcessSupervisor {
     }
 
     /// `spec` with `launch`'s protected paths bound read-only and its
-    /// secret paths masked, and the files its masks need written into a
-    /// directory of the process's own, or why they could not be. Apart from
+    /// secret paths masked, the Python runtime and `extensions` laid over it,
+    /// and then what all its covers are made of, written into a directory of
+    /// the process's own; or why that could not be. Apart from
     /// [`Self::register`], whose future is polled deep in a turn's, so its
     /// frame stays as small as before.
     #[inline(never)]
@@ -1486,29 +1581,36 @@ impl ProcessSupervisor {
         spec: oath_core::sandbox::SandboxSpec,
         launch: Option<&crate::protected::ProtectedLaunch>,
         placed: Option<&crate::sandbox::toolchain::Placed>,
-    ) -> (
-        oath_core::sandbox::SandboxSpec,
-        Result<Option<crate::sandbox::MaskFiles>, SandboxRefusal>,
-    ) {
-        let spec = match launch {
+        python: bool,
+        extensions: &[ExtensionMount],
+    ) -> Result<
+        (
+            oath_core::sandbox::SandboxSpec,
+            Option<crate::sandbox::MaskFiles>,
+        ),
+        SandboxRefusal,
+    > {
+        let mut spec = match launch {
             Some(launch) => {
                 crate::sandbox::with_masked(crate::sandbox::with_protected(spec, launch), launch)
             }
             None => spec,
         };
-        // A workspace's masks and a toolchain folder's are written alike,
-        // each by its target.
-        let masks = crate::sandbox::toolchain::mask_targets(launch, placed);
-        if masks.is_empty() {
-            return (spec, Ok(None));
+        if python {
+            spec = crate::sandbox::with_python_runtime(spec);
         }
-        let written = crate::sandbox::MaskFiles::write_targets(&masks, self.masks.as_deref())
-            .map(Some)
-            .map_err(|error| SandboxRefusal {
-                reason: oath_core::sandbox::SandboxDenialReason::BackendFailed,
-                detail: format!("the masks' files could not be written: {error}"),
-            });
-        (spec, written)
+        spec = crate::sandbox::with_extensions(spec, extensions);
+        crate::sandbox::with_covers(
+            spec,
+            launch,
+            placed,
+            &crate::sandbox::extension_bindings(extensions),
+            self.masks.as_deref(),
+        )
+        .map_err(|error| SandboxRefusal {
+            reason: oath_core::sandbox::SandboxDenialReason::BackendFailed,
+            detail: format!("what its covers are made of could not be written: {error}"),
+        })
     }
 
     /// Wait for a launched one-shot process, under its timeout and
@@ -1657,35 +1759,24 @@ impl ProcessSupervisor {
             stopped,
             protected_paths,
             limit_reached,
+            uncovered: child.uncovered(),
             toolchain_left_out: Vec::new(),
         })
     }
 
-    /// The stream a process's events go on: its operation's, else its task's.
+    /// The stream a process's events go on ([`stream_of`]).
     fn stream(&self, context: &CapabilityContext) -> StreamRef {
-        match context.operation {
-            Some(operation) => StreamRef::operation(operation.operation_id),
-            None => StreamRef::task(context.task_id),
-        }
+        stream_of(context)
     }
 
-    /// Attach a context's identities to an event about its process.
+    /// Attach a context's identities to an event about its process
+    /// ([`attributed`]).
     fn attribute(
         &self,
         builder: oath_core::event::NewEventBuilder,
         context: &CapabilityContext,
     ) -> NewEvent {
-        let builder = builder
-            .principal(context.principal_id)
-            .session(context.session_id)
-            .task(context.task_id)
-            .agent(context.agent_id)
-            .workspace(context.workspace_id);
-        match context.operation {
-            Some(operation) => builder.caused_by(operation.requested_by),
-            None => builder,
-        }
-        .build()
+        attributed(builder, context)
     }
 
     /// Record a refusal to launch.
@@ -1930,6 +2021,7 @@ impl HeldHandle<'_> {
                 .chain(process.stderr_artifact_id)
                 .collect(),
             protected_paths: Vec::new(),
+            uncovered: None,
         })
     }
 }

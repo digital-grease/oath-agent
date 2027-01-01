@@ -223,6 +223,21 @@ fn samples() -> Vec<DomainEvent> {
             version: 3,
             changed: vec![TaskStateField::Status],
         }),
+        DomainEvent::SandboxCoverChanged(oath_core::event::SandboxCoverChanged {
+            process_id: oath_core::ids::ProcessId::generate(),
+            operation_id: None,
+            command: "npm run dev".to_owned(),
+            outcome: oath_core::sandbox::CoverOutcome::LaidAgain,
+            covers: vec![oath_core::event::CoverChange {
+                path: ".env".to_owned(),
+                kind: oath_core::sandbox::CoverKind::Secret,
+            }],
+            count: 1,
+            exposed_micros: 100,
+            paused_micros: 5_000,
+            reason: None,
+            kept_in: None,
+        }),
         DomainEvent::InferenceInvocationCompleted(InferenceInvocationCompleted {
             invocation_id: InvocationId::generate(),
             finish_reason: FinishReason::Stop,

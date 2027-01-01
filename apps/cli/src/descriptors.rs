@@ -59,6 +59,23 @@ pub(crate) fn close_inherited_on_exec() -> usize {
     marked
 }
 
+/// Let this process hold as many descriptors open as the system lets it ask for: a host holds one for
+/// each folder of a workspace that something is hidden in, for every program it runs there. What it
+/// starts in a sandbox is given limits of its own.
+pub(crate) fn hold_as_many_as_allowed() {
+    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+    let limit = getrlimit(Resource::Nofile);
+    if limit.current != limit.maximum {
+        let _ = setrlimit(
+            Resource::Nofile,
+            Rlimit {
+                current: limit.maximum,
+                maximum: limit.maximum,
+            },
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

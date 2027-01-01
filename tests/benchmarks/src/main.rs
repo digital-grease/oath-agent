@@ -127,6 +127,7 @@ fn main() -> ExitCode {
     // First, while there is one thread, as `oath` does: a benchmark starts
     // real sandboxes, and nothing this process inherited open may reach one.
     descriptors::close_inherited_on_exec();
+    descriptors::hold_as_many_as_allowed();
     let cli = Cli::parse();
     match execute(&cli) {
         Ok(code) => code,

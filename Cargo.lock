@@ -2308,6 +2308,7 @@ dependencies = [
  "oath-acp",
  "oath-core",
  "oath-daemon",
+ "oath-execution",
  "oath-protocol",
  "oath-runtime",
  "oath-store",

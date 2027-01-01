@@ -97,6 +97,9 @@ pub enum PublicEvent {
     TaskStateUpdated,
     /// A model invocation finished.
     InferenceInvocationCompleted,
+    /// Something a process is kept from, a secret of its person's among them,
+    /// was replaced or made while it ran, and what became of it.
+    SandboxCoverChanged,
     /// Part of an answer, as it is produced.
     ///
     /// Transient: makes token and output deltas droppable marks them by the
@@ -254,6 +257,7 @@ impl PublicEvent {
             Self::OperationResolved => "operation.resolved",
             Self::TaskStateUpdated => "task.state.updated",
             Self::InferenceInvocationCompleted => "inference.invocation.completed",
+            Self::SandboxCoverChanged => "sandbox.cover.changed",
             Self::AgentOutputDelta => "agent.output.delta",
             Self::SessionClosed => "session.closed",
             Self::MemoryScopeQuestionRaised => "memory.scope_question.raised",
@@ -325,6 +329,7 @@ impl PublicEvent {
         Self::OperationResolved,
         Self::TaskStateUpdated,
         Self::InferenceInvocationCompleted,
+        Self::SandboxCoverChanged,
         Self::AgentOutputDelta,
         Self::DaemonStopping,
         Self::SessionCaughtUp,
@@ -734,6 +739,10 @@ pub const fn public_name(event: &DomainEvent) -> Option<PublicEvent> {
         DomainEvent::InferenceInvocationCompleted(_) => {
             Some(PublicEvent::InferenceInvocationCompleted)
         }
+        // Exposed: a person must hear that a program they left running may have
+        // read what they just saved. It names paths of their own folder and the
+        // command as its call already showed it, and nothing any file holds.
+        DomainEvent::SandboxCoverChanged(_) => Some(PublicEvent::SandboxCoverChanged),
         // ── A session's end, and the questions a person answers ─────────────
         // Exposed: a client shows a session's end, and must put a scope
         // question in front of the person who answers it. What the question

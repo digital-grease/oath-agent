@@ -4037,6 +4037,12 @@ impl InProcessSessionRuntime {
         ))
     }
 
+    /// Hear of each event this host commits from now on, as it does.
+    #[must_use]
+    pub fn committed(&self) -> tokio::sync::broadcast::Receiver<oath_store::CommittedEvent> {
+        self.writer.subscribe()
+    }
+
     /// How a call from an execution's code waits inside its execution, and
     /// where a host whose person reads its terminal hears of each question
     /// one waits on: an embedded command prints it, with the `oath approval

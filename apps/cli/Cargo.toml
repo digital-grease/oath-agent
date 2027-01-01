@@ -69,6 +69,8 @@ oath-tui = { workspace = true, features = ["test-panic"] }
 # repositories, which write only as this build does.
 rusqlite = { workspace = true }
 tempfile = { workspace = true }
+# The sandboxes whose covers are laid again, run here with the installed binary.
+oath-execution = { workspace = true }
 # The fake ChatGPT issuer the account commands sign in against, and a floor
 # of free space the tests' executable reads as ample when told, and its commands
 # run in process unless a test names a daemon.

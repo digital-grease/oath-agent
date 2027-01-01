@@ -968,6 +968,7 @@ fn the_guide_covers_each_subject_every_machine_finding_and_every_provider_class(
         FindingKind::SandboxUnavailable,
         FindingKind::UserNamespacesRefused,
         FindingKind::CgroupUnavailable,
+        FindingKind::CoverNotLaidAgain,
         FindingKind::PrlimitMissing,
         FindingKind::UvMissing,
         FindingKind::KeyringUnreachable,
