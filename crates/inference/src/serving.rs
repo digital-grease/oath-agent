@@ -24,6 +24,20 @@ use crate::error::{ErrorClass, ProviderError};
 /// is kept, so that what was paid for it is used.
 const AT_ORDINARY: Duration = Duration::from_secs(5 * 60);
 
+/// How long a call that can wait is given once there is room for it, and until its first word:
+/// its provider serves it as it can.
+///
+/// **Provisional**: Google aims at a quarter of an hour at the most, and OpenAI's examples allow
+/// that.
+pub const AT_LESS: Duration = Duration::from_secs(15 * 60);
+
+/// How soon a call for which there was no room is made again, where its provider does not say:
+/// twice as late each time, to a minute; and the soonest where it does, since a provider that
+/// says "at once" and has no room is not to be asked without end. **Provisional**.
+const NO_ROOM: Duration = Duration::from_secs(10);
+const NO_ROOM_AT_LEAST: Duration = Duration::from_secs(1);
+const NO_ROOM_AT_MOST: Duration = Duration::from_secs(60);
+
 /// The beta a turn's budget is told under, and the least it may be.
 const BUDGET_BETA: &str = "task-budgets-2026-03-13";
 const LEAST_BUDGET: u64 = 20_000;
@@ -114,12 +128,16 @@ pub struct Serving {
     pub verbosity: Option<Verbosity>,
     /// `reasoning_mode`.
     pub mode: Option<ReasoningMode>,
+    /// Whether its provider serves a call that can wait at half the price: what its model's entry
+    /// in the catalog says, where the person set no speed.
+    pub flex: bool,
 }
 
 /// What of its server took, as far as it has refused any.
 #[derive(Debug, Default)]
 struct Refused {
     speed: bool,
+    flex: bool,
     budget: bool,
     verbosity: bool,
     mode: bool,
@@ -199,9 +217,98 @@ impl Asks {
         Some(if waits { Speed::Standard } else { asked })
     }
 
+    /// Whether a call that can wait is served at less here.
+    pub(crate) fn serves_for_less(&self) -> bool {
+        self.serving.flex && self.serving.speed.is_none() && !self.refused().flex
+    }
+
+    /// Whether `request` is asked for at less.
+    pub(crate) fn is_at_less(&self, request: &InferenceRequest) -> bool {
+        request.can_wait.is_some() && request.speed.is_none() && self.serves_for_less()
+    }
+
+    /// What ends the stream of `request`'s answer, in place of `bounds`.
+    pub(crate) fn bounds(
+        &self,
+        request: &InferenceRequest,
+        bounds: crate::sse::StreamBounds,
+    ) -> crate::sse::StreamBounds {
+        crate::sse::StreamBounds {
+            first_event: self.given(request, bounds.first_event),
+            stall: self.given(request, bounds.stall),
+            ..bounds
+        }
+    }
+
+    /// How long `request` is given, in place of `otherwise`.
+    pub(crate) fn given(&self, request: &InferenceRequest, otherwise: Duration) -> Duration {
+        if self.is_at_less(request) {
+            otherwise.max(AT_LESS)
+        } else {
+            otherwise
+        }
+    }
+
+    /// What `request` comes to, by `ask`, served at less: asked again while its provider has no
+    /// room, for as long as it can wait. Nothing where it is not to be served so, or no longer:
+    /// it is then made as any call is, by what [`Self::at_the_ordinary_price`] makes of it.
+    pub(crate) async fn at_less<T, F>(
+        &self,
+        request: &InferenceRequest,
+        ask: impl Fn() -> F,
+    ) -> Option<Result<T, ProviderError>>
+    where
+        F: Future<Output = Result<T, ProviderError>>,
+    {
+        let until = tokio::time::Instant::now() + request.can_wait?;
+        let (mut rest, mut least) = (NO_ROOM, NO_ROOM_AT_LEAST);
+        while self.is_at_less(request) {
+            let error = match ask().await {
+                Err(error) => error,
+                answered => return Some(answered),
+            };
+            let word = ["service_tier", "flex"]
+                .iter()
+                .any(|word| error.message.contains(word));
+            if crate::wire::refused_as_asked(&error) && word {
+                self.refused().flex = true;
+            } else if error.class == ErrorClass::Overloaded {
+                let said = error.retry_after_ms.map(Duration::from_millis);
+                let rests = said.map_or(rest, |said| said.max(least));
+                if tokio::time::Instant::now() + rests > until {
+                    return None;
+                }
+                tokio::time::sleep(rests).await;
+                rest = (rest * 2).min(NO_ROOM_AT_MOST);
+                least = (least * 2).min(NO_ROOM_AT_MOST);
+            } else if !self.again(request, &error) {
+                return Some(Err(error));
+            }
+        }
+        None
+    }
+
+    /// `request` once it is not served at less: the ordinary speed said outright, but to a server
+    /// that knows no such word.
+    pub(crate) fn at_the_ordinary_price<'r>(
+        &self,
+        request: &'r InferenceRequest,
+    ) -> std::borrow::Cow<'r, InferenceRequest> {
+        if self.is_at_less(request) {
+            let ordinary = request
+                .clone()
+                .waiting(None)
+                .at_speed(Some(Speed::Standard));
+            std::borrow::Cow::Owned(ordinary)
+        } else {
+            std::borrow::Cow::Borrowed(request)
+        }
+    }
+
     /// Put what is asked for into `body`, in `wire`'s words.
     pub(crate) fn put(&self, request: &InferenceRequest, body: &mut Value, wire: Wire) {
         let speed = self.speed(request.speed);
+        let at_less = self.is_at_less(request);
         if let Some(person) = &self.person
             && !self.refused().person
         {
@@ -228,6 +335,9 @@ impl Asks {
                 }
             }
             Wire::Openai => {
+                if at_less {
+                    body["service_tier"] = json!("flex");
+                }
                 // The ordinary one is said, since an account may be set to another.
                 if let Some(speed) = speed {
                     body["service_tier"] = json!(match speed {
@@ -249,6 +359,9 @@ impl Asks {
                 }
             }
             Wire::Google => {
+                if at_less {
+                    body["service_tier"] = json!("flex");
+                }
                 if let Some(speed) = speed {
                     body["service_tier"] = json!(if speed == Speed::Standard {
                         "standard"
@@ -403,6 +516,7 @@ mod tests {
             geo: Some(InferenceGeo::Us),
             verbosity: Some(Verbosity::Low),
             mode: Some(ReasoningMode::Pro),
+            flex: false,
         });
         let ordinary = request(None);
         assert_eq!(

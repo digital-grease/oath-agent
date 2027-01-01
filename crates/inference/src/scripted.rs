@@ -277,6 +277,8 @@ pub struct ScriptedModel {
     chars_per_token: u64,
     /// Whether it searches the web: where its script says what was found.
     searches: bool,
+    /// How long it takes over a call that can wait, which it then serves at half the price.
+    for_less_after: Option<std::time::Duration>,
 }
 
 impl ScriptedModel {
@@ -288,6 +290,7 @@ impl ScriptedModel {
             .any(|turn| matches!(turn, ScriptedTurn::Respond(answer) if answer.found.is_some()));
         Self {
             searches,
+            for_less_after: None,
             name: "scripted".to_owned(),
             constraints: ModelConstraints {
                 context_limit: 128_000,
@@ -330,6 +333,13 @@ impl ScriptedModel {
     #[must_use]
     pub fn with_constraints(mut self, constraints: ModelConstraints) -> Self {
         self.constraints = constraints;
+        self
+    }
+
+    /// Serve a call that can wait at half the price, `after` so long.
+    #[must_use]
+    pub const fn for_less(mut self, after: Option<std::time::Duration>) -> Self {
+        self.for_less_after = after;
         self
     }
 
@@ -661,13 +671,29 @@ impl ProviderAdapter for ScriptedModel {
         Ok((chars as u64 / self.chars_per_token).saturating_add(images))
     }
 
+    fn serves_for_less(&self) -> bool {
+        self.for_less_after.is_some()
+    }
+
     async fn invoke(&self, request: InferenceRequest) -> Result<InferenceResult, ProviderError> {
-        self.answer(&request)
+        match self.for_less_after.filter(|_| request.can_wait.is_some()) {
+            None => self.answer(&request),
+            Some(after) => {
+                tokio::time::sleep(after).await;
+                let mut answered = self.answer(&request)?;
+                answered.usage.price_percent = Some(50);
+                Ok(answered)
+            }
+        }
     }
 
     async fn stream(&self, request: InferenceRequest) -> Result<InferenceStream, ProviderError> {
         self.record(&request);
         self.precheck(&request)?;
+        let at_less = self.for_less_after.filter(|_| request.can_wait.is_some());
+        if let Some(after) = at_less {
+            tokio::time::sleep(after).await;
+        }
 
         // Streaming and non-streaming must agree on the same script, so a test
         // can switch between them freely.
@@ -678,7 +704,10 @@ impl ProviderAdapter for ScriptedModel {
         };
         // What this call writes, and not what it goes on with.
         let written = scripted.items.clone();
-        let response = self.finish(&request, *scripted)?;
+        let mut response = self.finish(&request, *scripted)?;
+        if at_less.is_some() {
+            response.usage.price_percent = Some(50);
+        }
 
         let mut events: Vec<Result<StreamEvent, ProviderError>> = Vec::new();
         for item in &written {

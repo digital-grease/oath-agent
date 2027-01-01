@@ -814,13 +814,13 @@ impl Experiments {
             outcomes.push(oath_telemetry::regret::RouteOutcome::of(
                 alternative,
                 &ran,
-                cost.told.then_some(cost.at_most),
+                cost.told.then_some(cost.at_ordinary),
             ));
         }
         let chosen = oath_telemetry::regret::RouteOutcome::of(
             &selected,
             &record,
-            super::cost::cost_told(&store, Some(record.session_id))?,
+            super::cost::cost_compared(&store, Some(record.session_id))?,
         );
         let regret = oath_telemetry::regret::regret(
             &record.case_id,

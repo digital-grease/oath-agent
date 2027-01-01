@@ -65,6 +65,10 @@ pub const ROOT_MAX_RUNNING_CHILDREN: u32 = 3;
 /// provider at once. A waiting agent holds none.
 pub const HOST_MODEL_SLOTS: usize = 4;
 
+/// How many of the host's own calls that wait to be served at less are in flight at once, beside
+/// [`HOST_MODEL_SLOTS`], of which they take none. **Provisional**.
+pub const WAITING_SLOTS: usize = 2;
+
 impl TurnLimits {
     /// What is left of these limits once `spent` and `ran_ms` of running
     /// time are taken from them: the allocation a continuation its host

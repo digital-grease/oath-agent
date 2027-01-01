@@ -132,6 +132,9 @@ pub struct LiveModels {
     /// experiment holds both its arms to one so that the model is the same
     /// for each.
     pub deployment: String,
+    /// Whether each call is made as a person's is, rather than at half the price where its
+    /// provider has room for whoever can wait.
+    pub now: bool,
 }
 
 /// The person's toolchain, `toolchain`, as an evaluation shows it, judged once
@@ -736,6 +739,10 @@ impl Lab {
             // needs an approval raises `approval_required` at once, rather
             // than waiting for an answer no one would give.
             .without_a_person();
+        // Its times are measured, or nobody asks how long it took.
+        if self.timing == Timing::Synthetic && !self.live.as_ref().is_some_and(|live| live.now) {
+            config = config.waited_for_by_nobody();
+        }
         if let Some(data_dir) = &self.python {
             config = config.with_python(data_dir);
         }

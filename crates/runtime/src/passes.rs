@@ -47,7 +47,10 @@ impl Passes {
         let memory = memory.clone();
         self.run(session_id, move |stop| {
             let memory = memory.clone();
-            async move { (memory.curate_with_model(session_id, &stop).await).map(|_| ()) }
+            async move {
+                let waits = Some(crate::curator::CURATOR_WAITS);
+                (memory.curate_waiting(session_id, &stop, waits).await).map(|_| ())
+            }
         });
     }
 
@@ -59,8 +62,9 @@ impl Passes {
         self.run(session_id, move |stop| {
             let memory = memory.clone();
             async move {
-                memory.extract_with_model(session_id, &stop).await?;
-                memory.curate_with_model(session_id, &stop).await?;
+                let waits = Some(crate::curator::CURATOR_WAITS);
+                memory.extract_waiting(session_id, &stop, waits).await?;
+                memory.curate_waiting(session_id, &stop, waits).await?;
                 if !stop.is_cancelled() {
                     memory.consolidate(session_id)?;
                 }

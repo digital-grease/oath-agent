@@ -1478,7 +1478,11 @@ fn compare_resources(
             bu.output_tokens,
             cu.output_tokens,
         ),
-        (ResourceMeasure::CostMicros, bu.cost_micros, cu.cost_micros),
+        (
+            ResourceMeasure::CostMicros,
+            bu.compared_cost(),
+            cu.compared_cost(),
+        ),
         (ResourceMeasure::ModelCalls, bu.model_calls, cu.model_calls),
         (ResourceMeasure::ToolCalls, bu.tool_calls, cu.tool_calls),
         (ResourceMeasure::ToolErrors, bu.tool_errors, cu.tool_errors),
@@ -1824,6 +1828,7 @@ mod tests {
                     input_tokens: Metric::Value(100),
                     output_tokens: Metric::Value(10),
                     cost_micros: Metric::Unknown,
+                    ordinary_cost_micros: None,
                     tokens_estimated: true,
                     model_calls: Metric::Value(1),
                     tool_calls: Metric::Value(0),
@@ -2277,6 +2282,30 @@ mod tests {
             .find(|r| r.measure == ResourceMeasure::WallTimeMillis)
             .unwrap();
         assert_eq!(time.alignment, Alignment::NotComparable);
+    }
+
+    // A run whose calls were served at less, nobody waiting for them, costs what a person's would: the same as one that was not.
+    #[test]
+    fn a_run_served_at_less_is_compared_at_the_ordinary_price() {
+        let w = world();
+        let (b, c) = (w.run("b", false), w.run("c", false));
+        let (mut ordinary, mut at_less) = (w.bundle(Vec::new()), w.bundle(Vec::new()));
+        ordinary.usage.cost_micros = Metric::Value(3_000);
+        at_less.usage.cost_micros = Metric::Value(1_500);
+        at_less.usage.ordinary_cost_micros = Some(3_000);
+        let baseline = RunSide {
+            run: &b,
+            bundle: &ordinary,
+        };
+        let candidate = RunSide {
+            run: &c,
+            bundle: &at_less,
+        };
+        let resources = compare(baseline, candidate).resources;
+        let cost = (resources.iter())
+            .find(|r| r.measure == ResourceMeasure::CostMicros)
+            .unwrap();
+        assert_eq!((cost.alignment, cost.delta), (Alignment::Same, Some(0)));
     }
 
     fn with_metrics(mut run: EvalRunRecord, entries: &[(MetricName, Measure)]) -> EvalRunRecord {

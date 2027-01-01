@@ -830,6 +830,7 @@ impl Searcher {
                     fragments: self.asked(query, WORDS / settled.request.queries.len().max(1)),
                     contents: Vec::new(),
                     within: WITHIN,
+                    can_wait: None,
                     most_cost_micros,
                     to: Some(To {
                         deployment_id: *deployment_id,

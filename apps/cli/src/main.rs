@@ -3056,7 +3056,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                     let runtime = build_runtime(cli, run)?;
                     let done = run_then_shut_down(
                         &runtime,
-                        runtime.consolidate(session.id(), Cancellation::new()),
+                        runtime.consolidate(session.id(), Cancellation::new(), true),
                     )?;
                     Response::MemoryConsolidate(oath_protocol::command::MemoryConsolidateResult {
                         consolidated: done.is_some(),

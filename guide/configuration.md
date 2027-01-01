@@ -349,6 +349,12 @@ once, and those after it for five minutes or as long as the provider says, and
 you are told. `region` and `service_tier` are for your records and change no
 request.
 
+A call nobody waits for, the memory curator's and an evaluation's unless it is run
+with `--measured` or `--now`, is asked for at half the price where OpenAI or Google sells the
+model so (`flex`): it is answered as they have room, and after some minutes
+without any is made as an ordinary call. A `speed` you name, `standard` too, has
+none asked for so.
+
 `inference_geo` is where Anthropic runs a deployment's calls: `us` for the United
 States alone, at a tenth more, or `global`. A call it may not run there is
 refused and not run elsewhere, and an answer that says it ran elsewhere is told

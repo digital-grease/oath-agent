@@ -508,6 +508,10 @@ pub struct InvocationTrace {
     /// that off. Absent from a bundle written before it was recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub continues_invocation_id: Option<InvocationId>,
+    /// What it would have cost at the ordinary price, where it was served at less
+    /// since nobody waited for it. Absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ordinary_cost_micros: Option<u64>,
 }
 
 /// Demands and manifests.
@@ -743,6 +747,10 @@ pub struct UsageTrace {
     pub output_tokens: Metric,
     /// Cost, when every invocation reported one.
     pub cost_micros: Metric,
+    /// What that would have been at the ordinary price, where some of it was
+    /// served at less since nobody waited for it. Absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ordinary_cost_micros: Option<u64>,
     /// Whether any figure was estimated by the host rather than reported.
     pub tokens_estimated: bool,
     /// Invocations started.
@@ -755,6 +763,14 @@ pub struct UsageTrace {
     pub retries: Metric,
     /// First turn start to last turn end, from event timestamps.
     pub wall_time_millis: Metric,
+}
+
+impl UsageTrace {
+    /// The cost a run is compared by: at the ordinary price, whatever it was served at.
+    #[must_use]
+    pub fn compared_cost(&self) -> Metric {
+        (self.ordinary_cost_micros).map_or(self.cost_micros, Metric::Value)
+    }
 }
 
 /// One source event, as metadata.

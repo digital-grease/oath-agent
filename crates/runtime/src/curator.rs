@@ -39,6 +39,11 @@ use crate::memory::Origin;
 /// than this is no curator.
 pub const CURATOR_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// How long a provider may have no room to serve the curator at less, where nobody waits for what it decides.
+///
+/// **Provisional**: a proposal waits for the next turn without harm, and five minutes are soon enough for it.
+pub(crate) const CURATOR_WAITS: Duration = Duration::from_secs(5 * 60);
+
 /// What the curator is told: its task, its limits, and the one form of
 /// answer that is read.
 pub const CURATOR_POLICY: &str = "You curate memory for a coding agent. You are shown one \
@@ -176,6 +181,7 @@ impl ModelCurator {
         origin: &Origin,
         brief: &CuratorBrief,
         caused_by: Option<EventId>,
+        can_wait: Option<Duration>,
         cancellation: &crate::Cancellation,
     ) -> Result<(ModelDecision, String), String> {
         let answer = self
@@ -184,6 +190,7 @@ impl ModelCurator {
                 WorkloadClass::MemoryExtraction,
                 fragments(brief),
                 caused_by,
+                can_wait,
                 cancellation,
             )
             .await?;
@@ -196,6 +203,7 @@ impl ModelCurator {
         workload: WorkloadClass,
         fragments: Vec<FragmentSource>,
         caused_by: Option<EventId>,
+        can_wait: Option<Duration>,
         cancellation: &crate::Cancellation,
     ) -> Result<crate::asking::Answer, String> {
         // What it spends is the session's, and no turn's.
@@ -205,6 +213,7 @@ impl ModelCurator {
             fragments,
             contents: Vec::new(),
             within: CURATOR_TIMEOUT,
+            can_wait,
             most_cost_micros: None,
             to: None,
             // Told, and not dropped: the call is closed in the ledger, at what it may have cost.
@@ -228,6 +237,7 @@ impl ModelCurator {
         origin: &Origin,
         transcript: &str,
         caused_by: Option<EventId>,
+        can_wait: Option<Duration>,
         cancellation: &crate::Cancellation,
     ) -> Result<Vec<Extracted>, String> {
         let fragments = vec![
@@ -254,6 +264,7 @@ impl ModelCurator {
                 WorkloadClass::MemoryConsolidation,
                 fragments,
                 caused_by,
+                can_wait,
                 cancellation,
             )
             .await?;

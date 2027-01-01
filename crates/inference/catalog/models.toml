@@ -169,6 +169,7 @@ modalities = ["TEXT", "IMAGE", "DOCUMENT"]
 tools = true
 structured_output = true
 pricing = { input = 10, output = 50, cached_input = 1, cache_write = 12.5, lasting_cache_write = 25, long_over = 272000, long_input = 20, long_output = 75, long_cached_input = 2, long_cache_write = 25, long_lasting_cache_write = 50 }
+flex = true
 documentation = "https://developers.openai.com/api/docs/models/gpt-6-astra"
 checked = 2026-12-28
 
@@ -183,6 +184,7 @@ modalities = ["TEXT", "IMAGE", "DOCUMENT"]
 tools = true
 structured_output = true
 pricing = { input = 2, output = 10, cached_input = 0.1, cache_write = 2.5, lasting_cache_write = 5, long_over = 272000, long_input = 4, long_output = 15, long_cached_input = 0.2, long_cache_write = 5, long_lasting_cache_write = 10 }
+flex = true
 documentation = "https://developers.openai.com/api/docs/models/gpt-6.1-sol"
 checked = 2026-12-28
 
@@ -197,6 +199,7 @@ modalities = ["TEXT", "IMAGE", "DOCUMENT"]
 tools = true
 structured_output = true
 pricing = { input = 1, output = 5, cached_input = 0.05, cache_write = 1.25, lasting_cache_write = 2.5, long_over = 272000, long_input = 2, long_output = 7.5, long_cached_input = 0.1, long_cache_write = 2.5, long_lasting_cache_write = 5 }
+flex = true
 documentation = "https://developers.openai.com/api/docs/models/gpt-6.1-terra"
 checked = 2026-12-28
 
@@ -211,6 +214,7 @@ modalities = ["TEXT", "IMAGE", "DOCUMENT"]
 tools = true
 structured_output = true
 pricing = { input = 0.1, output = 0.5, cached_input = 0.01, cache_write = 0.125, lasting_cache_write = 0.25, long_over = 272000, long_input = 0.2, long_output = 0.75, long_cached_input = 0.02, long_cache_write = 0.25, long_lasting_cache_write = 0.5 }
+flex = true
 documentation = "https://developers.openai.com/api/docs/models/gpt-6-luna"
 checked = 2026-12-28
 
@@ -225,6 +229,7 @@ modalities = ["TEXT", "IMAGE", "DOCUMENT", "AUDIO", "VIDEO"]
 tools = true
 structured_output = true
 pricing = { input = 3, output = 15, cached_input = 0.15, cache_write = 3.75 }
+flex = true
 documentation = "https://aistudio.google.com/docs/models/gemini-4-neon"
 checked = 2026-12-28
 
@@ -239,6 +244,7 @@ modalities = ["TEXT", "IMAGE", "DOCUMENT", "AUDIO", "VIDEO"]
 tools = true
 structured_output = true
 pricing = { input = 4, output = 20, cached_input = 0.2, cache_write = 5 }
+flex = true
 documentation = "https://aistudio.google.com/docs/models/gemini-4-carbon"
 checked = 2026-12-28
 
@@ -253,6 +259,7 @@ modalities = ["TEXT", "IMAGE", "DOCUMENT", "AUDIO", "VIDEO"]
 tools = true
 structured_output = true
 pricing = { input = 1.5, output = 7.5, cached_input = 0.075, cache_write = 1.875 }
+flex = true
 documentation = "https://aistudio.google.com/docs/models/gemini-helium"
 checked = 2026-12-28
 
@@ -267,6 +274,7 @@ modalities = ["TEXT", "IMAGE", "DOCUMENT", "AUDIO", "VIDEO"]
 tools = true
 structured_output = true
 pricing = { input = 1.5, output = 7.5, cached_input = 0.075, cache_write = 1.875 }
+flex = true
 documentation = "https://aistudio.google.com/docs/models/gemini-4-hydrogen"
 checked = 2026-12-28
 
@@ -281,6 +289,7 @@ modalities = ["TEXT", "IMAGE", "DOCUMENT", "AUDIO", "VIDEO"]
 tools = true
 structured_output = true
 pricing = { input = 1.5, output = 7.5, cached_input = 0.15 }
+flex = true
 documentation = "https://aistudio.google.com/docs/models/gemini-3.8-flash"
 checked = 2026-12-28
 
@@ -295,6 +304,7 @@ modalities = ["TEXT", "IMAGE", "DOCUMENT", "AUDIO", "VIDEO"]
 tools = true
 structured_output = true
 pricing = { input = 1.5, output = 7.5, cached_input = 0.15 }
+flex = true
 documentation = "https://aistudio.google.com/docs/models/gemini-3.6-flash"
 checked = 2026-12-28
 
@@ -309,6 +319,7 @@ modalities = ["TEXT", "IMAGE", "DOCUMENT", "AUDIO", "VIDEO"]
 tools = true
 structured_output = true
 pricing = { input = 0.3, output = 2.5, cached_input = 0.03 }
+flex = true
 documentation = "https://aistudio.google.com/docs/models/gemini-3.5-flash-lite"
 checked = 2026-12-28
 
@@ -323,6 +334,7 @@ modalities = ["TEXT", "IMAGE", "DOCUMENT"]
 tools = true
 structured_output = true
 pricing = { input = 0.25, output = 1.5, cached_input = 0.025 }
+flex = true
 documentation = "https://aistudio.google.com/docs/models/gemini-3.1-flash-lite"
 checked = 2026-12-28
 
@@ -337,6 +349,7 @@ modalities = ["TEXT", "IMAGE", "DOCUMENT", "AUDIO", "VIDEO"]
 tools = true
 structured_output = true
 pricing = { input = 2, output = 12, cached_input = 0.2, long_over = 200000, long_input = 4, long_output = 18, long_cached_input = 0.4 }
+flex = true
 documentation = "https://aistudio.google.com/docs/models/gemini-3.1-pro-preview"
 checked = 2026-12-28
 

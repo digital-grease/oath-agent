@@ -33,7 +33,7 @@ REQUIRED = {
     "provider", "model", "family", "version", "context_limit", "output_limit",
     "documentation", "checked",
 }
-OPTIONAL = {"modalities", "tools", "structured_output", "image_long_edge", "pricing"}
+OPTIONAL = {"modalities", "tools", "structured_output", "image_long_edge", "pricing", "flex"}
 # A price per million tokens; a long prompt's need the length they begin past.
 PRICES = {"input", "output", "cached_input", "cache_write", "lasting_cache_write"}
 LONG_PRICES = {f"long_{key}" for key in PRICES}
@@ -102,7 +102,7 @@ def problems_in(text: str, today: datetime.date) -> tuple[list[str], list[str]]:
         modalities = entry.get("modalities", ["TEXT"])
         if not isinstance(modalities, list) or not set(modalities) <= MODALITIES or not modalities:
             problems.append(f"{at}: modalities are not among {sorted(MODALITIES)}")
-        for key in ("tools", "structured_output"):
+        for key in ("tools", "structured_output", "flex"):
             if key in entry and not isinstance(entry[key], bool):
                 problems.append(f"{at}: {key} is not true or false")
         if "image_long_edge" in entry:

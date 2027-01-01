@@ -1954,3 +1954,122 @@ async fn a_setting_its_server_refuses_is_left_out_and_said() {
     }
     assert_eq!(sent[2].body.pointer("/reasoning/mode"), None);
 }
+
+/// What a server of OpenAI's that is asked for its cheaper way says: that it has no room for so many calls, and then the tier it
+/// served the call at, or that it knows no such word.
+async fn cheaper(no_room: u32, knows: bool) -> support::Server {
+    let left = std::sync::atomic::AtomicU32::new(no_room);
+    support::Server::answering(
+        move |body| {
+            use std::sync::atomic::Ordering::Relaxed;
+            let refused = |status, code: &str, message: &str| {
+                let error =
+                    json!({ "type": "invalid_request_error", "code": code, "message": message });
+                let mut reply =
+                    support::Reply::new(status, json!({ "error": error }), "x-request-id", "req_1");
+                reply.headers.push(("retry-after-ms", "20".to_owned()));
+                reply
+            };
+            if body["service_tier"] == "flex" {
+                if !knows {
+                    let message = "Invalid value: 'flex'. Supported values are: 'default'.";
+                    return refused(400, "invalid_value", message);
+                }
+                if left
+                    .fetch_update(Relaxed, Relaxed, |left| left.checked_sub(1))
+                    .is_ok()
+                {
+                    return refused(429, "flex_unavailable", "No flex capacity is available.");
+                }
+            }
+            let mut served = answer(json!([said("done")]));
+            served["service_tier"] = match &body["service_tier"] {
+                Value::Null => json!("default"),
+                asked => asked.clone(),
+            };
+            support::Reply::new(200, served, "x-request-id", "req_2")
+        },
+        "/v1/responses",
+    )
+    .await
+}
+
+fn tiers(server: &support::Server) -> Vec<Value> {
+    (server.requests().iter())
+        .map(|one| one.body["service_tier"].clone())
+        .collect()
+}
+
+// A call nobody waits for is asked for at half the price where its model has that, made again while there is no room for as
+// long as it can wait, and then at the ordinary price, said outright. One that is waited for, one whose person or session
+// named a speed, and a model without it are as they were.
+#[tokio::test]
+async fn a_call_that_can_wait_is_served_for_less_once_there_is_room() {
+    use oath_core::inference::Speed;
+    use oath_inference::serving::Serving;
+    let flex = Serving {
+        flex: true,
+        ..Serving::default()
+    };
+    let can_wait = || request().waiting(Some(std::time::Duration::from_secs(30)));
+    let server = cheaper(2, true).await;
+    let adapter = adapter_at(&server.url, Some(KEY)).served_as(flex);
+    assert!(adapter.serves_for_less());
+    let result = adapter.invoke(can_wait()).await.unwrap();
+    assert_eq!(result.usage.price_percent, Some(50));
+    assert_eq!(result.learned, None, "nobody waited, and nobody is told");
+    assert_eq!(tiers(&server), ["flex", "flex", "flex"]);
+    for waited_for in [request(), can_wait().at_speed(Some(Speed::Standard))] {
+        let result = adapter.invoke(waited_for).await.unwrap();
+        assert_eq!(result.usage.price_percent, None);
+    }
+    assert_eq!(tiers(&server)[3..], [Value::Null, json!("default")]);
+
+    // No room for longer than it can wait.
+    let server = cheaper(u32::MAX, true).await;
+    let adapter = adapter_at(&server.url, Some(KEY)).served_as(flex);
+    let soon = request().waiting(Some(std::time::Duration::from_millis(50)));
+    let result = adapter.invoke(soon).await.unwrap();
+    assert_eq!(result.usage.price_percent, None);
+    let asked = tiers(&server);
+    assert_eq!(asked, ["flex", "default"]);
+
+    for serving in [
+        Serving::default(),
+        Serving {
+            speed: Some(Speed::Fast),
+            ..flex
+        },
+    ] {
+        let server = cheaper(0, true).await;
+        let adapter = adapter_at(&server.url, Some(KEY)).served_as(serving);
+        assert!(!adapter.serves_for_less());
+        adapter.invoke(can_wait()).await.unwrap();
+        assert!(!tiers(&server).contains(&json!("flex")));
+    }
+}
+
+// A server that knows no such word is asked for it once, and a person's faster speed is asked for all the same after.
+#[tokio::test]
+async fn a_server_that_serves_nothing_for_less_is_asked_once_and_keeps_its_speeds() {
+    use oath_core::inference::Speed;
+    use oath_inference::serving::Serving;
+    let server = cheaper(0, false).await;
+    let adapter = adapter_at(&server.url, Some(KEY)).served_as(Serving {
+        flex: true,
+        ..Serving::default()
+    });
+    let can_wait = || request().waiting(Some(std::time::Duration::from_secs(30)));
+    adapter.invoke(can_wait()).await.unwrap();
+    adapter.invoke(can_wait()).await.unwrap();
+    assert!(!adapter.serves_for_less());
+    let fast = adapter
+        .invoke(request().at_speed(Some(Speed::Fast)))
+        .await
+        .unwrap();
+    assert_eq!(fast.usage.price_percent, Some(200));
+    assert_eq!(
+        tiers(&server),
+        [json!("flex"), Value::Null, Value::Null, json!("fast")]
+    );
+}

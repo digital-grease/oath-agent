@@ -211,6 +211,9 @@ pub(crate) struct Spent {
     /// Whether every call reported its cost or was free, so that `at_most` is
     /// what they cost and not only a bound on it.
     pub(crate) told: bool,
+    /// As `at_most`, each call served at less since nobody waited for it taken at the
+    /// ordinary price.
+    pub(crate) at_ordinary: u64,
 }
 
 /// What the model calls recorded in `store` cost, those of `session` alone
@@ -294,6 +297,7 @@ pub(crate) fn spent(
         }
     }
     let mut total = 0u64;
+    let mut saved = 0u64;
     let mut told = true;
     // What each turn's calls cost, as its budget counted them when it
     // admitted the next: a call left uncosted, written before billing was
@@ -353,6 +357,12 @@ pub(crate) fn spent(
             }
         };
         total = total.saturating_add(cost);
+        if let (Some(paid), Some(ordinary)) = (
+            completed.usage.cost_micros,
+            completed.usage.cost_at_ordinary(),
+        ) {
+            saved = saved.saturating_add(ordinary.saturating_sub(paid));
+        }
         if let Some(turn) = envelope.turn_id {
             let spent = turn_spent.entry(turn).or_insert(0);
             *spent = spent.saturating_add(cost);
@@ -361,6 +371,7 @@ pub(crate) fn spent(
     Ok(Some(Spent {
         at_most: total,
         told,
+        at_ordinary: total.saturating_add(saved),
     }))
 }
 
@@ -376,6 +387,22 @@ pub(crate) fn spent_at_most(
     session: Option<oath_core::ids::SessionId>,
 ) -> Result<Option<u64>, EvalError> {
     Ok(spent(store, session)?.map(|s| s.at_most))
+}
+
+/// What the model calls recorded in `store` would cost at the ordinary price,
+/// those of `session` alone when it is named, for measuring a run by, as
+/// [`cost_told`] has it.
+///
+/// # Errors
+///
+/// Returns the store's error if the ledger cannot be read.
+pub(crate) fn cost_compared(
+    store: &ReadOnlyStore,
+    session: Option<oath_core::ids::SessionId>,
+) -> Result<Option<u64>, EvalError> {
+    Ok(spent(store, session)?
+        .filter(|s| s.told)
+        .map(|s| s.at_ordinary))
 }
 
 /// What the model calls recorded in `store` cost, those of `session` alone

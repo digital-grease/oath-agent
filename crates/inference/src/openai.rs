@@ -1231,7 +1231,7 @@ impl OpenaiAdapter {
             body: serde_json::to_vec(body).map_err(|e| {
                 ProviderError::new(ErrorClass::InvalidRequest, e.to_string()).not_sent()
             })?,
-            timeout: self.deployment.timeout,
+            timeout: self.asks.given(request, self.deployment.timeout),
             reach: reach(self.reach(), request),
             key_in: match crate::places::cloud(&self.deployment.endpoint) {
                 Some(crate::places::Cloud::Azure) => KeyIn::Header("api-key"),
@@ -1247,6 +1247,12 @@ impl OpenaiAdapter {
         request: &InferenceRequest,
         streamed: bool,
     ) -> Result<Answered, ProviderError> {
+        let at_less = || self.answered_as_served(request, streamed);
+        if let Some(answered) = self.asks.at_less(request, at_less).await {
+            self.asks.over(request);
+            return answered;
+        }
+        let request = &*self.asks.at_the_ordinary_price(request);
         loop {
             match self.answered_as_served(request, streamed).await {
                 Err(error) if self.asks.again(request, &error) => {}
@@ -2294,6 +2300,10 @@ impl ProviderAdapter for OpenaiAdapter {
         self.asks.costs_at_most(speed, crate::serving::Wire::Openai)
     }
 
+    fn serves_for_less(&self) -> bool {
+        self.asks.serves_for_less()
+    }
+
     fn speeds(&self) -> &'static [oath_core::inference::Speed] {
         self.asks.speeds(crate::serving::Wire::Openai)
     }
@@ -2478,6 +2488,8 @@ impl OpenaiAdapter {
         } = rendering;
         body["stream"] = Value::Bool(true);
         let call = self.call(&self.deployment.endpoint, &body, &request)?;
+        let bounds = self.bounds.silent_at(request.reasoning);
+        let bounds = self.asks.bounds(&request, bounds);
         let mut response = match request.conversation.as_ref() {
             Some(conversation) if self.keeps_a_connection() => {
                 let kept = OverConnection {
@@ -2488,7 +2500,7 @@ impl OpenaiAdapter {
                         self.deployment.endpoint, self.deployment.model, self.deployment.binding.id
                     ),
                     rests: &self.rests,
-                    first_event: self.bounds.silent_at(request.reasoning).first_event,
+                    first_event: bounds.first_event,
                 };
                 self.access.stream(&kept, call).await?
             }
@@ -2529,7 +2541,6 @@ impl OpenaiAdapter {
             .insert(invocation_id, stop);
         let inflight = Arc::clone(&self.inflight);
         let schema_requested = request.output_schema.is_some();
-        let reasoning = request.reasoning;
         Ok(crate::sse::drive(
             response,
             ResponsesStream {
@@ -2549,7 +2560,7 @@ impl OpenaiAdapter {
             },
             // It gives no sign of its reasoning, which its model may do for
             // longer than any quiet one should last.
-            self.bounds.silent_at(reasoning),
+            bounds,
             stopped,
             Box::new(move || {
                 inflight

@@ -227,6 +227,9 @@ pub struct RuntimeConfig {
     /// Whether the host lives on after a turn, as a daemon does: its memory curator then works beside what its sessions
     /// do next. A command that runs by itself waits for it.
     pub lives_on: bool,
+    /// For how long each call of its agents' may wait for room at its provider to be served at less, where nobody waits for
+    /// any: an evaluation's.
+    pub can_wait: Option<std::time::Duration>,
     /// How the client's themes are read, for one that is proposed; `None` where nobody said.
     pub themes: Option<crate::other_files::ThemeReader>,
     /// The person's and the system's `harness.toml`, the same way.
@@ -483,6 +486,7 @@ impl RuntimeConfig {
             config_files: None,
             own_files: None,
             lives_on: false,
+            can_wait: None,
             themes: None,
             harness_files: None,
             flagged: crate::held::Flagged::default(),
@@ -827,6 +831,16 @@ impl RuntimeConfig {
         probe: oath_execution::sandbox::landlock::Probe,
     ) -> Self {
         self.landlock_probe = Some(probe);
+        self
+    }
+
+    /// Say that nobody waits for what its agents do: each call is served at less where its provider
+    /// has room for it, and waits for that a quarter of an hour at the most.
+    ///
+    /// **Provisional**, the quarter: what Google aims to answer such a call within.
+    #[must_use]
+    pub const fn waited_for_by_nobody(mut self) -> Self {
+        self.can_wait = Some(std::time::Duration::from_secs(15 * 60));
         self
     }
 

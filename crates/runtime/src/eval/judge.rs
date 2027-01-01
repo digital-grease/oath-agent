@@ -130,7 +130,7 @@ impl LiveJudge {
         // One call, held before it is sent to its input and output (the
         // turn's admission of each call), so `per_call` bounds a judgement.
         limits.resources.max_calls = Some(1);
-        let config = crate::config::RuntimeConfig::new(
+        let mut config = crate::config::RuntimeConfig::new(
             &workspace,
             crate::config::ModelSource::Declared(crate::config::DeclaredModels {
                 directories: models.directories.clone(),
@@ -151,6 +151,9 @@ impl LiveJudge {
             Subsystem::Python,
             Subsystem::SemanticRetrieval,
         ]);
+        if !models.now {
+            config = config.waited_for_by_nobody();
+        }
         let store = super::source::ReadOnlyStore::new(
             Arc::clone(&db),
             SqliteEventStore::from_writer(&writer),

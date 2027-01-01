@@ -44,6 +44,10 @@ pub struct ScriptFile {
     /// existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub modalities: Option<Vec<oath_core::inference::Modality>>,
+    /// Where the scripted deployment serves a call that can wait at half the price, how long it takes
+    /// over one, in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub for_less_after_ms: Option<u64>,
 }
 
 /// One scripted turn, as data.
@@ -304,6 +308,7 @@ mod tests {
             context_limit: None,
             structured_output: None,
             modalities: None,
+            for_less_after_ms: None,
         };
         let json = serde_json::to_string(&file).unwrap();
         assert_eq!(ScriptFile::parse(&json).unwrap(), file);

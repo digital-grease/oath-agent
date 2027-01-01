@@ -186,6 +186,7 @@ impl TraceBundle {
                 invocation.input_tokens = Metric::Unknown;
                 invocation.output_tokens = Metric::Unknown;
                 invocation.cost_micros = Metric::Unknown;
+                invocation.ordinary_cost_micros = None;
                 invocation.provider_reported = None;
             }
         }
@@ -216,6 +217,7 @@ impl TraceBundle {
             input_tokens: Metric::Unknown,
             output_tokens: Metric::Unknown,
             cost_micros: Metric::Unknown,
+            ordinary_cost_micros: None,
             tokens_estimated: self.usage.tokens_estimated,
             model_calls: Metric::Unknown,
             tool_calls: Metric::Unknown,
@@ -662,6 +664,7 @@ impl<'a> Projection<'a> {
                     continues_invocation_id: started.continues_invocation_id,
                     retry_reason: started.retry_reason,
                     reasoning_carried: None,
+                    ordinary_cost_micros: None,
                 });
             }
             DomainEvent::InferenceInvocationCompleted(completed) => {
@@ -679,6 +682,9 @@ impl<'a> Projection<'a> {
                         .usage
                         .cost_micros
                         .map_or(Metric::Unknown, Metric::Value);
+                    let usage = &completed.usage;
+                    invocation.ordinary_cost_micros =
+                        (usage.cost_at_ordinary()).filter(|cost| Some(*cost) != usage.cost_micros);
                     invocation.provider_reported = Some(completed.usage.provider_reported);
                     invocation.reasoning_carried = completed.reasoning_carried;
                 }
@@ -1012,6 +1018,10 @@ impl<'a> Projection<'a> {
             input_tokens: sum(|i| i.input_tokens),
             output_tokens: sum(|i| i.output_tokens),
             cost_micros: sum(|i| i.cost_micros),
+            ordinary_cost_micros: (completed.iter())
+                .any(|i| i.ordinary_cost_micros.is_some())
+                .then(|| sum(|i| i.ordinary_cost_micros.map_or(i.cost_micros, Metric::Value)))
+                .and_then(Metric::value),
             tokens_estimated: completed.iter().any(|i| i.provider_reported != Some(true)),
             model_calls: count(self.inference.invocations.len()),
             tool_calls: count(self.activity.tool_calls.len()),

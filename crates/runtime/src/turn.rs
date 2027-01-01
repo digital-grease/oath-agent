@@ -304,6 +304,8 @@ pub(crate) struct TurnRunner<'a> {
     /// one says how to go on and which key raises it
     /// ([`BudgetExhausted::for_person`]); a child's are its allocation.
     pub(crate) limits_from_settings: bool,
+    /// For how long each of its calls may wait for room to be served at less, where nobody waits.
+    pub(crate) can_wait: Option<std::time::Duration>,
     /// What a root turn this runner starts is admitted with, recorded with
     /// its `turn.started` as its own budget of `limits`; `None` for a child's
     /// turn, which runs within its agent's budget, and for a resume, whose turn
@@ -2840,6 +2842,7 @@ impl<'a> TurnRunner<'a> {
             // default.
             .reasoning_by_default(adapter.constraints().reasons())
             .at_speed(speed)
+            .waiting(self.can_wait)
             // A child's share is not told: one that is small makes a model decline its work.
             .telling_budget(
                 budget

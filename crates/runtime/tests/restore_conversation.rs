@@ -1320,7 +1320,7 @@ async fn a_redo_after_idle_consolidation_proposes_the_undone_turns_proposals_aga
     let turn = turns(&lab, session_id)[0];
     let (undone, fork) = completed(&host, &lab, session_id, &undo(turn)).await;
     // What idle consolidation runs for the debt.
-    host.consolidate(session_id, Cancellation::new())
+    host.consolidate(session_id, Cancellation::new(), true)
         .await
         .unwrap();
     let first = proposal(&lab, session_id, "the redone turn's fact");
@@ -1394,7 +1394,7 @@ async fn an_undone_original_with_nothing_left_to_learn_leaves_idle_consolidation
     within(host.prompt(session_id, "keep it", Cancellation::new()))
         .await
         .unwrap();
-    host.consolidate(session_id, Cancellation::new())
+    host.consolidate(session_id, Cancellation::new(), true)
         .await
         .unwrap();
     within(host.prompt(session_id, "undo it", Cancellation::new()))
@@ -1408,7 +1408,7 @@ async fn an_undone_original_with_nothing_left_to_learn_leaves_idle_consolidation
         idle().contains(&session_id),
         "owed: the undone turn's proposal is still to reject"
     );
-    host.consolidate(session_id, Cancellation::new())
+    host.consolidate(session_id, Cancellation::new(), true)
         .await
         .unwrap();
     assert_eq!(

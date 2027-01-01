@@ -79,7 +79,8 @@ pub(crate) enum EvalCommand {
         /// when none is given.
         #[arg(long)]
         seed: Option<u64>,
-        /// Read the system clock: timings are real and every run is hybrid.
+        /// Read the system clock: timings are real and every run is hybrid. Each
+        /// call is then made at once, as `--now` has it.
         #[arg(long)]
         measured: bool,
         /// Run the held-out cases too, for this purpose, which the audit
@@ -321,7 +322,8 @@ pub(crate) enum ExperimentCommand {
         /// printed when none is given.
         #[arg(long)]
         seed: Option<u64>,
-        /// Read the system clock: timings are real and every run is hybrid.
+        /// Read the system clock: timings are real and every run is hybrid. Each
+        /// call is then made at once, as `--now` has it.
         #[arg(long)]
         measured: bool,
         /// Why the candidate should do better, a TOML file naming
@@ -423,18 +425,24 @@ pub(crate) struct LiveArgs {
     /// The most it may spend, in micro-units of the deployments' prices.
     #[arg(long, value_name = "MICROS", requires = "live")]
     max_cost: Option<u64>,
+    /// Make each live call, the judge's too, at once and at the ordinary price. Without this or
+    /// `--measured`, one that its provider serves at half the price to whoever can wait is asked
+    /// for so, and may take minutes.
+    #[arg(long)]
+    now: bool,
     /// Ask this deployment, live, the cases' judged oracles.
     #[arg(long, value_name = "DEPLOYMENT")]
     judge_deployment: Option<String>,
 }
 
 /// The person's configured deployments, held to `deployment` wherever
-/// routing is off, under the person's routing policy.
-fn live_models(deployment: &str) -> LiveModels {
+/// routing is off, under the person's routing policy, each call made at once where it is to be `now`.
+fn live_models(deployment: &str, now: bool) -> LiveModels {
     LiveModels {
         directories: oath_runtime::extensions::ExtensionDirectories::host(),
         policy: oath_runtime::policy_files::PolicyDirectories::host(),
         deployment: deployment.to_owned(),
+        now,
     }
 }
 
@@ -443,6 +451,7 @@ fn judge_for(
     cli: &Cli,
     script: Option<&Path>,
     deployment: Option<&str>,
+    now: bool,
 ) -> Result<Option<Arc<dyn Judge>>, CliError> {
     match (script, deployment) {
         (Some(_), Some(_)) => Err(CliError::Eval(EvalError::Case(
@@ -455,7 +464,8 @@ fn judge_for(
                 .join("judges")
                 .join(sanitize(deployment));
             Ok(Some(
-                Arc::new(LiveJudge::open(&root, &live_models(deployment), None)?) as Arc<dyn Judge>,
+                Arc::new(LiveJudge::open(&root, &live_models(deployment, now), None)?)
+                    as Arc<dyn Judge>,
             ))
         }
         (None, None) => Ok(None),
@@ -699,7 +709,7 @@ pub(crate) fn run(cli: &Cli, command: &EvalCommand) -> Result<(), CliError> {
             let exports = evaluation(cli)?;
             let toolchain = eval_toolchain(cli, &[], &exports)?;
             let mut experiments =
-                Experiments::new(exports, timing(*measured)).live(live_models(""));
+                Experiments::new(exports, timing(*measured)).live(live_models("", false));
             if let Some(toolchain) = toolchain {
                 experiments = experiments.with_toolchain(toolchain);
             }
@@ -1009,6 +1019,7 @@ fn run_cases(cli: &Cli, plan: &RunPlan<'_>) -> Result<(), CliError> {
         cli,
         plan.judge_script,
         plan.live.judge_deployment.as_deref(),
+        plan.live.now || plan.measured,
     )?;
     let toolchain = eval_toolchain(cli, &[plan.corpus], &exports)?;
     let runtime = oath_runtime::host_runtime(false).map_err(|source| CliError::Io {
@@ -1031,7 +1042,7 @@ fn run_cases(cli: &Cli, plan: &RunPlan<'_>) -> Result<(), CliError> {
     }
     let ceiling = match (&plan.live.deployment, plan.live.max_cost) {
         (Some(deployment), Some(ceiling)) if plan.live.live => {
-            lab = lab.live(live_models(deployment));
+            lab = lab.live(live_models(deployment, plan.live.now));
             let mut bound = 0u64;
             for found in &to_run {
                 bound = bound.saturating_add(lab.bound(&found.case, &variant)?);
@@ -1200,11 +1211,12 @@ fn experiment(cli: &Cli, command: &ExperimentCommand) -> Result<(), CliError> {
                 cli,
                 judge_script.as_deref(),
                 live.judge_deployment.as_deref(),
+                live.now || *measured,
             )? {
                 experiments = experiments.with_judge(judge);
             }
             if let (true, Some(deployment)) = (live.live, &live.deployment) {
-                experiments = experiments.live(live_models(deployment));
+                experiments = experiments.live(live_models(deployment, live.now));
             }
             let manifest = experiments.plan(&ExperimentPlan {
                 baseline,
@@ -1254,14 +1266,17 @@ fn experiment(cli: &Cli, command: &ExperimentCommand) -> Result<(), CliError> {
             if let Some(toolchain) = toolchain {
                 experiments = experiments.with_toolchain(toolchain);
             }
-            if let Some(judge) =
-                judge_for(cli, judge_script.as_deref(), judge_deployment.as_deref())?
-            {
+            if let Some(judge) = judge_for(
+                cli,
+                judge_script.as_deref(),
+                judge_deployment.as_deref(),
+                *measured,
+            )? {
                 experiments = experiments.with_judge(judge);
             }
             // A live experiment's held-out set runs live, on its deployment.
             if let Some(plan) = &manifest.evaluation.live {
-                experiments = experiments.live(live_models(&plan.deployment));
+                experiments = experiments.live(live_models(&plan.deployment, false));
             }
             let report = block_on(experiments.run_held_out(&id, &held_out, &access))??;
             print_report(&report);

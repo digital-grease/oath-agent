@@ -174,6 +174,7 @@ fn asked(recording: Recording, most_cost_micros: Option<u64>) -> Ask {
             bytes: Arc::from(wav),
         }],
         within: WITHIN,
+        can_wait: None,
         most_cost_micros,
         to: None,
         stop: None,

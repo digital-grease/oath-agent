@@ -1085,7 +1085,8 @@ fn scripted(script: &str) -> RuntimeResult<ScriptedModel> {
     let context_limit = file.context_limit;
     let structured_output = file.structured_output;
     let modalities = file.modalities.clone();
-    let model = ScriptedModel::new(file.into_turns());
+    let for_less = file.for_less_after_ms.map(std::time::Duration::from_millis);
+    let model = ScriptedModel::new(file.into_turns()).for_less(for_less);
     let mut constraints = model.constraints();
     if let Some(context_limit) = context_limit {
         constraints.context_limit = context_limit;
@@ -1862,9 +1863,9 @@ fn adapter(
                     deployment.name
                 )));
             }
-            Ok(Arc::new(
-                ScriptedModel::new(file.into_turns()).with_constraints(constraints),
-            ))
+            let for_less = file.for_less_after_ms.map(std::time::Duration::from_millis);
+            let model = ScriptedModel::new(file.into_turns()).for_less(for_less);
+            Ok(Arc::new(model.with_constraints(constraints)))
         }
         AdapterPlan::Anthropic(shorthand) => Ok(Arc::new(AnthropicAdapter::new(
             (**shorthand).clone(),

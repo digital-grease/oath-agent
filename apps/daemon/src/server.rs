@@ -2885,8 +2885,9 @@ impl Daemon {
     ) -> DaemonResult<Option<oath_runtime::memory::Consolidation>> {
         let worker = self.registry.worker_for(session_id);
         let runtime = Arc::clone(&self.runtime);
-        let work =
-            |cancellation| async move { runtime.consolidate(session_id, cancellation).await };
+        let work = |cancellation| async move {
+            runtime.consolidate(session_id, cancellation, awaited).await
+        };
         let done = if awaited {
             worker.run_turn(Cancellation::new(), work).await
         } else {

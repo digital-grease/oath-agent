@@ -130,6 +130,11 @@ pub struct InferenceRequest {
     /// deployment's own `speed`.
     #[serde(default)]
     pub speed: Option<oath_core::inference::Speed>,
+    /// Where nobody waits for the answer, for how long its provider may be asked again while it
+    /// has no room to serve it at less; then it is served as any call is. None for every call
+    /// that is waited for.
+    #[serde(default)]
+    pub can_wait: Option<std::time::Duration>,
     /// The reasoning earlier answers of the turn left, each sent with that
     /// answer's calls, to a deployment of the model that gave it alone.
     /// Optional by construction: a call without it is answered from the same
@@ -217,6 +222,7 @@ impl InferenceRequest {
             owes_a_reply: false,
             conversation: None,
             speed: None,
+            can_wait: None,
             turn_budget: None,
             carried_reasoning: Vec::new(),
             continuing: None,
@@ -329,6 +335,13 @@ impl InferenceRequest {
     #[must_use]
     pub const fn at_speed(mut self, speed: Option<oath_core::inference::Speed>) -> Self {
         self.speed = speed;
+        self
+    }
+
+    /// Say for how long it can wait for room at less, or that it is waited for.
+    #[must_use]
+    pub const fn waiting(mut self, can_wait: Option<std::time::Duration>) -> Self {
+        self.can_wait = can_wait;
         self
     }
 
@@ -1099,6 +1112,11 @@ pub trait ProviderAdapter: Send + Sync + std::fmt::Debug {
     fn costs_at_most(&self, speed: Option<oath_core::inference::Speed>) -> u32 {
         let _ = speed;
         100
+    }
+
+    /// Whether a call that can wait is served at less here, and may take minutes over it.
+    fn serves_for_less(&self) -> bool {
+        false
     }
 
     /// How fast its calls may be asked to be served, slowest first: none where its server has the

@@ -809,3 +809,44 @@ async fn a_prompt_is_counted_in_the_shape_its_count_takes() {
         "what a.py holds"
     );
 }
+
+// A call nobody waits for is asked for at half the price of Google too, again while it has no room, and is charged by the tier
+// its answer names.
+#[tokio::test]
+async fn a_call_that_can_wait_is_served_for_less_once_there_is_room() {
+    let left = std::sync::atomic::AtomicU32::new(1);
+    let server = Server::answering(
+        move |body| {
+            use std::sync::atomic::Ordering::Relaxed;
+            let flex = body["service_tier"] == "flex";
+            if flex
+                && left
+                    .fetch_update(Relaxed, Relaxed, |left| left.checked_sub(1))
+                    .is_ok()
+            {
+                let mut full = refusing(503, "unavailable", "The system is currently at capacity.");
+                full.headers.push(("retry-after", "0.02".to_owned()));
+                return full;
+            }
+            let mut events = answering();
+            let last = events.last_mut().unwrap();
+            last["interaction"]["service_tier"] = json!(if flex { "flex" } else { "standard" });
+            Reply::events(&events)
+        },
+        PATH,
+    )
+    .await;
+    let adapter = adapter(&server.url).served_as(oath_inference::serving::Serving {
+        flex: true,
+        ..oath_inference::serving::Serving::default()
+    });
+    let waits = request_of(Vec::new()).waiting(Some(std::time::Duration::from_secs(30)));
+    let result = adapter.invoke(waits).await.unwrap();
+    assert_eq!(result.usage.price_percent, Some(50));
+    let now = adapter.invoke(request_of(Vec::new())).await.unwrap();
+    assert_eq!(now.usage.price_percent, None);
+    let tiers: Vec<Value> = (server.requests().iter())
+        .map(|one| one.body["service_tier"].clone())
+        .collect();
+    assert_eq!(tiers, [json!("flex"), json!("flex"), Value::Null]);
+}

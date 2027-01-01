@@ -2082,6 +2082,17 @@ pub struct Usage {
 }
 
 impl Usage {
+    /// What it would have cost at the ordinary price, where it was served at less since nobody
+    /// waited for it; else what it cost. What it is compared with others by.
+    #[must_use]
+    pub fn cost_at_ordinary(&self) -> Option<u64> {
+        let cost = self.cost_micros?;
+        Some(match self.price_percent {
+            Some(percent @ 1..100) => cost.saturating_mul(100) / u64::from(percent),
+            _ => cost,
+        })
+    }
+
     /// Every input token the call sent: fresh, read from a provider's cache
     /// and written to it, what an input-token ceiling counts, as a session's
     /// usage says what was sent.
@@ -2680,6 +2691,25 @@ impl RetryReason {
 
 #[cfg(test)]
 mod tests {
+
+    // What is compared is what a call would cost a person who waits: one served at less at the ordinary price, and one served
+    // faster at what it cost.
+    #[test]
+    fn a_call_served_at_less_is_compared_at_the_ordinary_price() {
+        let of = |price_percent, cost_micros| {
+            let usage = super::Usage {
+                price_percent,
+                cost_micros,
+                ..super::Usage::default()
+            };
+            usage.cost_at_ordinary()
+        };
+        assert_eq!(of(Some(50), Some(7)), Some(14));
+        assert_eq!(of(Some(200), Some(7)), Some(7));
+        assert_eq!(of(None, Some(7)), Some(7));
+        assert_eq!(of(Some(50), None), None);
+        assert_eq!(of(Some(0), Some(7)), Some(7), "nothing is divided by none");
+    }
 
     // An OAUTH binding is an MCP integration's, read from that integration's
     // OAuth session alone, and an OAuth session is an OAUTH binding's source

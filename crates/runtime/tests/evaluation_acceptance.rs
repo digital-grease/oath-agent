@@ -181,6 +181,7 @@ fn configured(dir: &Path, says: &str) -> LiveModels {
         },
         policy: PolicyDirectories::none(),
         deployment: "plain".to_owned(),
+        now: false,
     }
 }
 

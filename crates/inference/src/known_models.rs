@@ -46,6 +46,7 @@ pub const ENTRY_KEYS: &[&str] = &[
     "structured_output",
     "image_long_edge",
     "pricing",
+    "flex",
     "documentation",
     "checked",
 ];
@@ -77,6 +78,8 @@ pub struct KnownModel {
     /// What its provider listed it at when it was checked, by the token on a
     /// key at the provider's own address.
     pub pricing: Option<DeclaredPricing>,
+    /// Whether its provider serves a call of it that can wait at half the price.
+    pub flex: bool,
     /// The page it was checked against.
     pub documentation: String,
     /// When it was checked, `YYYY-MM-DD`.
@@ -255,6 +258,7 @@ pub fn parse(text: &str) -> Result<Vec<KnownModel>, CatalogError> {
             structured_output: flag("structured_output")?,
             image_long_edge,
             pricing,
+            flex: flag("flex")?.unwrap_or(false),
             documentation,
             checked,
         };

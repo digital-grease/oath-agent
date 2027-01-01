@@ -99,6 +99,7 @@ impl Config {
             },
             policy: PolicyDirectories::none(),
             deployment: deployment.to_owned(),
+            now: false,
         }
     }
 }

@@ -369,11 +369,14 @@ async fn consolidating_again_after_the_curator_ran_consolidates_nothing_more() {
     );
     let session = turn(&rt, "check the cache").await;
     assert_eq!(lab.only_proposal(session).status, ProposalStatus::Shadow);
-    let first = rt.consolidate(session, Cancellation::new()).await.unwrap();
+    let first = rt
+        .consolidate(session, Cancellation::new(), true)
+        .await
+        .unwrap();
     assert!(first.is_some());
     for _ in 0..3 {
         assert!(
-            rt.consolidate(session, Cancellation::new())
+            rt.consolidate(session, Cancellation::new(), true)
                 .await
                 .unwrap()
                 .is_none()
@@ -789,5 +792,111 @@ async fn a_turn_that_was_stopped_asks_the_curator_nothing() {
     assert!(stops.is_cancelled());
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     assert_eq!(*asked.borrow(), 0);
+    soon(rt.shutdown()).await;
+}
+
+// A call of a turn's is asked for at less only in a runtime nobody waits for, an evaluation's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_turns_calls_are_asked_for_at_less_only_where_nobody_waits_for_it() {
+    for (waited_for, paid) in [(true, None), (false, Some(50))] {
+        let lab = Lab::new();
+        let agent = ModelSource::Scripted {
+            script: serde_json::json!({ "turns": [respond("done")], "for_less_after_ms": 1 })
+                .to_string(),
+        };
+        let mut config = RuntimeConfig::new(lab.dir.path().join("work"), agent)
+            .with_disk_floor(oath_runtime::disk::DiskFloor::ample_for_tests());
+        if !waited_for {
+            config = config.waited_for_by_nobody();
+        }
+        let rt = InProcessSessionRuntime::new(
+            Arc::clone(&lab.db),
+            Arc::clone(&lab.writer),
+            Arc::clone(&lab.artifacts),
+            lab.clock.clone(),
+            config,
+        )
+        .unwrap();
+        turn(&rt, "do it").await;
+        let charged = lab.events().iter().find_map(|event| match &event.payload {
+            DomainEvent::InferenceInvocationCompleted(call) => Some(call.usage.price_percent),
+            _ => None,
+        });
+        assert_eq!(charged, Some(paid), "waited for: {waited_for}");
+    }
+}
+
+/// A curator that keeps each proposal, serving at half the price whoever can wait, `after` so many milliseconds.
+fn for_less(after: u64) -> ModelSource {
+    let keeps = respond(r#"{"action":"KEEP_SHADOW","stated_by_person":false,"reason":"unsure"}"#);
+    ModelSource::Scripted {
+        script: serde_json::json!({ "turns": vec![keeps; 8], "for_less_after_ms": after })
+            .to_string(),
+    }
+}
+
+// Where nobody waits for what it decides the curator is asked at less, and where somebody does, a command that runs by itself
+// or a person who has a session read now, it is asked as any model is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_curator_is_asked_for_less_only_where_nobody_waits() {
+    let agent = || vec![propose("the parser is quadratic"), respond("noted")];
+    let paid = |lab: &Lab| -> Vec<Option<u32>> {
+        (lab.events().iter())
+            .filter(|event| event.turn_id.is_none())
+            .filter_map(|event| match &event.payload {
+                DomainEvent::InferenceInvocationCompleted(call) => Some(call.usage.price_percent),
+                _ => None,
+            })
+            .collect()
+    };
+    let lab = Lab::new();
+    let rt = lab.living_on(agent(), for_less(10));
+    let session = turn(&rt, "the parser is slow on big files").await;
+    soon(async {
+        while paid(&lab).is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert_eq!(paid(&lab), [Some(50)]);
+    soon(rt.consolidate(session, Cancellation::new(), true))
+        .await
+        .unwrap();
+    let all = paid(&lab);
+    assert!(
+        all.len() > 1 && all[1..].iter().all(Option::is_none),
+        "{all:?}"
+    );
+    rt.shutdown().await;
+
+    let lab = Lab::new();
+    let config = RuntimeConfig::new(lab.dir.path().join("work"), script(agent()))
+        .with_disk_floor(oath_runtime::disk::DiskFloor::ample_for_tests())
+        .granting(tool_capabilities())
+        .unwrap()
+        .with_curator(for_less(10));
+    let alone = InProcessSessionRuntime::new(
+        Arc::clone(&lab.db),
+        Arc::clone(&lab.writer),
+        Arc::clone(&lab.artifacts),
+        lab.clock.clone(),
+        config,
+    )
+    .unwrap();
+    turn(&alone, "the parser is slow on big files").await;
+    assert_eq!(paid(&lab), [None]);
+}
+
+// Calls that wait to be served at less keep no agent waiting, however many there are.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_agents_call_waits_behind_those_that_can() {
+    let lab = Lab::new();
+    let agent: Vec<_> = (0..8)
+        .flat_map(|n| [propose(&format!("fact number {n}")), respond("noted")])
+        .collect();
+    let rt = lab.living_on(agent, for_less(60_000));
+    for n in 0..8 {
+        soon(turn(&rt, &format!("what of {n}?"))).await;
+    }
     soon(rt.shutdown()).await;
 }

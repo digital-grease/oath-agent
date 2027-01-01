@@ -1412,6 +1412,18 @@ fn request(
     Ok(fields)
 }
 
+/// Whether `provider` serves a call of `model` that can wait at half the price at `endpoint`: where that is its own, and the
+/// catalog says so of the model.
+fn waits_for_less(provider: ProviderKind, endpoint: &str, model: &str) -> bool {
+    let own = match provider {
+        ProviderKind::Openai => "https://api.openai.com/",
+        ProviderKind::Google => "https://generativelanguage.googleapis.com/",
+        _ => return false,
+    };
+    endpoint.starts_with(own)
+        && crate::known_models::find(provider, model).is_some_and(|known| known.flex)
+}
+
 /// How a deployment asks to be served: each setting refused where its provider has none
 /// such, so that none is written that does nothing.
 fn serving(entry: &Entry<'_>, provider: ProviderKind) -> Result<crate::serving::Serving> {
@@ -1446,6 +1458,7 @@ fn serving(entry: &Entry<'_>, provider: ProviderKind) -> Result<crate::serving::
         .map(|speed| (speed.word(), *speed))
         .collect();
     Ok(Serving {
+        flex: false,
         speed: one_of(
             entry,
             "speed",
@@ -1544,6 +1557,10 @@ fn deployment(name: &str, table: &toml::Table) -> Result<DeploymentDeclaration> 
         (entry.required_text("provider_model", 256)?, endpoint, None)
     };
     let serving = at_its_place(&entry, provider, &endpoint, serving(&entry, provider)?)?;
+    let serving = crate::serving::Serving {
+        flex: serving.speed.is_none() && waits_for_less(provider, &endpoint, &provider_model),
+        ..serving
+    };
     let workspace = workspace(&entry, provider, &endpoint)?;
     let policy_tags = entry.names::<PolicyTag>("policy_tags")?.unwrap_or_default();
     if policy_tags.iter().any(|t| t.is_location()) {
@@ -2056,6 +2073,37 @@ timeout_seconds = 120
             let refused = read_with(line).unwrap_err().to_string();
             assert!(refused.contains(why), "{refused}");
         }
+    }
+
+    // A call that can wait is asked for at half the price where the catalog says that the model has it, at its provider's own
+    // address, and where the person named no speed.
+    #[test]
+    fn what_can_wait_is_served_for_less_where_its_provider_says_so_and_nobody_else() {
+        let of = |provider: &str, model: &str, endpoint: &str, more: &str| {
+            let file = format!(
+                "schema_version = 1\n[models.m]\nfamily = \"m\"\nversion = \"1\"\ncontext_limit = 8192\n\
+                 output_limit = 1024\n[deployments.d]\nmodel = \"m\"\nprovider = \"{provider}\"\n\
+                 provider_model = \"{model}\"\nendpoint = \"{endpoint}\"\ncredential = \"k\"\n{more}"
+            );
+            read(&file).unwrap().deployments[0].serving.flex
+        };
+        let openai = "https://api.openai.com/v1/responses";
+        let google = "https://generativelanguage.googleapis.com/v1beta/interactions";
+        assert!(of("openai", "gpt-6.1-terra", openai, ""));
+        assert!(of("google", "gemini-4-neon", google, ""));
+        assert!(!of("openai", "gpt-6.2-sol", openai, ""), "it has none");
+        assert!(
+            !of("openai", "gpt-7-of-tomorrow", openai, ""),
+            "nobody knows"
+        );
+        assert!(!of(
+            "openai",
+            "gpt-6.1-terra",
+            openai,
+            "speed = \"standard\"\n"
+        ));
+        let gateway = "https://gateway.example/v1/responses";
+        assert!(!of("openai", "gpt-6.1-terra", gateway, ""));
     }
 
     // How long a provider is asked to keep a prompt is one of four words, for the

@@ -48,6 +48,8 @@ pub(crate) struct HostModel {
     pub(crate) clock: Arc<dyn Clock>,
     /// The host's model slots: such a call waits for one as an agent's does.
     pub(crate) slots: Arc<tokio::sync::Semaphore>,
+    /// Those of calls that wait to be served at less, which keep no other waiting.
+    pub(crate) waiting: Arc<tokio::sync::Semaphore>,
     /// How long a failed call's chain waits before trying a route again.
     pub(crate) held: Held,
 }
@@ -62,8 +64,10 @@ pub(crate) struct Ask {
     pub(crate) fragments: Vec<FragmentSource>,
     /// The bytes of what is shown beside it.
     pub(crate) contents: Vec<AttachmentContent>,
-    /// How long each attempt may take.
+    /// How long each attempt may take, beside what one that can wait is given.
     pub(crate) within: Duration,
+    /// For how long its provider may have no room to serve it at less, where nobody waits for it.
+    pub(crate) can_wait: Option<Duration>,
     /// The most all of it may cost, in micro-units, where that is bounded.
     pub(crate) most_cost_micros: Option<u64>,
     /// The one deployment that may answer, where it was settled before.
@@ -226,6 +230,7 @@ impl HostModel {
             fragments,
             contents,
             within,
+            can_wait,
             most_cost_micros,
             to,
             mut stop,
@@ -521,6 +526,7 @@ impl HostModel {
                 .marked(ElementMark::of(session_id))
                 .within_this_network(!permissions.cloud)
                 .reasoning_by_default(adapter.constraints().reasons())
+                .waiting(can_wait)
                 .searching(to.as_ref().map(|to| {
                     oath_inference::search::Searching {
                         most: searches_left,
@@ -631,27 +637,43 @@ impl HostModel {
                 let mut began = None;
                 let deployment_id = route.selected_deployment_id;
                 let pauses_left = pauses < MOST_PAUSES;
+                // One served at less takes its time, and is counted neither among the calls
+                // others wait behind nor in what its deployment is taken to be like: it is no
+                // trial of one that failed, and has no place in its line.
+                let at_less = can_wait.filter(|_| adapter.serves_for_less());
+                if at_less.is_some() {
+                    router.health().release_trial(deployment_id);
+                }
                 // Its place among the calls about to go to its deployment, as an
                 // agent's has one; its wait counts against the timeout too.
-                let place = router.health().pace(
-                    deployment_id,
-                    oath_inference::allowance::Needs {
-                        input_tokens: expected_input,
-                        cached_tokens: 0,
-                    },
-                    self.clock.now(),
-                );
+                let place = at_less.is_none().then(|| {
+                    router.health().pace(
+                        deployment_id,
+                        oath_inference::allowance::Needs {
+                            input_tokens: expected_input,
+                            cached_tokens: 0,
+                        },
+                        self.clock.now(),
+                    )
+                });
+                let within = at_less.map_or(within, |can_wait| {
+                    can_wait + oath_inference::serving::AT_LESS + within
+                });
                 let answered = tokio::time::timeout(within, async {
                     let calling = async {
                         if self.held.now().retry_timing.patience != Some(std::time::Duration::ZERO)
                         {
-                            tokio::time::sleep(place.wait).await;
+                            let wait = place.as_ref().map(|place| place.wait);
+                            tokio::time::sleep(wait.unwrap_or_default()).await;
                         }
                         // A host workload's call takes one of the host's model slots,
                         // and one of its deployment's where it has any, as an agent's
                         // does; the waits count against the timeout.
-                        let _deployment_slot = entry.slot().await;
-                        let _slot = self.slots.acquire().await.ok();
+                        let (_deployment_slot, slots) = match at_less {
+                            Some(_) => (None, &self.waiting),
+                            None => (entry.slot().await, &self.slots),
+                        };
+                        let _slot = slots.acquire().await.ok();
                         began = Some(self.clock.now());
                         adapter.invoke(request).await
                     };
@@ -686,7 +708,9 @@ impl HostModel {
                     let health = router.health();
                     let counted = result.usage.sent_input_tokens();
                     health.measure_estimate(deployment_id, counted, estimated_input);
-                    health.charged(deployment_id, result.usage.price_percent);
+                    if at_less.is_none() {
+                        health.charged(deployment_id, result.usage.price_percent);
+                    }
                 }
                 let latency = began.map_or_else(Default::default, |began| {
                     self.clock.now().saturating_duration_since(began)
@@ -711,6 +735,14 @@ impl HostModel {
                 // nor does a timeout spent waiting for a slot, since the deployment
                 // was never called.
                 let observed = match &answered {
+                    // What one served at less came to is no sign of how others are
+                    // served, but for who is calling.
+                    answered
+                        if at_less.is_some()
+                            && !matches!(answered, Err(error) if error.class == ErrorClass::Authentication) =>
+                    {
+                        None
+                    }
                     Ok(_) => Some(Observed::Answered { latency }),
                     Err(error) if error.class.is_refusal() => None,
                     Err(_) if began.is_none() => None,
@@ -726,7 +758,9 @@ impl HostModel {
                             })
                             .map_err(failed)?;
                     }
-                    // An open circuit's trial it was is given back.
+                    // An open circuit's trial it was is given back; one served at
+                    // less gave it back before, and another may have it now.
+                    None if at_less.is_some() => {}
                     None => router.health().release_trial(route.selected_deployment_id),
                 }
                 match answered {

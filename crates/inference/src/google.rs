@@ -720,7 +720,7 @@ impl GoogleAdapter {
             body: serde_json::to_vec(body).map_err(|e| {
                 ProviderError::new(ErrorClass::InvalidRequest, e.to_string()).not_sent()
             })?,
-            timeout: self.deployment.timeout,
+            timeout: self.asks.given(request, self.deployment.timeout),
             reach: reach(Reach::Anywhere, request),
             key_in: KeyIn::Header("x-goog-api-key"),
         })
@@ -729,6 +729,12 @@ impl GoogleAdapter {
     /// What `request` came to, its files left out where the server takes none, or not one
     /// of these.
     async fn answered(&self, request: &InferenceRequest) -> Result<InferenceStream, ProviderError> {
+        let at_less = || self.answered_as_served(request);
+        if let Some(answered) = self.asks.at_less(request, at_less).await {
+            self.asks.over(request);
+            return answered;
+        }
+        let request = &*self.asks.at_the_ordinary_price(request);
         loop {
             match self.answered_as_served(request).await {
                 Err(error) if self.asks.again(request, &error) => {}
@@ -896,6 +902,7 @@ impl GoogleAdapter {
             ReasoningIntensity::Off => ReasoningIntensity::High,
             level => level,
         };
+        let bounds = (self.asks).bounds(&answer.request, self.bounds.silent_at(level));
         answer.request.attachments.clear();
         Ok(crate::sse::drive(
             response,
@@ -909,7 +916,7 @@ impl GoogleAdapter {
                 checkpoint: None,
                 summarized: false,
             },
-            self.bounds.silent_at(level),
+            bounds,
             stopped,
             Box::new(move || {
                 inflight
@@ -1755,6 +1762,10 @@ impl ProviderAdapter for GoogleAdapter {
 
     fn costs_at_most(&self, speed: Option<oath_core::inference::Speed>) -> u32 {
         self.asks.costs_at_most(speed, crate::serving::Wire::Google)
+    }
+
+    fn serves_for_less(&self) -> bool {
+        self.asks.serves_for_less()
     }
 
     fn speeds(&self) -> &'static [oath_core::inference::Speed] {

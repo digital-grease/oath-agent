@@ -1101,7 +1101,8 @@ pub trait SessionRuntime: Send + Sync + std::fmt::Debug {
     }
 
     /// Consolidate a session left open: `None` when its work was consolidated
-    /// already.
+    /// already. Where it is not `awaited`, its curator's model may take its
+    /// time, at less.
     ///
     /// # Errors
     ///
@@ -1110,8 +1111,9 @@ pub trait SessionRuntime: Send + Sync + std::fmt::Debug {
         &self,
         session_id: SessionId,
         cancellation: Cancellation,
+        awaited: bool,
     ) -> RuntimeResult<Option<crate::memory::Consolidation>> {
-        let _ = (session_id, cancellation);
+        let _ = (session_id, cancellation, awaited);
         Err(RuntimeError::Refused(
             "this runtime has no memory to consolidate into".to_owned(),
         ))
@@ -1879,6 +1881,7 @@ impl InProcessSessionRuntime {
             system_policy: &self.config.system_policy,
             limits: admission.limits,
             limits_from_settings: self.config.held.now().limits_from_settings,
+            can_wait: self.config.can_wait,
             admitting: Some(admission.admitting),
             intent: Some(admission.admitting.intent),
             watched: self.config.held.now().limits,
@@ -3356,6 +3359,7 @@ impl InProcessSessionRuntime {
             system_policy: &self.config.system_policy,
             limits: scope.limits,
             limits_from_settings: false,
+            can_wait: self.config.can_wait,
             admitting: None,
             intent: None,
             watched: self.config.held.now().limits,
@@ -3769,6 +3773,7 @@ impl InProcessSessionRuntime {
                 system_policy: &self.config.system_policy,
                 limits: self.turn_limits(turn)?,
                 limits_from_settings: self.config.held.now().limits_from_settings,
+                can_wait: self.config.can_wait,
                 admitting: None,
                 intent: turn.intent,
                 watched: self.config.held.now().limits,
@@ -3824,6 +3829,7 @@ impl InProcessSessionRuntime {
             system_policy: &self.config.system_policy,
             limits: scope.limits,
             limits_from_settings: false,
+            can_wait: self.config.can_wait,
             admitting: None,
             intent: None,
             watched: self.config.held.now().limits,
@@ -4631,6 +4637,7 @@ impl InProcessSessionRuntime {
         // among them, reading the host's observations of each.
         let loaded = crate::models::load(&db, &writer, clock.as_ref(), &config, &resolver)?;
         let model_slots = Arc::new(tokio::sync::Semaphore::new(crate::budget::HOST_MODEL_SLOTS));
+        let waiting_slots = Arc::new(tokio::sync::Semaphore::new(crate::budget::WAITING_SLOTS));
         let models = crate::models::Models::new(loaded);
         let asking = |workloads: &'static [WorkloadClass]| crate::asking::HostModel {
             models: models.clone(),
@@ -4638,6 +4645,7 @@ impl InProcessSessionRuntime {
             writer: Arc::clone(&writer),
             clock: Arc::clone(&clock),
             slots: Arc::clone(&model_slots),
+            waiting: Arc::clone(&waiting_slots),
             held: config.held.clone(),
         };
         // Each is there whether or not a deployment is held that it could ask, since one may be
@@ -6713,6 +6721,7 @@ impl SessionRuntime for InProcessSessionRuntime {
         &self,
         session_id: SessionId,
         cancellation: Cancellation,
+        awaited: bool,
     ) -> RuntimeResult<Option<crate::memory::Consolidation>> {
         // Consolidating calls the curator's model, which a paused session
         // does not start.
@@ -6731,11 +6740,13 @@ impl SessionRuntime for InProcessSessionRuntime {
             ));
         }
         self.passes.end(session_id).await;
-        self.memory
-            .extract_with_model(session_id, &cancellation)
+        let can_wait = (!awaited).then_some(crate::curator::CURATOR_WAITS);
+        let memory = &self.memory;
+        memory
+            .extract_waiting(session_id, &cancellation, can_wait)
             .await?;
-        self.memory
-            .curate_with_model(session_id, &cancellation)
+        memory
+            .curate_waiting(session_id, &cancellation, can_wait)
             .await?;
         if cancellation.is_cancelled() {
             // Consolidated later, whole, rather than now in part.

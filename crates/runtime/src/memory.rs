@@ -344,6 +344,17 @@ impl MemoryHost {
         session_id: SessionId,
         cancellation: &crate::Cancellation,
     ) -> RuntimeResult<usize> {
+        self.curate_waiting(session_id, cancellation, None).await
+    }
+
+    /// [`Self::curate_with_model`], where nobody waits for it and its provider may have no room to
+    /// serve it at less for so long as it `can_wait`.
+    pub(crate) async fn curate_waiting(
+        &self,
+        session_id: SessionId,
+        cancellation: &crate::Cancellation,
+        can_wait: Option<std::time::Duration>,
+    ) -> RuntimeResult<usize> {
         // Nothing an undone turn's evidence made is curated.
         self.reject_undone(session_id)?;
         let Some(curator) = self.curates() else {
@@ -397,7 +408,7 @@ impl MemoryHost {
                 Verdict::AwaitingScope | Verdict::Unchanged => continue,
             }
             let brief = self.brief(&curator, &proposal, &current)?;
-            let deciding = curator.decide(&origin, &brief, None, cancellation);
+            let deciding = curator.decide(&origin, &brief, None, can_wait, cancellation);
             let answered = deciding.await;
             if cancellation.is_cancelled() {
                 break;
@@ -482,6 +493,16 @@ impl MemoryHost {
         session_id: SessionId,
         cancellation: &crate::Cancellation,
     ) -> RuntimeResult<usize> {
+        self.extract_waiting(session_id, cancellation, None).await
+    }
+
+    /// [`Self::extract_with_model`], where nobody waits for it, as [`Self::curate_waiting`] is.
+    pub(crate) async fn extract_waiting(
+        &self,
+        session_id: SessionId,
+        cancellation: &crate::Cancellation,
+        can_wait: Option<std::time::Duration>,
+    ) -> RuntimeResult<usize> {
         let Some(curator) = self.curates() else {
             return Ok(0);
         };
@@ -517,7 +538,7 @@ impl MemoryHost {
             agent_id: None,
             ..self.session_origin(session_id)?
         };
-        let extracting = curator.extract(&origin, &transcript, None, cancellation);
+        let extracting = curator.extract(&origin, &transcript, None, can_wait, cancellation);
         let answered = extracting.await;
         // One call is the pass, answered or not.
         curator.end_pass(
