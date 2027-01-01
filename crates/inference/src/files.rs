@@ -57,6 +57,9 @@ pub struct FilesTaken {
     pub sound: Option<Most>,
     /// A video.
     pub video: Option<Most>,
+    /// The most sound one call may hold in all, in thousandths of a second, where its
+    /// provider counts it: an earlier turn's with this one's.
+    pub heard_in_all: Option<u64>,
     /// Whether what of a file is meant may be said, the file sent whole.
     pub parts: bool,
     /// Whether it says itself where in a PDF what its model says is, once asked: its adapter
@@ -76,6 +79,7 @@ impl FilesTaken {
             office: self.office.filter(|_| takes(Modality::Document)),
             sound: self.sound.filter(|_| takes(Modality::Audio)),
             video: self.video.filter(|_| takes(Modality::Video)),
+            heard_in_all: self.heard_in_all,
             parts: self.parts,
             cites: self.cites,
         }
@@ -287,6 +291,7 @@ mod tests {
                 millis: None,
                 part: oath_core::look::Part::default(),
                 begins: None,
+                begins_at: None,
             }),
         });
         InferenceRequest::new(

@@ -10,6 +10,7 @@ use oath_execution::sandbox::BubblewrapBackend;
 use oath_execution::sandbox::executable::HostExecutable;
 use oath_execution::sandbox::landlock::{Landlock, Step, probe};
 use oath_execution::sandbox::reader::{FileReader, ReaderError, ReadsFiles as _};
+use oath_execution::to_read::ToRead;
 
 fn reader(room: &Path, executable: &Path) -> FileReader {
     let oath = HostExecutable::opened(env!("CARGO_BIN_EXE_oath")).unwrap();
@@ -90,6 +91,147 @@ printf '%s' "$json""#,
     for more in ["WROTE", "REACHED", "READ", "OATH", "XDG", "KEY", "USER"] {
         assert!(!detail.contains(more), "{more}: {detail}");
     }
+}
+
+// A recording is read where it is, through the handle the host holds: it is there whole and
+// by no copy, none but read, and nothing beside it; the installed binary reads one so; and
+// one another file has taken the place of is not shown, and is said not to be.
+#[tokio::test]
+async fn a_recording_is_read_where_it_is_by_the_handle_the_host_holds() {
+    let room = crate::scratch::tempdir().unwrap();
+    let folder = room.path().join("theirs");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(folder.join("beside.txt"), "a secret beside it").unwrap();
+    let path = folder.join("call.wav");
+    std::fs::write(&path, second_of_sound()).unwrap();
+    let held = || {
+        let held = ToRead::of(std::fs::File::open(&path).unwrap(), "call.wav").unwrap();
+        assert!(matches!(held, ToRead::Open(_)));
+        held
+    };
+    let script = format!(
+        r#"seen="files:$(ls -A /workspace) size:$(stat -c %s /workspace/file)"
+(echo x >> /workspace/file) 2>/dev/null && seen="$seen WROTE"
+(: > /workspace/file) 2>/dev/null && seen="$seen WROTE"
+ls "{0}" 2>/dev/null && seen="$seen BESIDE"
+cat /proc/self/fd/7 > /dev/null 2>&1 && seen="$seen HANDLE"
+json="{{\"REFUSED\":{{\"why\":\"DAMAGED\",\"detail\":\"$seen\"}}}}"
+printf 'oath-look 1\n'
+printf "$(printf '\\x%02x\\x%02x\\x00\\x00' $((${{#json}} % 256)) $((${{#json}} / 256)))"
+printf '%s' "$json""#,
+        folder.display()
+    );
+    let hostile = taken_hold_of(room.path(), &script);
+    let (answer, _) = hostile.read(held(), &asked()).await.unwrap();
+    let Answer::Refused(Refused::Damaged { detail }) = answer else {
+        panic!("{answer:?}");
+    };
+    assert_eq!(
+        detail,
+        format!("files:file size:{}", second_of_sound().len())
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), second_of_sound());
+
+    let files = room.path().join("files");
+    let installed = reader(&files, Path::new(env!("CARGO_BIN_EXE_oath")));
+    let sound = Asked {
+        name: "call.wav".into(),
+        show: Some(oath_core::look::Show {
+            form: oath_core::look::Form::Sound { rate: 16_000 },
+            from: Some(500),
+            ..Default::default()
+        }),
+        ..Asked::default()
+    };
+    let (answer, parts) = installed.read(held(), &sound).await.unwrap();
+    let Answer::Found(found) = answer else {
+        panic!("{answer:?}");
+    };
+    assert_eq!((found.kind, found.millis), (Kind::Sound, Some(1_000)));
+    assert_eq!(parts[0].len(), 44 + 16_000);
+    assert_eq!(std::fs::read_dir(&files).unwrap().count(), 0);
+
+    let was = held();
+    let other = folder.join("other.wav");
+    std::fs::write(&other, b"RIFF\0\0\0\0WAVEfmt another").unwrap();
+    std::fs::rename(&other, &path).unwrap();
+    let refused = installed.read(was.clone(), &sound).await;
+    assert!(
+        matches!(refused, Err(ReaderError::Unavailable(_))),
+        "{refused:?}"
+    );
+    assert!(was.has_changed(), "so that it is opened again");
+}
+
+// What cuts a part out of a video runs in that sandbox too, on the file where it is, where this
+// machine has it; and where it has not, that is what is said.
+#[tokio::test]
+async fn a_part_of_a_video_is_cut_out_in_its_readers_own_sandbox() {
+    let room = crate::scratch::tempdir().unwrap();
+    let path = room.path().join("film.mp4");
+    let made = std::process::Command::new("ffmpeg")
+        .args(["-nostdin", "-v", "error", "-f", "lavfi", "-i"])
+        .arg("testsrc2=size=1280x720:rate=30:duration=8")
+        .args(["-f", "lavfi", "-i", "sine=frequency=440:duration=8"])
+        .args(["-c:v", "mpeg4", "-g", "15", "-c:a", "aac"])
+        .arg(&path)
+        .status()
+        .is_ok_and(|status| status.success());
+    if !made {
+        std::fs::write(&path, b"\0\0\0\x18ftypisom\0\0\0\0isomiso2").unwrap();
+    }
+    let held = ToRead::of(std::fs::File::open(&path).unwrap(), "film.mp4").unwrap();
+    let files = room.path().join("files");
+    let installed = reader(&files, Path::new(env!("CARGO_BIN_EXE_oath")));
+    let asked = |form| Asked {
+        name: "film.mp4".into(),
+        show: Some(oath_core::look::Show {
+            form,
+            from: Some(2_000),
+            until: Some(6_000),
+            most: Some(4),
+            ..Default::default()
+        }),
+        ..Asked::default()
+    };
+    let clip = oath_core::look::Form::Clip {
+        side: 320,
+        frames: 1_000,
+        bytes: 1 << 20,
+    };
+    let (answer, parts) = installed.read(held.clone(), &asked(clip)).await.unwrap();
+    let found = match answer {
+        Answer::Found(found) if made => found,
+        Answer::Refused(Refused::Needs { .. }) if !made => return,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!((found.kind, found.given.len()), (Kind::Video, 1));
+    assert_eq!(
+        found.given[0].what,
+        oath_core::look::What::Clip {
+            from: 2_000,
+            until: 6_000
+        }
+    );
+    assert!(parts[0].len() > 1_000, "{}", parts[0].len());
+    let frames = oath_core::look::Form::Pictures { side: 320 };
+    let (answer, parts) = installed.read(held, &asked(frames)).await.unwrap();
+    assert!(matches!(answer, Answer::Found(_)), "{answer:?}");
+    assert!((3..=4).contains(&parts.len()), "{}", parts.len());
+    assert_eq!(std::fs::read_dir(&files).unwrap().count(), 0);
+}
+
+/// A second of sound as a WAV file.
+fn second_of_sound() -> Vec<u8> {
+    let mut out = b"RIFF".to_vec();
+    out.extend(32_036_u32.to_le_bytes());
+    out.extend(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
+    out.extend(16_000_u32.to_le_bytes());
+    out.extend(32_000_u32.to_le_bytes());
+    out.extend(b"\x02\0\x10\0data");
+    out.extend(32_000_u32.to_le_bytes());
+    out.extend((0..16_000_u32).flat_map(|at| ((at % 73) as i16 * 90).to_le_bytes()));
+    out
 }
 
 // One made to hang, to write without end, to fill memory or to answer as no reader does

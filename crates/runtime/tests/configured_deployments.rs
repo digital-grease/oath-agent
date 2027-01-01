@@ -47,7 +47,7 @@ impl CredentialResolver for Resolver {
 
 pub(crate) struct Lab {
     pub(crate) dir: crate::scratch::Scratch,
-    db: Arc<Database>,
+    pub(crate) db: Arc<Database>,
     writer: Arc<EventWriter>,
     artifacts: Arc<dyn ArtifactStore>,
     clock: Arc<FixedClock>,

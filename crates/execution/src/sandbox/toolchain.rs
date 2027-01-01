@@ -1692,6 +1692,7 @@ mod tests {
             shared: None,
             tools: None,
             reader: None,
+            looked_at: None,
             workspace_root: PathBuf::from("/host/projects/app"),
             layout: SystemLayout::discover_under(Path::new("/nonexistent-root")),
             python_runtime: None,

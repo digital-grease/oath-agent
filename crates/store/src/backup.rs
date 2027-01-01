@@ -24,7 +24,6 @@
 //! hard-linked on the same filesystem, else copied, synced and checked
 //! against its digest.
 
-use std::io::Write as _;
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 
@@ -693,14 +692,8 @@ pub fn place_content(
     if let Some(parent) = target.parent() {
         private_dirs(parent)?;
     }
-    if check_linked {
-        match std::fs::read(&source) {
-            Ok(raw) => check_content(content, &raw)?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Placed::Missing);
-            }
-            Err(error) => return Err(StoreError::io(source.display(), error)),
-        }
+    if check_linked && !check_content(content, &source)? {
+        return Ok(Placed::Missing);
     }
     match std::fs::hard_link(&source, &target) {
         Ok(()) => return Ok(Placed::Linked),
@@ -714,45 +707,58 @@ pub fn place_content(
                 || error.raw_os_error() == Some(rustix::io::Errno::MLINK.raw_os_error()) => {}
         Err(error) => return Err(StoreError::io(target.display(), error)),
     }
-    let raw = match std::fs::read(&source) {
-        Ok(raw) => raw,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Placed::Missing),
-        Err(error) => return Err(StoreError::io(source.display(), error)),
-    };
-    check_content(content, &raw)?;
+    if !check_content(content, &source)? {
+        return Ok(Placed::Missing);
+    }
+    let mut from = std::fs::File::open(&source).map_err(|e| StoreError::io(source.display(), e))?;
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(&target)
         .map_err(|e| StoreError::io(target.display(), e))?;
-    file.write_all(&raw)
-        .and_then(|()| file.sync_all())
+    std::io::copy(&mut from, &mut file)
+        .and_then(|_| file.sync_all())
         .map_err(|e| StoreError::io(target.display(), e))?;
     drop(file);
-    let written = std::fs::read(&target).map_err(|e| StoreError::io(target.display(), e))?;
-    check_content(content, &written)?;
-    Ok(Placed::Copied)
+    if check_content(content, &target)? {
+        Ok(Placed::Copied)
+    } else {
+        Ok(Placed::Missing)
+    }
 }
 
-/// Whether `raw`, a content as it is kept, holds what its digest names.
+/// Check that the file at `kept`, a content as it is kept, holds what its digest names, read a
+/// piece at a time since it may be gigabytes: whether it is there.
 ///
 /// # Errors
 ///
 /// Returns [`StoreError::ArtifactCorrupt`], naming the content's digest,
-/// when it does not.
-pub fn check_content(content: &Content, raw: &[u8]) -> StoreResult<()> {
+/// when it does not, and the store's error when it cannot be read.
+fn check_content(content: &Content, kept: &Path) -> StoreResult<bool> {
+    let file = match std::fs::File::open(kept) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(StoreError::io(kept.display(), error)),
+    };
     let corrupt = || StoreError::ArtifactCorrupt {
         artifact_id: content.digest.to_string(),
     };
-    let bytes = match content.compression {
-        Compression::None => std::borrow::Cow::Borrowed(raw),
-        Compression::Zstd => {
-            std::borrow::Cow::Owned(zstd::stream::decode_all(raw).map_err(|_| corrupt())?)
+    let mut hasher = blake3::Hasher::new();
+    match content.compression {
+        Compression::None => {
+            hasher
+                .update_reader(file)
+                .map_err(|error| StoreError::io(kept.display(), error))?;
         }
-    };
-    if crate::artifact::content_digest(&bytes) == content.digest {
-        Ok(())
+        Compression::Zstd => {
+            zstd::stream::read::Decoder::new(file)
+                .and_then(|bytes| hasher.update_reader(bytes).map(drop))
+                .map_err(|_| corrupt())?;
+        }
+    }
+    if crate::artifact::digest_of(*hasher.finalize().as_bytes()) == content.digest {
+        Ok(true)
     } else {
         Err(corrupt())
     }

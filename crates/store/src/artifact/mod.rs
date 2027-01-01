@@ -27,7 +27,7 @@ pub(crate) mod walk;
 pub use catalog::{ArtifactCatalog, GcCandidate, SqliteArtifactCatalog};
 pub use local_cas::{
     ArtifactStore, DEDUP_SENSITIVITY_CEILING, LocalCasArtifactStore, PutRequest, SearchHit,
-    content_digest,
+    content_digest, digest_of,
 };
 pub use walk::{
     KEYED, LISTED, MENTIONS, NAMES_NO_ARTIFACT, Place, UNKEYED, is_referenced, places, references,

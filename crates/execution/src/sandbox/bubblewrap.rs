@@ -307,6 +307,10 @@ const TOOLS_FD: &str = "7";
 /// ([`check_reader`]).
 const READER_FD: &str = FORWARDER_FD;
 
+/// The descriptor the host maps the recording that process reads onto: the one of the
+/// host's tools, which it is never given ([`check_reader`]).
+const LOOKED_AT_FD: &str = TOOLS_FD;
+
 /// [`TOOLS_FD`] as a number, for the mapping.
 const TOOLS_DESCRIPTOR: std::os::fd::RawFd = 7;
 
@@ -785,6 +789,13 @@ impl BubblewrapBackend {
                     };
                     let bound = host_binary(reader, READER_FD, target)?;
                     push(&bound.iter().map(OsString::as_os_str).collect::<Vec<_>>());
+                }
+                // The recording it reads, from the handle it is held open by, checked above.
+                MountSource::LookedAt => {
+                    if bindings.looked_at.is_none() {
+                        return Err(unenforced("a recording, which it holds none of open"));
+                    }
+                    push(&["--ro-bind-fd".as_ref(), LOOKED_AT_FD.as_ref(), target]);
                 }
                 MountSource::Proc => push(&["--proc".as_ref(), target]),
                 MountSource::Dev => push(&["--dev".as_ref(), target]),
@@ -1608,6 +1619,28 @@ fn check_reader(spec: &SandboxSpec, bindings: &HostBindings) -> Result<(), Sandb
         .iter()
         .filter(|m| m.target == super::reader::TARGET)
         .collect();
+    let held: Vec<&oath_core::sandbox::SandboxMount> = spec
+        .mounts
+        .iter()
+        .filter(|m| m.source == MountSource::LookedAt)
+        .collect();
+    // One recording, at the one place, for the process that reads one and for no other.
+    let held_as_named = match held.as_slice() {
+        [] => bindings.looked_at.is_none(),
+        [one] => {
+            !named.is_empty()
+                && bindings.looked_at.is_some()
+                && one.access == MountAccess::ReadOnly
+                && one.target == super::reader::file_target()
+        }
+        _ => false,
+    };
+    if !held_as_named {
+        return Err(SandboxRefusal::new(
+            SandboxDenialReason::BackendFailed,
+            "a recording held open is not one reader's alone, read-only, at its place",
+        ));
+    }
     if named.is_empty() {
         return Ok(());
     }
@@ -2007,6 +2040,12 @@ impl BubblewrapBackend {
                 });
             }
         }
+        if let Some(held) = &prepared.looked_at {
+            mappings.push(FdMapping {
+                parent_fd: held.file().try_clone()?.into(),
+                child_fd: TOOLS_DESCRIPTOR,
+            });
+        }
         if let Some(shared) = &prepared.shared {
             for (child_fd, parent_fd) in shared.descriptors()? {
                 mappings.push(FdMapping {
@@ -2121,6 +2160,7 @@ impl BubblewrapBackend {
             wrapper: Self::wrapper_with(spec, bindings),
             masks: bindings.masks.clone(),
             executables: host_binary_descriptors(spec, bindings),
+            looked_at: bindings.looked_at.clone(),
             shared: bindings.shared.clone(),
             covers: bindings
                 .masks
@@ -2406,6 +2446,7 @@ impl SandboxBackend for BubblewrapBackend {
             shared: None,
             tools: None,
             reader: None,
+            looked_at: None,
             workspace_root: PathBuf::from("/nonexistent"),
             layout,
             python_runtime: None,
@@ -2775,6 +2816,7 @@ mod tests {
             shared: None,
             tools: None,
             reader: None,
+            looked_at: None,
             workspace_root: PathBuf::from("/nonexistent"),
             layout,
             python_runtime: None,
@@ -2841,6 +2883,7 @@ mod tests {
             shared: None,
             tools: None,
             reader: None,
+            looked_at: None,
             workspace_root: PathBuf::from("/host/projects/secret-name"),
             layout: SystemLayout::discover_under(Path::new("/nonexistent-root")),
             python_runtime: None,
@@ -2851,6 +2894,75 @@ mod tests {
             landlock: None,
             toolchain: None,
             files: None,
+        }
+    }
+
+    // A recording held open is bound from its handle alone, read-only, once, at the one place
+    // the process that reads files finds one, and for that process and no other.
+    #[test]
+    fn a_recording_held_open_is_its_readers_alone_read_only_and_at_its_place() {
+        use crate::sandbox::reader;
+        use oath_core::sandbox::SandboxMount;
+        let held = || {
+            let folder = tempfile::tempdir().unwrap();
+            let path = folder.path().join("call.wav");
+            std::fs::write(&path, b"RIFF").unwrap();
+            crate::to_read::HeldOpen::new(std::fs::File::open(path).unwrap()).unwrap()
+        };
+        let mount = |target: &str, source, access| SandboxMount {
+            target: target.to_owned(),
+            source,
+            host_path: None,
+            access,
+        };
+        let place = reader::file_target();
+        let recording = |access| mount(&place, MountSource::LookedAt, access);
+        let binary = || {
+            mount(
+                reader::TARGET,
+                MountSource::HostBinary,
+                MountAccess::ReadOnly,
+            )
+        };
+        let read_only = || recording(MountAccess::ReadOnly);
+        let options = |mounts: Vec<SandboxMount>, is_held: bool| {
+            let mut bindings = bindings();
+            bindings.reader = Some(super::super::executable::HostExecutable::at("/host/oath"));
+            bindings.looked_at = is_held.then(held);
+            let mut spec = derive_spec(WorkspaceAccess::ReadOnly, false, &bindings.layout);
+            spec.mounts.extend(mounts);
+            BubblewrapBackend::options(&spec, &bindings)
+        };
+        let options_of_it = options(vec![read_only(), binary()], true).unwrap();
+        let bound = ["--ro-bind-fd", LOOKED_AT_FD, place.as_str()].map(OsString::from);
+        assert!(
+            options_of_it.windows(3).any(|run| run == bound),
+            "{options_of_it:?}"
+        );
+        for (mounts, is_held, why) in [
+            (vec![read_only()], true, "no reader's"),
+            (vec![read_only(), binary()], false, "none held"),
+            (vec![binary()], true, "held, and not named"),
+            (
+                vec![recording(MountAccess::ReadWrite), binary()],
+                true,
+                "writable",
+            ),
+            (vec![read_only(), read_only(), binary()], true, "twice"),
+            (
+                vec![
+                    mount(
+                        "/home/agent/x",
+                        MountSource::LookedAt,
+                        MountAccess::ReadOnly,
+                    ),
+                    binary(),
+                ],
+                true,
+                "elsewhere",
+            ),
+        ] {
+            assert!(options(mounts, is_held).is_err(), "{why}");
         }
     }
 
@@ -2905,6 +3017,7 @@ mod tests {
                 shared: None,
                 tools: None,
                 reader: None,
+                looked_at: None,
                 reserved,
                 toolchain: Some(super::super::toolchain::ToolchainBinding {
                     folders: [(TARGET.to_owned(), folder.clone())].into(),
@@ -3000,6 +3113,7 @@ mod tests {
             shared: None,
             tools: None,
             reader: None,
+            looked_at: None,
             workspace_root: root.path().to_path_buf(),
             layout: SystemLayout::discover_under(Path::new("/nonexistent-root")),
             python_runtime: None,
@@ -3033,6 +3147,7 @@ mod tests {
             shared: None,
             tools: None,
             reader: None,
+            looked_at: None,
             workspace_root: root.to_path_buf(),
             layout: SystemLayout::discover_under(Path::new("/nonexistent-root")),
             python_runtime: None,
@@ -3121,6 +3236,7 @@ mod tests {
             shared: None,
             tools: None,
             reader: None,
+            looked_at: None,
             workspace_root: root.to_path_buf(),
             layout: SystemLayout::discover_under(Path::new("/nonexistent-root")),
             python_runtime: None,
@@ -3205,6 +3321,7 @@ mod tests {
             shared: None,
             tools: None,
             reader: None,
+            looked_at: None,
             workspace_root: root.path().to_path_buf(),
             layout: SystemLayout::discover_under(Path::new("/nonexistent-root")),
             python_runtime: None,
@@ -3301,6 +3418,7 @@ mod tests {
             shared: None,
             tools: None,
             reader: None,
+            looked_at: None,
             workspace_root: root.path().to_path_buf(),
             layout: SystemLayout::discover_under(Path::new("/nonexistent-root")),
             python_runtime: None,
@@ -3412,6 +3530,7 @@ mod tests {
             shared: None,
             tools: None,
             reader: None,
+            looked_at: None,
             workspace_root: root.path().to_path_buf(),
             masks: Some(crate::sandbox::MaskFiles::write(&launch, None).unwrap()),
             ..bindings()
@@ -3463,6 +3582,7 @@ mod tests {
             shared: None,
             tools: None,
             reader: None,
+            looked_at: None,
             masks: None,
             ..bindings.clone()
         };
@@ -3542,6 +3662,7 @@ mod tests {
             shared: None,
             tools: None,
             reader: None,
+            looked_at: None,
             landlock: Some(landlock_step()),
             toolchain: None,
             ..bindings()
@@ -3568,6 +3689,7 @@ mod tests {
             shared: None,
             tools: None,
             reader: None,
+            looked_at: None,
             landlock: Some(landlock_step()),
             toolchain: None,
             ..gateway_bindings(true)
@@ -3667,6 +3789,7 @@ mod tests {
             shared: None,
             tools: None,
             reader: None,
+            looked_at: None,
             landlock: Some(step),
             toolchain: None,
             ..bindings()
@@ -3704,6 +3827,7 @@ mod tests {
             shared: None,
             tools: None,
             reader: None,
+            looked_at: None,
             landlock: Some(landlock_step()),
             toolchain: None,
             ..bindings()
@@ -3798,6 +3922,7 @@ mod tests {
             shared: None,
             tools: None,
             reader: None,
+            looked_at: None,
             workspace_root: root.path().to_path_buf(),
             masks: Some(crate::sandbox::MaskFiles::write(&launch, None).unwrap()),
             landlock: None,
@@ -3917,6 +4042,7 @@ mod tests {
             shared: None,
             tools: None,
             reader: None,
+            looked_at: None,
             masks: None,
             landlock: None,
             toolchain: None,
@@ -4117,6 +4243,7 @@ mod tests {
             shared: None,
             tools: None,
             reader: None,
+            looked_at: None,
             layout: gateway_layout(),
             egress: egress.then(|| crate::sandbox::EgressBinding {
                 socket: PathBuf::from("/run/user/1000/oath/egress/1-2/p.sock"),
@@ -4803,6 +4930,7 @@ mod tests {
             wrapper: BubblewrapBackend::wrapper(&spec),
             masks: None,
             executables: Vec::new(),
+            looked_at: None,
             #[cfg(target_os = "linux")]
             syscall_filter: super::super::syscall_filter::program(super::super::SYSCALL_FILTER)
                 .unwrap(),

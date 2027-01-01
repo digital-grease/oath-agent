@@ -2254,7 +2254,7 @@ fn main() -> ExitCode {
     }
     if let Command::Look { file } = &cli.command {
         let (mut asked, mut answer) = (std::io::stdin().lock(), std::io::stdout().lock());
-        return match oath_look::run(&mut asked, || std::fs::read(file), &mut answer) {
+        return match oath_look::run(&mut asked, file, &mut answer) {
             Ok(()) => ExitCode::SUCCESS,
             Err(why) => {
                 eprintln!("oath: the file could not be read: {why}");

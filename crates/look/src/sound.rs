@@ -1,17 +1,20 @@
 //! Recordings: how long one is, and a part of it as sound any model that hears takes:
-//! one voice, so many samples a second, with nothing of how it was kept.
+//! one voice, so many samples a second, with nothing of how it was kept. Each is read where
+//! it is, since one may be gigabytes.
 
-use std::io::Cursor;
+use std::path::Path;
+use std::time::{Duration, Instant};
 
-use oath_core::look::{Asked, Form, Found, Given, Kind, Refused, What};
+use oath_core::look::{Asked, Form, Found, Given, Kind, RECORDING_WITHIN, Refused, What};
 use symphonia::core::codecs::audio::AudioDecoderOptions;
 use symphonia::core::errors::Error;
 use symphonia::core::formats::probe::Hint;
-use symphonia::core::formats::{FormatReader, Track, TrackType};
+use symphonia::core::formats::{FormatReader, SeekMode, SeekTo, Track, TrackType};
 use symphonia::core::io::MediaSourceStream;
+use symphonia::core::units::Time;
 
 use crate::Taken;
-use crate::programs;
+use crate::programs::{self, Cut, Recording};
 
 /// The most sound given at once, in thousandths of a second.
 ///
@@ -43,10 +46,18 @@ pub(crate) fn is_a_recording(bytes: &[u8]) -> bool {
         || framed
 }
 
-/// Read a recording.
-pub(crate) fn read(bytes: Vec<u8>, asked: &Asked) -> Taken {
-    let format = format_of(&bytes, &asked.name);
-    let opened = open(&bytes, &asked.name);
+/// Read the recording at `file`, which begins with `head`.
+pub(crate) fn read(file: &Path, head: &[u8], asked: &Asked) -> Taken {
+    let format = format_of(head, &asked.name);
+    let recording = Recording {
+        file,
+        format: &format.clone(),
+        deadline: Instant::now()
+            + asked.within.map_or(RECORDING_WITHIN, |within| {
+                Duration::from_millis(within).min(RECORDING_WITHIN)
+            }),
+    };
+    let opened = open(file, &asked.name);
     let video = match &opened {
         Some(opened) => opened.first_track(TrackType::Video).is_some(),
         None => !matches!(
@@ -57,7 +68,7 @@ pub(crate) fn read(bytes: Vec<u8>, asked: &Asked) -> Taken {
     let millis = opened
         .as_ref()
         .and_then(|opened| opened.tracks().iter().filter_map(length).max())
-        .or_else(|| programs::length(&bytes, &format));
+        .or_else(|| recording.length());
     if opened.is_none() && millis.is_none() {
         return Err(if programs::hears() {
             Refused::Damaged {
@@ -102,11 +113,14 @@ pub(crate) fn read(bytes: Vec<u8>, asked: &Asked) -> Taken {
                 until = from + LONGEST;
                 found.lost.push(format!("the sound after {}", clock(until)));
             }
-            let heard = opened.and_then(|opened| decode(opened, from, until, rate));
+            let heard = opened.and_then(|opened| {
+                let again = || open(file, &asked.name);
+                decode(opened, again, from, until, rate)
+            });
             let wav = match heard {
                 Some(samples) => wave(&samples, rate),
                 // A codec the reader does not know.
-                None => programs::sound(&bytes, &found.format, from, until, rate)?,
+                None => recording.sound(from, until, rate)?,
             };
             found.given.push(Given {
                 what: What::Sound {
@@ -118,10 +132,31 @@ pub(crate) fn read(bytes: Vec<u8>, asked: &Asked) -> Taken {
             });
             parts.push(wav);
         }
+        Form::Clip {
+            side,
+            frames,
+            bytes,
+        } if video => {
+            let until = until.min(millis.unwrap_or(until));
+            let cut = recording.clip((from, until), side, frames, bytes)?;
+            let until = cut.until;
+            give(&mut found, &mut parts, What::Clip { from, until }, cut);
+        }
+        Form::Voice | Form::Clip { .. } => {
+            let cut = recording.voice(from, until.min(millis.unwrap_or(until)))?;
+            let until = cut.until;
+            give(&mut found, &mut parts, What::Sound { from, until }, cut);
+        }
         Form::Pictures { side } if video => {
             let until = until.min(millis.unwrap_or(until));
-            let frames = programs::frames(&bytes, &found.format, from, until, show.most, side)?;
-            for (number, (at, frame)) in (1..).zip(frames) {
+            let frames = recording.frames(from, until, show.most, side)?;
+            if let Some(until) = frames.until {
+                found.lost.push(format!(
+                    "the frames after {}, which took too long to find: ask for a shorter part",
+                    clock(until)
+                ));
+            }
+            for (number, (at, frame)) in (1..).zip(frames.found) {
                 found.given.push(Given {
                     what: What::Page {
                         number,
@@ -136,6 +171,16 @@ pub(crate) fn read(bytes: Vec<u8>, asked: &Asked) -> Taken {
         _ => {}
     }
     Ok((found, parts))
+}
+
+/// Give `cut`, which is `what` of it.
+fn give(found: &mut Found, parts: &mut Vec<Vec<u8>>, what: What, cut: Cut) {
+    found.given.push(Given {
+        what,
+        media_type: cut.media_type.to_owned(),
+        bytes: cut.bytes.len() as u64,
+    });
+    parts.push(cut.bytes);
 }
 
 /// `millis` as a person reads a clock.
@@ -183,8 +228,9 @@ fn format_of(bytes: &[u8], name: &str) -> String {
     known.to_owned()
 }
 
-fn open(bytes: &[u8], name: &str) -> Option<Box<dyn FormatReader>> {
-    let source = MediaSourceStream::new(Box::new(Cursor::new(bytes.to_vec())), Default::default());
+fn open(file: &Path, name: &str) -> Option<Box<dyn FormatReader>> {
+    let file = std::fs::File::open(file).ok()?;
+    let source = MediaSourceStream::new(Box::new(file), Default::default());
     let mut hint = Hint::new();
     if let Some((_, ending)) = name.rsplit_once('.') {
         hint.with_extension(ending);
@@ -206,10 +252,39 @@ fn millis(seconds: f64) -> Option<u64> {
 }
 
 /// The sound `opened` holds from `from` until `until`, as one voice of `rate` samples a
-/// second; nothing where its codec is not known.
-fn decode(mut opened: Box<dyn FormatReader>, from: u64, until: u64, rate: u32) -> Option<Vec<i16>> {
+/// second, sought and not read from its beginning; nothing where its codec is not known.
+/// It is opened `again` where it could not be sought in.
+fn decode(
+    mut opened: Box<dyn FormatReader>,
+    again: impl FnOnce() -> Option<Box<dyn FormatReader>>,
+    from: u64,
+    until: u64,
+    rate: u32,
+) -> Option<Vec<i16>> {
+    /// How long before what is wanted it is read from: what is heard then is made of what
+    /// went before it.
+    const BEFORE: u64 = 1_000;
     let track = opened.default_track(TrackType::Audio)?;
     let (id, base) = (track.id, track.time_base?);
+    let begins = from.saturating_sub(BEFORE);
+    if begins > 0 {
+        let sought = Time::try_from_secs_f64(begins as f64 / 1_000.0).is_some_and(|time| {
+            let to = SeekTo::Time {
+                time,
+                track_id: Some(id),
+            };
+            // No later than asked: what it says it found is the truth of it.
+            opened.seek(SeekMode::Accurate, to).is_ok_and(|found| {
+                base.calc_time(found.actual_ts)
+                    .and_then(|at| millis(at.as_secs_f64()))
+                    .is_some_and(|at| at <= from)
+            })
+        });
+        if !sought {
+            opened = again()?;
+        }
+    }
+    let track = opened.default_track(TrackType::Audio)?;
     let mut decoder = symphonia::default::get_codecs()
         .make_audio_decoder(
             track.codec_params.as_ref()?.audio()?,
@@ -336,6 +411,10 @@ mod tests {
         }
     }
 
+    fn heard(bytes: Vec<u8>, asked: &Asked) -> Taken {
+        crate::look(bytes, asked)
+    }
+
     fn loudness(wav: &[u8]) -> f64 {
         let samples: Vec<f64> = wav[44..]
             .as_chunks::<2>()
@@ -352,15 +431,15 @@ mod tests {
     fn a_part_of_a_recording_is_that_part_of_it() {
         let form = Form::Sound { rate: 16_000 };
         let (found, parts) =
-            read(tone(48_000, 440.0), &asked(form, Some(250), Some(1_250))).unwrap();
+            heard(tone(48_000, 440.0), &asked(form, Some(250), Some(1_250))).unwrap();
         assert_eq!((found.kind, found.millis), (Kind::Sound, Some(1_500)));
         assert_eq!(parts[0].len(), 44 + 16_000 * 2);
         assert!((loudness(&parts[0]) - 14_142.0).abs() < 300.0);
 
-        let (_, high) = read(tone(48_000, 11_000.0), &asked(form, None, None)).unwrap();
+        let (_, high) = heard(tone(48_000, 11_000.0), &asked(form, None, None)).unwrap();
         assert!(loudness(&high[0]) < 300.0, "{}", loudness(&high[0]));
 
-        let refused = read(tone(8_000, 440.0), &asked(form, Some(2_000), None)).unwrap_err();
+        let refused = heard(tone(8_000, 440.0), &asked(form, Some(2_000), None)).unwrap_err();
         assert_eq!(refused.to_string(), "is 0:01 long");
         assert_eq!(clock(3_725_000), "1:02:05");
     }

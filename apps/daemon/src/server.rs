@@ -2428,6 +2428,13 @@ impl Daemon {
                     Some(range) => Some(artifact_bytes(self.artifacts.as_ref(), &artifact, range)?),
                     None => None,
                 };
+                // One larger than is ever held, a recording its person gave, has no lines.
+                if params.line_range.is_some() && artifact.size > oath_core::look::MAX_FILE_BYTES {
+                    return Err(DaemonError::InvalidParams(format!(
+                        "artifact {} is {}, {} bytes, which holds no lines: ask for a byte_range",
+                        artifact.id, artifact.mime_type, artifact.size
+                    )));
+                }
                 // Content is fetched in the bounded slice the caller asked for,
                 // never handed over whole by default.
                 let lines = match params.line_range {

@@ -4,7 +4,9 @@
 //! whoever made the file. So the host reads none itself: it runs its own executable's
 //! hidden subcommand ([`oath_core::look::SUBCOMMAND`]) on a copy of the file, which it is
 //! shown read-only and nothing else of the person's: no folder of theirs, no network, no
-//! key, no session, and bounds on its memory, its processes and its time. What the
+//! key, no session, and bounds on its memory, its processes and its time. A recording or a
+//! video may be gigabytes, and is not copied: the file itself is bound there, read-only,
+//! from the handle the host holds ([`ToRead::Open`]). What the
 //! program says is read as it says it, no more of it than an answer may be, and held to
 //! the form an answer has before any of it is used. One that hangs, that fills its memory
 //! or that writes without end is ended, and the file is one that could not be read.
@@ -24,6 +26,8 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 use super::executable::HostExecutable;
 use super::landlock::Landlock;
+use crate::to_read::ToRead;
+
 use super::{
     HostBindings, SandboxBackend, SandboxedChild, SystemLayout, WORKSPACE_TARGET, WorkspaceAccess,
     derive_spec, with_landlock,
@@ -44,8 +48,19 @@ pub const MEMORY_BYTES: u64 = 3 << 30;
 /// read.
 pub const TIMEOUT: Duration = Duration::from_secs(150);
 
+/// How long one that reads a recording or a video may take.
+///
+/// **Provisional**: ten minutes of a camera's finest video, each frame of it read, and what
+/// it is read with ended before that ([`oath_core::look::RECORDING_WITHIN`]).
+pub const RECORDING_TIMEOUT: Duration =
+    oath_core::look::RECORDING_WITHIN.saturating_add(Duration::from_secs(60));
+
 /// How many run at once: each may hold [`MEMORY_BYTES`].
-const AT_ONCE: usize = 2;
+const AT_ONCE: usize = 3;
+
+/// How many of them read a recording or a video, which may take minutes, so that a document
+/// never waits for those.
+const RECORDINGS_AT_ONCE: usize = 2;
 
 /// What reads files for a host.
 #[derive(Debug, Clone)]
@@ -56,7 +71,9 @@ pub struct FileReader {
     /// Where each file is copied to be read: a folder of the host's own.
     room: PathBuf,
     turns: Arc<tokio::sync::Semaphore>,
+    recordings: Arc<tokio::sync::Semaphore>,
     timeout: Duration,
+    recording_timeout: Duration,
 }
 
 /// Why a file came to no answer.
@@ -82,7 +99,7 @@ pub trait ReadsFiles: Send + Sync + std::fmt::Debug {
     /// an answer.
     async fn read(
         &self,
-        file: Arc<[u8]>,
+        file: ToRead,
         asked: &Asked,
     ) -> Result<(Answer, Vec<Vec<u8>>), ReaderError>;
 }
@@ -91,7 +108,7 @@ pub trait ReadsFiles: Send + Sync + std::fmt::Debug {
 impl ReadsFiles for FileReader {
     async fn read(
         &self,
-        file: Arc<[u8]>,
+        file: ToRead,
         asked: &Asked,
     ) -> Result<(Answer, Vec<Vec<u8>>), ReaderError> {
         self.read_in_sandbox(file, asked).await
@@ -114,7 +131,9 @@ impl FileReader {
             landlock,
             room,
             turns: Arc::new(tokio::sync::Semaphore::new(AT_ONCE)),
+            recordings: Arc::new(tokio::sync::Semaphore::new(RECORDINGS_AT_ONCE)),
             timeout: TIMEOUT,
+            recording_timeout: RECORDING_TIMEOUT,
         }
     }
 
@@ -122,31 +141,57 @@ impl FileReader {
     #[must_use]
     pub const fn within(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
+        self.recording_timeout = timeout;
         self
     }
 
     async fn read_in_sandbox(
         &self,
-        file: Arc<[u8]>,
+        file: ToRead,
         asked: &Asked,
     ) -> Result<(Answer, Vec<Vec<u8>>), ReaderError> {
         let unavailable = |why: String| ReaderError::Unavailable(why);
+        let recorded = oath_core::look::is_a_recording(file.head(), &asked.name);
+        let _recording = match recorded {
+            true => Some(
+                self.recordings
+                    .acquire()
+                    .await
+                    .map_err(|error| unavailable(error.to_string()))?,
+            ),
+            false => None,
+        };
+        let timeout = if recorded {
+            // What it is read with is told to end before that.
+            let left = asked.within.map_or(RECORDING_TIMEOUT, |within| {
+                Duration::from_millis(within).saturating_add(Duration::from_secs(60))
+            });
+            self.recording_timeout.min(left)
+        } else {
+            self.timeout
+        };
         let _turn = self
             .turns
             .acquire()
             .await
             .map_err(|error| unavailable(error.to_string()))?;
         let room = self.room.clone();
-        let folder = tokio::task::spawn_blocking(move || copied(&room, &file))
+        let (bytes, held) = match file {
+            ToRead::Bytes(bytes) => (bytes, None),
+            // Nothing where the file itself will be.
+            ToRead::Open(held) => (Arc::default(), Some(held)),
+        };
+        let folder = tokio::task::spawn_blocking(move || copied(&room, &bytes))
             .await
             .map_err(|error| unavailable(error.to_string()))?
             .map_err(|error| unavailable(format!("it could not be copied: {error}")))?;
         let layout = SystemLayout::discover();
-        let spec = spec(&layout, &self.landlock);
+        let spec = spec(&layout, &self.landlock, held.is_some());
         let bindings = HostBindings {
             shared: None,
             tools: None,
             reader: Some(self.executable.clone()),
+            looked_at: held,
             workspace_root: folder.path().to_path_buf(),
             layout,
             python_runtime: None,
@@ -165,7 +210,7 @@ impl FileReader {
             .map_err(|refusal| unavailable(refusal.detail))?;
         let command = CommandLine {
             program: TARGET.to_owned(),
-            args: vec![SUBCOMMAND.to_owned(), format!("{WORKSPACE_TARGET}/{FILE}")],
+            args: vec![SUBCOMMAND.to_owned(), file_target()],
         };
         let spawned = self
             .backend
@@ -179,7 +224,7 @@ impl FileReader {
             .map_err(|error| unavailable(error.to_string()))?;
         let mut child = SandboxedChild::new(spawned, Arc::clone(&self.backend));
         let asked = serde_json::to_vec(asked).map_err(|error| unavailable(error.to_string()))?;
-        let said = tokio::time::timeout(self.timeout, answered(&mut child, &asked)).await;
+        let said = tokio::time::timeout(timeout, answered(&mut child, &asked)).await;
         // Ended whole, however it ended, before anything is made of what it said.
         self.backend.stop(&mut child).await;
         drop(folder);
@@ -193,7 +238,7 @@ impl FileReader {
             Err(_) => {
                 return Err(ReaderError::Unread(format!(
                     "reading it took longer than {} seconds",
-                    self.timeout.as_secs()
+                    timeout.as_secs()
                 )));
             }
             Ok(Err(why)) => return Err(ReaderError::Unread(why)),
@@ -212,6 +257,11 @@ impl FileReader {
 /// The name a file is read by, whatever its own is.
 const FILE: &str = "file";
 
+/// Where it is in its reader's sandbox.
+pub(crate) fn file_target() -> String {
+    format!("{WORKSPACE_TARGET}/{FILE}")
+}
+
 /// `file` alone in a folder of its own below `room`, both the host's user's.
 fn copied(room: &std::path::Path, file: &[u8]) -> std::io::Result<tempfile::TempDir> {
     use std::os::unix::fs::PermissionsExt as _;
@@ -224,9 +274,18 @@ fn copied(room: &std::path::Path, file: &[u8]) -> std::io::Result<tempfile::Temp
     Ok(folder)
 }
 
-/// What the program is confined to.
-fn spec(layout: &SystemLayout, landlock: &Landlock) -> SandboxSpec {
+/// What the program is confined to, the file bound in its place from a handle where it is
+/// `held` open.
+fn spec(layout: &SystemLayout, landlock: &Landlock, held: bool) -> SandboxSpec {
     let mut spec = derive_spec(WorkspaceAccess::ReadOnly, false, layout);
+    if held {
+        spec.mounts.push(SandboxMount {
+            target: file_target(),
+            source: MountSource::LookedAt,
+            host_path: None,
+            access: MountAccess::ReadOnly,
+        });
+    }
     spec.mounts.push(SandboxMount {
         target: TARGET.to_owned(),
         source: MountSource::HostBinary,

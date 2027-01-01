@@ -26,6 +26,7 @@ use serde::{Deserialize, Serialize};
 use super::{Authorization, CapabilityContext};
 use crate::broker::CapabilityBroker;
 use crate::error::{CapabilityError, CapabilityResult};
+use crate::to_read::{HeldOpen, ToRead};
 
 /// The most lines one read returns.
 ///
@@ -177,11 +178,11 @@ pub trait ArtifactCapability: Send + Sync + std::fmt::Debug {
     }
 }
 
-/// An artifact of the session, read whole, for `artifact.view` to show the model what it
-/// holds.
+/// An artifact of the session, read whole, or held open where it is a recording, for
+/// `artifact.view` to show the model what it holds.
 ///
 /// `Debug` is written by hand: it says how many bytes, never what they are.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct OpenedArtifact {
     /// What it is recorded as.
     pub media_type: String,
@@ -190,8 +191,10 @@ pub struct OpenedArtifact {
     /// Whether its person's yes lets a model be shown it wherever that model is,
     /// which what is made of it carries too.
     pub shown_by_yes: bool,
-    /// Its bytes.
-    pub bytes: Arc<[u8]>,
+    /// What it holds.
+    pub content: ToRead,
+    /// Its content hash, as a read reports one.
+    pub content_hash: String,
 }
 
 impl std::fmt::Debug for OpenedArtifact {
@@ -200,7 +203,7 @@ impl std::fmt::Debug for OpenedArtifact {
             .field("media_type", &self.media_type)
             .field("sensitivity", &self.sensitivity)
             .field("shown_by_yes", &self.shown_by_yes)
-            .field("bytes", &self.bytes.len())
+            .field("bytes", &self.content.size())
             .finish()
     }
 }
@@ -334,6 +337,29 @@ impl LocalArtifacts {
 }
 
 impl LocalArtifacts {
+    /// Whether an artifact of this session's may be read by its lines: one larger than is
+    /// ever held, a recording its person gave, holds none.
+    fn read_as_text(
+        &self,
+        authorization: &Authorization,
+        artifact_id: ArtifactId,
+    ) -> CapabilityResult<()> {
+        use oath_store::artifact::ArtifactCatalog as _;
+        authorization.require(&[read_capability()])?;
+        self.readable(authorization.context(), artifact_id)?;
+        let record = oath_store::artifact::SqliteArtifactCatalog::new(Arc::clone(&self.db))
+            .get(artifact_id)?;
+        match record.filter(|record| record.size > oath_core::look::MAX_FILE_BYTES) {
+            Some(record) => Err(CapabilityError::UnsupportedOperation {
+                detail: format!(
+                    "artifact {artifact_id} is {}, {} bytes: look at it with artifact.view",
+                    record.mime_type, record.size
+                ),
+            }),
+            None => Ok(()),
+        }
+    }
+
     /// The record of an artifact to be shown, of this session's and still held.
     fn recorded(
         &self,
@@ -411,8 +437,15 @@ impl ArtifactCapability for LocalArtifacts {
         artifact_id: ArtifactId,
         route_on_host: bool,
     ) -> CapabilityResult<OpenedArtifact> {
-        let most = crate::capability::filesystem::MAX_LOOKED_AT_BYTES;
         let record = self.recorded(authorization, artifact_id)?;
+        let recorded = ["audio/", "video/"]
+            .iter()
+            .any(|kind| record.mime_type.starts_with(kind));
+        let most = if recorded {
+            oath_core::look::MAX_RECORDING_BYTES
+        } else {
+            crate::capability::filesystem::MAX_LOOKED_AT_BYTES
+        };
         let refused = |why: String| CapabilityError::UnsupportedOperation {
             detail: format!("artifact {artifact_id} {why}"),
         };
@@ -425,11 +458,22 @@ impl ArtifactCapability for LocalArtifacts {
         if record.stays_on_host() && !route_on_host {
             return Err(refused(sensitive_off_host(record.sensitivity)));
         }
+        let held = match recorded {
+            true => self.artifacts.held_open(artifact_id)?,
+            false => None,
+        };
+        let content = match held {
+            Some(file) => HeldOpen::new(file)
+                .map(ToRead::Open)
+                .map_err(|error| refused(format!("could not be read: {error}")))?,
+            None => self.artifacts.get(artifact_id)?.into(),
+        };
         Ok(OpenedArtifact {
             media_type: record.mime_type,
             sensitivity: record.sensitivity,
             shown_by_yes: record.shown_by_yes,
-            bytes: Arc::from(self.artifacts.get(artifact_id)?),
+            content,
+            content_hash: record.digest.to_string(),
         })
     }
 
@@ -481,8 +525,7 @@ impl ArtifactCapability for LocalArtifacts {
         authorization: Authorization,
         request: &ArtifactReadRequest,
     ) -> CapabilityResult<Vec<ArtifactLine>> {
-        authorization.require(&[read_capability()])?;
-        self.readable(authorization.context(), request.artifact_id)?;
+        self.read_as_text(&authorization, request.artifact_id)?;
         let first = request.first_line.unwrap_or(1).max(1);
         let last = request.last_line.unwrap_or(first + MAX_ARTIFACT_LINES - 1);
         if last < first {
@@ -506,8 +549,7 @@ impl ArtifactCapability for LocalArtifacts {
         authorization: Authorization,
         request: &ArtifactSearchRequest,
     ) -> CapabilityResult<Vec<ArtifactLine>> {
-        authorization.require(&[read_capability()])?;
-        self.readable(authorization.context(), request.artifact_id)?;
+        self.read_as_text(&authorization, request.artifact_id)?;
         if request.query.is_empty() {
             return Err(CapabilityError::InvalidArguments {
                 detail: "the query is empty".to_owned(),

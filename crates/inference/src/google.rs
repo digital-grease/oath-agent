@@ -127,11 +127,15 @@ const PAGE_TOKENS: u64 = 560;
 const SOUND_TOKENS: u64 = 32;
 const FRAME_TOKENS: u64 = 258;
 
-/// The most bytes of files a call carries.
+/// The most bytes of pictures, sound and moving pictures a call carries.
 ///
-/// **Provisional**: 20 MB a request by three of Google's pages and 100 by a fourth; the
+/// **Provisional**: 20 MB a request by Google's page on sound and 100 by two others; the
 /// smaller, once written as text, with room for the rest.
 const FILE_BYTES: u64 = 13 * 1024 * 1024;
+
+/// The most bytes of files a call carries, documents among them: 50 MB for those by all of its
+/// pages, once written as text, with room for the rest.
+const DOCUMENT_BYTES: u64 = 34 * 1024 * 1024;
 
 /// As [`IMAGE_TOKENS`], for one looked at closely.
 const CLOSELY_TOKENS: u64 = 2_240;
@@ -1746,6 +1750,18 @@ fn to_count(model: &str, body: &Value) -> Value {
     json!({ "generateContentRequest": asked })
 }
 
+impl GoogleAdapter {
+    /// The most bytes of documents a call carries: Google Cloud's pages name no more for
+    /// those than for anything else.
+    fn document_bytes(&self) -> u64 {
+        if crate::places::cloud(&self.deployment.endpoint).is_some() {
+            FILE_BYTES
+        } else {
+            DOCUMENT_BYTES
+        }
+    }
+}
+
 #[async_trait]
 impl ProviderAdapter for GoogleAdapter {
     fn name(&self) -> &str {
@@ -1757,6 +1773,10 @@ impl ProviderAdapter for GoogleAdapter {
     }
 
     fn attached_bytes(&self) -> u64 {
+        self.document_bytes()
+    }
+
+    fn attached_beside_documents(&self) -> u64 {
         FILE_BYTES
     }
 
@@ -1773,19 +1793,20 @@ impl ProviderAdapter for GoogleAdapter {
     }
 
     fn files_taken(&self) -> crate::files::FilesTaken {
-        let most = |kinds, tokens| crate::files::Most {
+        let most = |kinds, tokens, bytes| crate::files::Most {
             kinds,
             tokens,
-            bytes: FILE_BYTES,
+            bytes,
             pages: 1_000,
             // What it hears in a prompt is hours; what fits a request is less.
             millis: 9 * 60 * 60 * 1_000,
         };
         let taken = crate::files::FilesTaken {
-            pdf: Some(most(crate::files::PDF, PAGE_TOKENS)),
-            office: Some(most(OFFICE, PAGE_TOKENS)),
-            sound: Some(most(SOUNDS, SOUND_TOKENS)),
-            video: Some(most(VIDEOS, FRAME_TOKENS + SOUND_TOKENS)),
+            pdf: Some(most(crate::files::PDF, PAGE_TOKENS, self.document_bytes())),
+            office: Some(most(OFFICE, PAGE_TOKENS, self.document_bytes())),
+            sound: Some(most(SOUNDS, SOUND_TOKENS, FILE_BYTES)),
+            video: Some(most(VIDEOS, FRAME_TOKENS + SOUND_TOKENS, FILE_BYTES)),
+            heard_in_all: None,
             parts: true,
             cites: false,
         };

@@ -207,6 +207,12 @@ pub struct Line {
     pub said: String,
 }
 
+/// The time `clock` says, `4:30` or `1:02:05`, in thousandths of a second.
+#[must_use]
+pub fn at(clock: &str) -> Option<u64> {
+    read_clock(clock.trim())
+}
+
 impl Line {
     /// The lines `answer` holds. One that begins with no time goes on with the one before
     /// it, or is said at the beginning.

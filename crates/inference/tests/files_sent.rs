@@ -172,6 +172,7 @@ fn whole(essence: &str, name: &str) -> Whole {
         millis: None,
         part: Part::default(),
         begins: None,
+        begins_at: None,
     }
 }
 

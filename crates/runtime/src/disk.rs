@@ -106,12 +106,28 @@ impl DiskFloor {
     /// Returns why work stops: the disk below the floor, or its free space
     /// unreadable.
     pub fn check(&self, store: &Path) -> Result<(), String> {
+        self.check_beside(store, 0)
+    }
+
+    /// As [`Self::check`], with `more` bytes written there first.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::check`].
+    pub fn check_beside(&self, store: &Path, more: u64) -> Result<(), String> {
+        let least = self.bytes.saturating_add(more);
         let dir = store
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
         match self.free.available(dir) {
-            Ok(free) if free >= self.bytes => Ok(()),
+            Ok(free) if free >= least => Ok(()),
+            Ok(free) if more > 0 => Err(format!(
+                "the disk holding the store has {free} byte(s) free at {}, and a copy of it \
+                 would leave less than the {} the host keeps to record why work stops",
+                dir.display(),
+                self.bytes
+            )),
             Ok(free) => Err(format!(
                 "the disk holding the store is nearly full: {free} byte(s) free at {}, below \
                  the {} the host keeps to record why work stops; free some space and ask again",

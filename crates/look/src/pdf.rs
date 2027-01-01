@@ -133,7 +133,7 @@ pub(crate) fn read(bytes: Vec<u8>, asked: &Asked) -> Taken {
                 });
                 parts.push(bytes);
             }
-            Form::Words | Form::Sound { .. } => {}
+            Form::Words | Form::Sound { .. } | Form::Voice | Form::Clip { .. } => {}
         }
     }
     Ok((found, parts))

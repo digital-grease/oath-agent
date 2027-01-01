@@ -179,6 +179,7 @@ pub async fn run(
         shared: None,
         tools: None,
         reader: None,
+        looked_at: None,
         workspace_root: request.folder.to_path_buf(),
         layout,
         python_runtime: None,

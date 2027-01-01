@@ -254,6 +254,7 @@ mod tests {
             shared: None,
             tools: None,
             reader: None,
+            looked_at: None,
             workspace_root: PathBuf::from("/nonexistent"),
             layout,
             python_runtime: None,

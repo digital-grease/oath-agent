@@ -42,6 +42,9 @@ pub(crate) struct Looked {
     pub(crate) kind: Kind,
     /// Its words, an artifact, where any were read.
     pub(crate) words: Option<ArtifactId>,
+    /// When in a recording what was cut out of it for its model begins, where anything was:
+    /// what its model says of when in that is so much later in the file.
+    begins_at: Option<u64>,
     parts: Arc<OnceLock<Vec<Part>>>,
 }
 
@@ -66,8 +69,31 @@ impl Looked {
             path,
             kind,
             words,
+            begins_at: None,
             parts: Arc::new(OnceLock::new()),
         }
+    }
+
+    /// It, whose model was given what was cut out of it, from `begins_at`.
+    pub(crate) fn cut_from(mut self, begins_at: Option<u64>) -> Self {
+        self.begins_at = begins_at;
+        self
+    }
+
+    /// What it may be called in a mark, and how much later than the mark says a time there is:
+    /// by what its cut part is called too.
+    fn called_when(&self) -> impl Iterator<Item = (Cow<'_, str>, u64)> {
+        let cut = self.begins_at.map(|at| {
+            let clock = crate::files::clock(at);
+            [self.path.as_deref(), Some(&*self.name)]
+                .into_iter()
+                .flatten()
+                .map(move |name| (Cow::Owned(from(name, &clock)), at))
+                .collect::<Vec<_>>()
+        });
+        self.called()
+            .map(|called| (called, 0))
+            .chain(cut.into_iter().flatten())
     }
 
     /// What it may be called in a mark: its path, its name, and the name of the PDF its
@@ -121,7 +147,10 @@ pub(crate) fn looked_at_by_any(events: &[oath_core::event::EventEnvelope]) -> Ve
 
 /// What a look asks of its model, where `name` has words: to say where in it each thing it
 /// takes stands.
-pub(crate) fn asked(name: &str, kind: Kind) -> Option<String> {
+///
+/// With its words there, where it has any (`worded`): of a recording its model heard for itself
+/// there may be none to look for them in.
+pub(crate) fn asked(name: &str, kind: Kind, worded: bool) -> Option<String> {
     let place = match kind {
         Kind::Pdf | Kind::Writing => "p. 5",
         Kind::Slides => "slide 5",
@@ -129,10 +158,20 @@ pub(crate) fn asked(name: &str, kind: Kind) -> Option<String> {
         Kind::Sound | Kind::Video => "4:30",
         Kind::Picture => return None,
     };
+    let words = if worded {
+        ": \"a few of its words there, as they stand\""
+    } else {
+        ""
+    };
     Some(format!(
         "\nIn an answer that takes something from it, say where after each thing taken: \
-         [[{name} {place}: \"a few of its words there, as they stand\"]]."
+         [[{name} {place}{words}]]."
     ))
+}
+
+/// What the part cut out of the recording `name` is called, which begins when `clock` says.
+pub(crate) fn from(name: &str, clock: &str) -> String {
+    format!("{name} from {clock}")
 }
 
 /// `words` in the parts its marks set apart, each with where it is.
@@ -316,21 +355,29 @@ impl Cites<'_> {
         if head.starts_with("https://") || head.starts_with("http://") {
             return self.page_at(head, words);
         }
-        let (looked, rest) = self
+        let (looked, rest, later) = self
             .looked
             .iter()
             .rev()
-            .flat_map(|looked| looked.called().map(move |called| (looked, called)))
-            .filter_map(|(looked, called)| {
+            .flat_map(|looked| {
+                let names = looked.called_when();
+                names.map(move |(called, later)| (looked, called, later))
+            })
+            .filter_map(|(looked, called, later)| {
                 let begins = head.get(..called.len())?;
                 let rest = &head[called.len()..];
                 (begins.eq_ignore_ascii_case(&called)
                     && !rest.starts_with(|c: char| c.is_alphanumeric() || c == '.' || c == '/'))
-                .then_some((looked, rest, called.len()))
+                .then_some((looked, rest, later, called.len()))
             })
-            .max_by_key(|(_, _, length)| *length)
-            .map(|(looked, rest, _)| (looked, rest))?;
-        let said = place_of(looked.kind, rest);
+            .max_by_key(|(.., length)| *length)
+            .map(|(looked, rest, later, _)| (looked, rest, later))?;
+        let said = place_of(looked.kind, rest).map(|place| match place {
+            Place::Time { millis } => Place::Time {
+                millis: millis.saturating_add(later),
+            },
+            place => place,
+        });
         let (place, standing) = self.found(looked, said, words);
         Some(Citation {
             name: looked.name.clone(),
@@ -646,6 +693,40 @@ mod tests {
             assert!(cited[0].address.is_some());
             let (untouched, none) = cite(&[], &format!("It is out {mark}."));
             assert_eq!((untouched, none.len()), (format!("It is out {mark}."), 0));
+        }
+    }
+
+    // What a model says of when in a part cut out of a recording is when in the file, by the
+    // name the part was given; by the file's own name it is the file's already. Two parts of
+    // one file are told apart, and what is said there is looked for where it is.
+    #[test]
+    fn a_time_in_a_part_cut_out_of_a_recording_is_the_files() {
+        let part = |at: u64| looked("talk.mp4", Kind::Video).cut_from(Some(at));
+        let parts = [part(125_000), part(3_000_000)];
+        let words = "[3:30] Speaker 1: The door opens.\n[50:10] It shuts.\n";
+        for (mark, shown, standing) in [
+            (
+                "[[talk.mp4 from 2:05 1:20: \"the door opens\"]]",
+                "[talk.mp4 3:30]",
+                CitationStanding::Found,
+            ),
+            (
+                "[[docs/talk.mp4 from 50:00 at 0:10: \"it shuts\"]]",
+                "[talk.mp4 50:10]",
+                CitationStanding::Found,
+            ),
+            (
+                "[[talk.mp4 3:30: \"the door opens\"]]",
+                "[talk.mp4 3:30]",
+                CitationStanding::Found,
+            ),
+        ] {
+            let (text, cited) = settled(&parts, words, mark);
+            assert_eq!(
+                (text.as_str(), cited[0].standing),
+                (shown, standing),
+                "{mark}"
+            );
         }
     }
 

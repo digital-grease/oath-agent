@@ -161,6 +161,10 @@ pub enum MountSource {
     /// its pages give, and what its agent gives them. One browser's alone, and gone with it.
     /// Symbolic: where the folder is on the host is not recorded.
     BrowserFiles,
+    /// A recording or a video that is looked at, held open by the host, always read-only
+    /// at the one place its reader finds a file, and in that reader's sandbox alone.
+    /// Symbolic: where the file is on the host is not recorded.
+    LookedAt,
     /// The Unix socket of the host's server of tools for one task given to an
     /// agent program, always read-only at `/run/oath/tools.sock` and in that
     /// program's sandbox alone. Symbolic, like the gateway's.

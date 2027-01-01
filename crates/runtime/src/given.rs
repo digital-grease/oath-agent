@@ -12,13 +12,14 @@
 
 use std::collections::HashMap;
 use std::io::Read as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
 use oath_core::event::GivenFile;
 use oath_core::ids::{ArtifactId, SessionId};
-use oath_core::look::{Answer, Asked, MAX_FILE_BYTES, Refused, What, sniffed};
+use oath_core::look::{Answer, Asked, MAX_RECORDING_BYTES, Refused, What, sniffed};
 use oath_execution::secret_paths::SecretRules;
+use oath_execution::to_read::ToRead;
 use oath_store::artifact::{ArtifactStore, PutRequest};
 
 use crate::error::{RuntimeError, RuntimeResult};
@@ -310,9 +311,9 @@ impl Held {
 /// Open without waiting: `O_NONBLOCK`, as Linux writes it on every machine this runs on.
 const NONBLOCK: i32 = 0o4000;
 
-/// The file at `path`, as whoever runs this host reads it: a regular file, within what is
-/// read of one.
-fn read(path: &std::path::Path) -> Result<Vec<u8>, String> {
+/// The file at `path`, called `name`, as whoever runs this host reads it: a regular file,
+/// within what is read of one of its kind.
+fn read(path: &Path, name: &str) -> Result<ToRead, String> {
     use std::os::unix::fs::OpenOptionsExt as _;
     if !path.is_absolute() {
         return Err("is not named by an absolute path".to_owned());
@@ -329,23 +330,7 @@ fn read(path: &std::path::Path) -> Result<Vec<u8>, String> {
     if !about.is_file() {
         return Err("is not a file".to_owned());
     }
-    let too_large = || {
-        format!(
-            "is larger than the {} MiB read of one",
-            MAX_FILE_BYTES / (1024 * 1024)
-        )
-    };
-    if about.len() > MAX_FILE_BYTES {
-        return Err(too_large());
-    }
-    let mut bytes = Vec::new();
-    file.take(MAX_FILE_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|error| format!("could not be read: {error}"))?;
-    if bytes.len() as u64 > MAX_FILE_BYTES {
-        return Err(too_large());
-    }
-    Ok(bytes)
+    ToRead::of(file, name).map_err(|error| error.to_string())
 }
 
 /// What a file was found to be.
@@ -353,25 +338,26 @@ struct Opened {
     /// Whether it had a password, and is without one here.
     was_locked: bool,
     /// It, without its password where it had one.
-    bytes: Vec<u8>,
+    content: ToRead,
     media_type: String,
     described: String,
     /// Its words, where any were read.
     words: Option<String>,
 }
 
-/// `bytes`, a file called `name`, opened with `password` where it has one.
+/// `content`, a file called `name`, opened with `password` where it has one.
 async fn open(
     files: Option<&crate::files::Files>,
-    bytes: Vec<u8>,
+    content: ToRead,
     name: &str,
     password: Option<String>,
 ) -> Result<Result<Opened, Given>, String> {
-    let essence = sniffed(&bytes, name).map(|(_, essence)| essence);
+    let essence = sniffed(content.head(), name).map(|(_, essence)| essence);
     if essence.is_none()
+        && let ToRead::Bytes(bytes) = &content
         && !bytes.contains(&0)
         && !bytes.starts_with(b"{\\rtf")
-        && let Ok(text) = std::str::from_utf8(&bytes)
+        && let Ok(text) = std::str::from_utf8(bytes)
     {
         let text = text.to_owned();
         return Ok(Ok(Opened {
@@ -382,34 +368,32 @@ async fn open(
                 lines => format!("text, {lines} lines"),
             },
             words: Some(text),
-            bytes,
+            content,
         }));
     }
-    if let Some(media_type) = oath_core::image::sniff(&bytes)
-        && let Ok(facts) = oath_core::image::inspect_source(media_type, &bytes)
+    if let Some(media_type) = oath_core::image::sniff(content.head())
+        && let ToRead::Bytes(bytes) = &content
+        && let Ok(facts) = oath_core::image::inspect_source(media_type, bytes)
     {
         return Ok(Ok(Opened {
             was_locked: false,
             described: format!("a picture, {}x{} pixels", facts.width, facts.height),
             media_type: media_type.to_owned(),
             words: None,
-            bytes,
+            content,
         }));
     }
     let files = files.ok_or("is of no kind this host can show")?;
     let asked = Asked {
         name: name.to_owned(),
-        unlocked: password.is_some(),
+        // Nothing heard or seen has one.
+        unlocked: password.is_some() && matches!(content, ToRead::Bytes(_)),
         password,
         words: true,
         show: None,
+        within: None,
     };
-    let kept = std::sync::Arc::from(bytes);
-    let (found, given) = match files
-        .reader()
-        .read(std::sync::Arc::clone(&kept), &asked)
-        .await
-    {
+    let (found, given) = match files.reader().read(content.clone(), &asked).await {
         Ok((Answer::Found(found), given)) => (found, given),
         Ok((Answer::Refused(Refused::Password), _)) => return Ok(Err(Given::Locked)),
         Ok((Answer::Refused(refused), _)) => return Err(refused.to_string()),
@@ -426,7 +410,7 @@ async fn open(
     let described = crate::files::described(&found);
     Ok(Ok(Opened {
         was_locked: opened.is_some(),
-        bytes: opened.unwrap_or_else(|| kept.to_vec()),
+        content: opened.map_or(content, ToRead::from),
         media_type: essence.unwrap_or("application/octet-stream").to_owned(),
         described: described.trim_end_matches('.').to_owned(),
         words,
@@ -466,12 +450,56 @@ impl Seen {
         Given::Seen {
             name: self.name,
             described: self.opened.described,
-            bytes: self.opened.bytes.len() as u64,
+            bytes: self.opened.content.size(),
         }
     }
 }
 
-/// Take `giving`, storing it in `artifacts`: what became of it. A file of the folder at
+/// Where what is given is kept, and how much room there has to be beside it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Keeps<'k> {
+    pub(crate) artifacts: &'k std::sync::Arc<dyn ArtifactStore>,
+    pub(crate) floor: &'k crate::disk::DiskFloor,
+    /// The store's database, beside which artifacts are.
+    pub(crate) database: &'k Path,
+}
+
+impl Keeps<'_> {
+    /// Keep `content`, of `media_type`: a recording from its handle, a piece at a time, where
+    /// there is room for it.
+    async fn keep(
+        self,
+        content: &ToRead,
+        media_type: &str,
+    ) -> RuntimeResult<Result<oath_core::artifact::Artifact, String>> {
+        let request = PutRequest::new(oath_core::artifact::ArtifactKind::Blob, media_type);
+        let held = match content {
+            ToRead::Bytes(bytes) => return Ok(Ok(self.artifacts.put(bytes, request)?)),
+            ToRead::Open(held) => held.clone(),
+        };
+        if let Err(why) = self.floor.check_beside(self.database, held.size()) {
+            return Ok(Err(format!("cannot be kept: {why}")));
+        }
+        let (artifacts, from) = (std::sync::Arc::clone(self.artifacts), held.clone());
+        let stored = tokio::task::spawn_blocking(move || {
+            artifacts.put_from(&mut from.reader().take(MAX_RECORDING_BYTES), request)
+        })
+        .await
+        .map_err(|error| RuntimeError::Refused(error.to_string()))??;
+        // Half of one and half of another is neither.
+        if held.was_written_to() {
+            if let Err(error) = self.artifacts.delete(stored.id) {
+                tracing::warn!(%error, "a file written to as it was given is kept until the next start");
+            }
+            return Ok(Err(
+                "was written to while it was read: give it once it is whole".to_owned(),
+            ));
+        }
+        Ok(Ok(stored))
+    }
+}
+
+/// Take `giving`, keeping it in `keeps`: what became of it. A file of the folder at
 /// `root` is judged by that folder's secret `rules`.
 ///
 /// # Errors
@@ -479,7 +507,7 @@ impl Seen {
 /// Returns [`RuntimeError::Refused`], naming the file, for one that cannot be read or shown.
 pub(crate) async fn take(
     files: Option<&crate::files::Files>,
-    artifacts: &dyn ArtifactStore,
+    keeps: Keeps<'_>,
     root: Option<(&std::path::Path, &SecretRules)>,
     giving: Giving,
 ) -> RuntimeResult<Given> {
@@ -487,13 +515,15 @@ pub(crate) async fn take(
         Ok(seen) => seen,
         Err(needs) => return Ok(needs),
     };
-    let stored = artifacts.put(
-        &opened.bytes,
-        PutRequest::new(oath_core::artifact::ArtifactKind::Blob, &opened.media_type),
-    )?;
+    let stored = keeps
+        .keep(&opened.content, &opened.media_type)
+        .await?
+        .map_err(|why| {
+            RuntimeError::Refused(format!("{} {why}", oath_core::text::reveal(&name)))
+        })?;
     Ok(Given::Held {
         described: opened.described,
-        bytes: opened.bytes.len() as u64,
+        bytes: stored.size,
         digest: stored.digest.to_string(),
         file: GivenFile {
             artifact_id: stored.id,
@@ -542,12 +572,12 @@ pub(crate) async fn look(
             "its name is one that keeps secrets ({rule})"
         ))));
     }
-    let path = giving.path.clone();
-    let bytes = tokio::task::spawn_blocking(move || read(&path))
+    let (path, called) = (giving.path.clone(), name.clone());
+    let content = tokio::task::spawn_blocking(move || read(&path, &called))
         .await
         .map_err(|error| refused(error.to_string()))?
         .map_err(&refused)?;
-    let opened = match open(files, bytes, &name, giving.password)
+    let opened = match open(files, content, &name, giving.password)
         .await
         .map_err(refused)?
     {

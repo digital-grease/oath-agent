@@ -173,7 +173,7 @@ pub(crate) fn charged_for(
 }
 
 /// Wait until `stop` is raised; for ever where there is none to raise.
-async fn told_to_stop(stop: &mut Option<tokio::sync::watch::Receiver<bool>>) {
+pub(crate) async fn told_to_stop(stop: &mut Option<tokio::sync::watch::Receiver<bool>>) {
     let raised = match stop {
         Some(stop) => stop.wait_for(|stop| *stop).await.is_ok(),
         None => false,

@@ -6009,7 +6009,11 @@ impl SessionRuntime for InProcessSessionRuntime {
             .rules();
         let mut given = crate::given::take(
             self.files.as_deref(),
-            self.artifacts.as_ref(),
+            crate::given::Keeps {
+                artifacts: &self.artifacts,
+                floor: &self.config.disk_floor,
+                database: self.writer.database().path(),
+            },
             Some((root.root.path(), &rules)),
             giving,
         )

@@ -13,7 +13,9 @@ use common::World;
 use oath_core::artifact::{ArtifactKind, ArtifactRef, ArtifactRole};
 use oath_core::event::{DomainEvent, NewEvent, StreamRef, UserMessageReceived};
 use oath_core::ids::{ArtifactId, SessionId};
-use oath_execution::capability::artifact::{ArtifactCapability, LocalArtifacts};
+use oath_execution::capability::artifact::{
+    ArtifactCapability, ArtifactReadRequest, ArtifactSearchRequest, LocalArtifacts,
+};
 use oath_execution::{CapabilityContext, CapabilityError};
 use oath_store::StateMutation;
 use oath_store::artifact::{ArtifactStore, LocalCasArtifactStore, PutRequest};
@@ -390,4 +392,65 @@ fn an_image_classed_to_stay_on_the_host_is_shown_only_to_a_route_on_the_host() {
         .unwrap();
     assert!(opened.shown_by_yes && opened.sensitivity == Sensitivity::Sensitive);
     assert!(tool.read_to_send(&authorization, let_out, 1_000).is_err());
+}
+
+// A recording its person gave may be gigabytes: one is opened by a handle and none of it held,
+// whatever its size, and what it holds is known by its record; one larger than anything else
+// that is read has no lines to read or to look through, and is said to be looked at instead.
+#[test]
+fn a_recording_of_any_size_is_opened_by_a_handle_and_read_by_no_lines() {
+    use std::io::Read as _;
+    let lab = Lab::new();
+    let tool = lab.tool(&["artifact.read"]);
+    let authorization = tool.authorize_read(&lab.context).unwrap();
+    let size = oath_core::look::MAX_FILE_BYTES + 1;
+    let film = lab
+        .store
+        .put_from(
+            &mut std::io::repeat(b'\n').take(size),
+            PutRequest::new(ArtifactKind::Blob, "video/mp4"),
+        )
+        .unwrap();
+    lab.reference(lab.world.session_id, film.id);
+    let opened = tool
+        .open_authorized(&authorization, film.id, false)
+        .unwrap();
+    assert!(matches!(
+        opened.content,
+        oath_execution::to_read::ToRead::Open(_)
+    ));
+    assert_eq!(opened.content.size(), size);
+    assert_eq!(opened.content_hash, film.digest.to_string());
+    let read = ArtifactReadRequest {
+        artifact_id: film.id,
+        first_line: Some(1),
+        last_line: Some(2),
+    };
+    let search = ArtifactSearchRequest {
+        artifact_id: film.id,
+        query: "door".to_owned(),
+        limit: None,
+    };
+    let again = || tool.authorize_read(&lab.context).unwrap();
+    for refused in [
+        tool.read_authorized(again(), &read).unwrap_err(),
+        tool.search_authorized(again(), &search).unwrap_err(),
+    ] {
+        let said = refused.to_string();
+        assert!(said.contains("look at it with artifact.view"), "{said}");
+    }
+
+    // Anything else past what is held is opened no more than it was.
+    let log = lab
+        .store
+        .put_from(
+            &mut std::io::repeat(b'\n').take(size),
+            PutRequest::new(ArtifactKind::Blob, "application/octet-stream"),
+        )
+        .unwrap();
+    lab.reference(lab.world.session_id, log.id);
+    let refused = tool
+        .open_authorized(&authorization, log.id, false)
+        .unwrap_err();
+    assert!(refused.to_string().contains("above the"), "{refused}");
 }

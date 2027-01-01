@@ -1043,6 +1043,7 @@ impl ProcessSupervisor {
             shared: None,
             tools: None,
             reader: None,
+            looked_at: None,
             // Hidden: the sandbox mounts no workspace, so none is bound.
             workspace_root: PathBuf::new(),
             layout: self.layout.clone(),
@@ -1626,6 +1627,7 @@ impl ProcessSupervisor {
         });
         let bindings = HostBindings {
             reader: None,
+            looked_at: None,
             workspace_root: PathBuf::from(workspace_root),
             layout: self.layout.clone(),
             python_runtime: python_runtime.map(Path::to_path_buf),

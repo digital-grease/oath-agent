@@ -5,15 +5,17 @@
 use std::sync::{Arc, Mutex};
 
 use oath_core::inference::Modality;
-use oath_core::look::{Answer, Asked};
+use oath_core::look::{Answer, Asked, Form, Refused};
 use oath_core::session::LoopOutcome;
 use oath_execution::sandbox::reader::{ReaderError, ReadsFiles};
+use oath_execution::to_read::ToRead;
 use oath_runtime::{Cancellation, SessionRuntime as _};
 use serde_json::{Value, json};
 
 use crate::artifact_view::{Lab, anthropic, images_in, message, messages_api};
 
-/// What reads files, called as it is; and everything it was asked.
+/// What reads files, called as it is, on a machine with nothing that cuts a part out of a
+/// recording; and everything it was asked.
 #[derive(Debug, Default)]
 pub(crate) struct Reader {
     asked: Mutex<Vec<Asked>>,
@@ -23,14 +25,22 @@ pub(crate) struct Reader {
 impl ReadsFiles for Reader {
     async fn read(
         &self,
-        file: Arc<[u8]>,
+        file: ToRead,
         asked: &Asked,
     ) -> Result<(Answer, Vec<Vec<u8>>), ReaderError> {
         self.asked.lock().unwrap().push(asked.clone());
+        if let Some(Form::Voice | Form::Clip { .. }) = asked.show.as_ref().map(|show| show.form) {
+            let refused = Refused::Needs {
+                program: "ffmpeg".to_owned(),
+                does: "cut a part out of it".to_owned(),
+            };
+            return Ok((Answer::Refused(refused), Vec::new()));
+        }
+        let file = file.whole(oath_core::look::MAX_FILE_BYTES).unwrap();
         // One with a password, as far as these tests need it.
         let file = match file.windows(6).position(|part| part == b"LOCKED") {
             Some(_) if asked.password.as_deref() != Some("yes") => {
-                let refused = Answer::Refused(oath_core::look::Refused::Password);
+                let refused = Answer::Refused(Refused::Password);
                 return Ok((refused, Vec::new()));
             }
             Some(at) => [&file[..at], &file[at + 6..]].concat(),
@@ -477,6 +487,22 @@ async fn sent_after(
 ) -> Vec<Value> {
     let lab = crate::configured_deployments::Lab::new();
     std::fs::write(lab.dir.path().join("work").join(file.0), file.1).unwrap();
+    let reader = Arc::new(Reader::default());
+    sent_in(&lab, provider, modalities, reader, looks, "done")
+        .await
+        .0
+}
+
+/// As [`sent_after`], in `lab`, its files read by `reader`, its model answering with `said` at
+/// the last; and what its person is shown of that.
+pub(crate) async fn sent_in(
+    lab: &crate::configured_deployments::Lab,
+    provider: &str,
+    modalities: &str,
+    reader: Arc<dyn ReadsFiles>,
+    looks: &[Value],
+    said: &str,
+) -> (Vec<Value>, String) {
     let google = provider == "google";
     let usage = json!({ "total_input_tokens": 9, "total_output_tokens": 9,
                         "input_tokens": 9, "output_tokens": 9 });
@@ -498,7 +524,7 @@ async fn sent_after(
             (200, answer)
         })
         .collect();
-    let said = json!([{ "type": if google { "text" } else { "output_text" }, "text": "done" }]);
+    let said = json!([{ "type": if google { "text" } else { "output_text" }, "text": said }]);
     replies.push((
         200,
         if google {
@@ -526,9 +552,7 @@ async fn sent_after(
         "schema_version = 1\n[credentials.key]\ndeployment = \"one\"\n\
          environment = \"SOME_KEY\"\n",
     );
-    let rt = lab
-        .runtime_with_children()
-        .with_files_read_by(Arc::new(Reader::default()));
+    let rt = lab.runtime_with_children().with_files_read_by(reader);
     let (_, outcome) = crate::configured_deployments::turn(&rt, "listen").await;
     assert_eq!(
         outcome.outcome,
@@ -538,15 +562,18 @@ async fn sent_after(
     );
     let seen = seen.lock().unwrap();
     assert_eq!(seen.len(), looks.len() + 1);
-    seen.iter()
+    let sent = seen
+        .iter()
         .map(|raw| serde_json::from_str(raw.split_once("\r\n\r\n").unwrap().1).unwrap())
-        .collect()
+        .collect();
+    (sent, outcome.assistant_message.unwrap_or_default())
 }
 
-const HEARING: &str = "\"TEXT\", \"IMAGE\", \"DOCUMENT\", \"AUDIO\", \"VIDEO\"";
+pub(crate) const HEARING: &str = "\"TEXT\", \"IMAGE\", \"DOCUMENT\", \"AUDIO\", \"VIDEO\"";
 
-// A provider that is told which part of a file is meant is given a recording as it is,
-// and the part by its times, within the length it has; its result says which.
+// A provider that is told which part of a file is meant is given a recording as it is where
+// nothing here cuts one, and the part by its times, within the length it has; its result says
+// which, and that all of it was sent.
 #[tokio::test]
 async fn a_recording_is_given_as_it_is_where_its_part_can_be_said() {
     let call = recording(3, 8_000);
@@ -569,6 +596,10 @@ async fn a_recording_is_given_as_it_is_where_its_part_can_be_said() {
     );
     assert!(
         said.contains("Shown with this result: its sound, 0:00 to 0:03."),
+        "{said}"
+    );
+    assert!(
+        said.contains("The whole of it was sent, with whatever it says of itself: nothing here"),
         "{said}"
     );
     use base64::Engine as _;

@@ -562,6 +562,12 @@ pub fn content_hash(bytes: &[u8]) -> String {
     oath_store::artifact::content_digest(bytes).to_string()
 }
 
+/// [`content_hash`] of what has the BLAKE3 digest `digest`, taken a piece at a time.
+#[must_use]
+pub fn hash_of(digest: [u8; 32]) -> String {
+    oath_store::artifact::digest_of(digest).to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

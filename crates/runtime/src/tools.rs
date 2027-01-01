@@ -3354,7 +3354,8 @@ impl ToolCatalog {
             // session a model is shown, and one classed to stay on the host
             // where the route does not reach its model on this host's network.
             PreparedRequest::ArtifactView { request, route } => {
-                self.look(&authorization, &request, *route).await
+                self.look(&authorization, &request, *route, cancel, &mut carried.spent)
+                    .await
             }
             PreparedRequest::Browser(_) => Err(CapabilityError::UnsupportedOperation {
                 detail: "a list of steps is done where what it asks can be".to_owned(),

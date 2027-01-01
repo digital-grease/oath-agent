@@ -1293,6 +1293,10 @@ pub struct HostBindings {
     /// [`reader::TARGET`]: `None` for every other, whose spec naming it is then
     /// refused.
     pub reader: Option<executable::HostExecutable>,
+    /// The recording that process reads where it is held open, for
+    /// [`MountSource::LookedAt`]: `None` where it reads a copy, and for every other, whose
+    /// spec naming one is then refused.
+    pub looked_at: Option<crate::to_read::HeldOpen>,
 }
 
 /// Where a process's gateway and the forwarder it starts are on the host.
@@ -1355,6 +1359,8 @@ pub struct PreparedSandbox {
     /// The host's own executable, for each mount its options bind from a
     /// descriptor, with the descriptor number each launch maps it onto.
     executables: Vec<(std::os::fd::RawFd, executable::HostExecutable)>,
+    /// The recording its options bind from its descriptor.
+    looked_at: Option<crate::to_read::HeldOpen>,
     /// The network each launch joins, where its worker's commands share one.
     shared: Option<shared::Shared>,
     /// What is watched of each launch for as long as it runs, where it has a

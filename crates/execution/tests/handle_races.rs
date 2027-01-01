@@ -329,6 +329,14 @@ fn a_look_swapped_after_its_resolution_shows_nothing_outside() {
         let looked = runtime().block_on(lab.fs.read_bytes_authorized(&authorization, "src/lib.rs"));
         assert!(looked.is_err(), "{swap:?}: {looked:?}");
         assert_eq!(reached.load(Ordering::SeqCst), 1, "{swap:?}");
+
+        let lab = Lab::new();
+        let subject = format!("read {}", lab.workspace.join("src/lib.rs").display());
+        let (_guard, reached) = arm_once("file.resolved", subject, swap.make(&lab, "src/lib.rs"));
+        let authorization = lab.fs.authorize_read(&lab.context()).unwrap();
+        let held = runtime().block_on(lab.fs.open_to_look_authorized(&authorization, "src/lib.rs"));
+        assert!(held.is_err(), "{swap:?}: {held:?}");
+        assert_eq!(reached.load(Ordering::SeqCst), 1, "{swap:?}");
     }
 }
 

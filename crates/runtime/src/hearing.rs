@@ -43,8 +43,8 @@ pub(crate) struct Transcriber {
 
 /// A part of a recording to write down.
 pub(crate) struct Recording {
-    /// The recording, an artifact of the session.
-    pub(crate) artifact_id: ArtifactId,
+    /// What the recording is: an artifact of the session, or a file of its folder.
+    pub(crate) of: String,
     /// How it is classed: one that stays on this computer goes to no server beyond it.
     pub(crate) sensitivity: Sensitivity,
     /// Whether its person's yes lets a model be given it wherever that model is.
@@ -89,7 +89,8 @@ impl Transcriber {
     }
 
     /// What is said in `recording`, by its times: at most `most_cost_micros` spent, what was
-    /// spent added to `spent`, and recorded as caused by what asked for the look.
+    /// spent added to `spent`, recorded as caused by what asked for the look, and ended where
+    /// that is told to `stop`.
     ///
     /// # Errors
     ///
@@ -100,9 +101,11 @@ impl Transcriber {
         recording: Recording,
         most_cost_micros: Option<u64>,
         caused_by: Option<EventId>,
+        stop: Option<tokio::sync::watch::Receiver<bool>>,
         spent: &mut Vec<Usage>,
     ) -> Result<Vec<Line>, String> {
-        let ask = asked(recording, most_cost_micros);
+        let mut ask = asked(recording, most_cost_micros);
+        ask.stop = stop;
         let model = self.model.clone();
         // On its own, so that a look given up part way still records what it spent.
         let asking = tokio::spawn(async move {
@@ -125,6 +128,8 @@ impl Transcriber {
 
 fn asked(recording: Recording, most_cost_micros: Option<u64>) -> Ask {
     let wav = recording.sound.wav();
+    // The part is kept nowhere, its words being: this names it in this call alone.
+    let artifact_id = ArtifactId::generate();
     let whole = Whole {
         essence: "audio/wav".to_owned(),
         name: NAME.to_owned(),
@@ -133,9 +138,10 @@ fn asked(recording: Recording, most_cost_micros: Option<u64>) -> Ask {
         millis: Some(recording.sound.millis()),
         part: Part::default(),
         begins: None,
+        begins_at: None,
     };
     let shown = Rendering::new(Fidelity::Full, NAME).with_attachment(Attachment {
-        artifact_id: recording.artifact_id,
+        artifact_id,
         modality: Modality::Audio,
         mime_type: whole.essence.clone(),
         sensitivity: recording.sensitivity,
@@ -149,7 +155,7 @@ fn asked(recording: Recording, most_cost_micros: Option<u64>) -> Ask {
         SemanticRole::ToolObservation,
         ContextAuthority::ExternalEvidence,
         ContextPriority::CurrentIntent,
-        format!("artifact:{}", recording.artifact_id),
+        recording.of,
         NAME,
     );
     heard.renderings = vec![shown];
@@ -169,7 +175,7 @@ fn asked(recording: Recording, most_cost_micros: Option<u64>) -> Ask {
         workload: WorkloadClass::Transcription,
         fragments,
         contents: vec![AttachmentContent {
-            artifact_id: recording.artifact_id,
+            artifact_id,
             media_type: "audio/wav".to_owned(),
             bytes: Arc::from(wav),
         }],

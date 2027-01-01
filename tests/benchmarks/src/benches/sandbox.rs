@@ -169,6 +169,7 @@ async fn preparations(world: &World, runs: usize) -> BenchResult<Vec<Duration>> 
         tools: None,
         files: None,
         reader: None,
+        looked_at: None,
         workspace_root: world.workspace.clone(),
         layout,
         python_runtime: None,

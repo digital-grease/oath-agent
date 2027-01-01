@@ -36,6 +36,58 @@ fn bytes_round_trip_through_the_store() {
     h.artifacts.verify(artifact.id).unwrap();
 }
 
+// What is stored from something read a piece at a time is the artifact its bytes would be,
+// content shared with them where it may be; it is held open to be read where it is, as what
+// is kept compact is not; and one that fails to be read leaves nothing.
+#[test]
+fn content_read_a_piece_at_a_time_is_stored_as_its_bytes_are() {
+    use std::io::Read as _;
+    let h = Harness::new();
+    let film = || PutRequest::new(ArtifactKind::Blob, "video/mp4");
+    let content: Vec<u8> = (0..3_000_000_u32).map(|at| (at % 251) as u8).collect();
+    let streamed = h.artifacts.put_from(&mut &*content, film()).unwrap();
+    let whole = h.artifacts.put(&content, film()).unwrap();
+    assert_ne!(streamed.id, whole.id);
+    assert_eq!(
+        (streamed.size, &streamed.digest, &streamed.storage_key),
+        (whole.size, &whole.digest, &whole.storage_key)
+    );
+    h.artifacts.verify(streamed.id).unwrap();
+    let mut read = Vec::new();
+    let mut held = h.artifacts.held_open(streamed.id).unwrap().unwrap();
+    held.read_to_end(&mut read).unwrap();
+    assert_eq!(read, content);
+    let log = "a line of a log\n".repeat(200);
+    let log = h
+        .artifacts
+        .put(log.as_bytes(), text(ArtifactKind::ProcessStdout))
+        .unwrap();
+    assert_eq!(log.compression, Compression::Zstd);
+    assert!(h.artifacts.held_open(log.id).unwrap().is_none());
+    h.artifacts.verify(log.id).unwrap();
+
+    let secret = film().sensitivity(Sensitivity::SecretAdjacent);
+    let apart = h.artifacts.put_from(&mut &*content, secret).unwrap();
+    assert_ne!(apart.storage_key, whole.storage_key);
+
+    /// What can be read of it, and then nothing more.
+    struct Breaks(usize);
+    impl std::io::Read for Breaks {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            self.0 = self
+                .0
+                .checked_sub(1)
+                .ok_or_else(|| std::io::Error::other("unplugged"))?;
+            buffer.fill(1);
+            Ok(buffer.len())
+        }
+    }
+    let refused = h.artifacts.put_from(&mut Breaks(3), film()).unwrap_err();
+    assert!(refused.to_string().contains("unplugged"), "{refused}");
+    let left = std::fs::read_dir(h.artifacts.root().join("tmp")).unwrap();
+    assert_eq!(left.count(), 0, "nothing half-written is left");
+}
+
 #[test]
 fn the_public_id_is_independent_of_the_digest() {
     // And artifact store: identical content gets distinct public identities, so

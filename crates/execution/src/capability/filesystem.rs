@@ -44,6 +44,7 @@ use crate::broker::CapabilityBroker;
 use crate::error::{CapabilityError, CapabilityResult};
 use crate::isolation::handles::{DIRECTORY, Resolved, Tree, identity};
 use crate::isolation::walk::{self, Bounds, Budget};
+use crate::to_read::ToRead;
 use crate::workspace::WorkspaceRoot;
 
 /// The largest file this build will read into memory.
@@ -134,6 +135,17 @@ pub struct FileBytes {
     pub content_hash: String,
     /// The whole of it.
     pub bytes: Vec<u8>,
+}
+
+/// A file opened to be looked at.
+#[derive(Debug, Clone)]
+pub struct FileToLook {
+    /// Its workspace-relative path, as named.
+    pub path: String,
+    /// What it holds.
+    pub content: ToRead,
+    /// Its content hash, as a read reports it.
+    pub content_hash: String,
 }
 
 impl std::fmt::Debug for FileBytes {
@@ -391,6 +403,26 @@ pub trait FilesystemCapability: Send + Sync + std::fmt::Debug {
         let _ = authorization;
         Err(CapabilityError::UnsupportedOperation {
             detail: format!("this host shows no file: {path}"),
+        })
+    }
+
+    /// The file at `path`, to be looked at, under an authorization to read it: its bytes, or,
+    /// of a recording or a video, a handle on it, since it may be larger than is ever held.
+    /// The default reads its bytes.
+    ///
+    /// # Errors
+    ///
+    /// As [`FilesystemCapability::read_authorized`].
+    async fn open_to_look_authorized(
+        &self,
+        authorization: &Authorization,
+        path: &str,
+    ) -> CapabilityResult<FileToLook> {
+        let file = self.read_bytes_authorized(authorization, path).await?;
+        Ok(FileToLook {
+            path: file.path,
+            content_hash: file.content_hash,
+            content: file.bytes.into(),
         })
     }
 
@@ -1234,7 +1266,14 @@ impl FilesystemCapability for LocalFilesystem {
     fn current_hash(&self, path: &str) -> Option<String> {
         let tree = self.tree().ok()?;
         let resolved = self.resolve(&tree, path).ok()?;
-        Some(content_hash(&self.bytes_resolved(&resolved, path).ok()?))
+        let (file, _) = Self::opened(&resolved, path).ok()?;
+        match ToRead::of(file, path).ok()? {
+            ToRead::Bytes(bytes) => Some(content_hash(&bytes)),
+            // Gigabytes, perhaps, and asked of before every call: one of another size holds
+            // something else, and one nothing of which has changed is what it was.
+            ToRead::Open(held) if held.is_another_size() => None,
+            ToRead::Open(held) => held.digest().ok().map(super::hash_of),
+        }
     }
 
     fn authorize_read(&self, context: &CapabilityContext) -> CapabilityResult<Authorization> {
@@ -1393,6 +1432,44 @@ impl FilesystemCapability for LocalFilesystem {
             path: path.to_owned(),
             content_hash: content_hash(&bytes),
             bytes,
+        })
+    }
+
+    async fn open_to_look_authorized(
+        &self,
+        authorization: &Authorization,
+        path: &str,
+    ) -> CapabilityResult<FileToLook> {
+        authorization.require(&[read_capability()])?;
+        let unread = |why: String| CapabilityError::UnsupportedOperation {
+            detail: format!("{path} {why}"),
+        };
+        let content = {
+            let tree = self.tree()?;
+            let resolved = self.resolve(&tree, path)?;
+            // As a read of its text is: a secret path only under its own read.
+            self.require_secrets(authorization, &tree, path, &resolved)?;
+            let (file, _) = Self::opened(&resolved, path)?;
+            let content = ToRead::of(file, path).map_err(|error| unread(error.to_string()))?;
+            if let ToRead::Bytes(bytes) = &content
+                && let Ok(text) = std::str::from_utf8(bytes)
+            {
+                Self::require_credential_read(authorization, &resolved, text)?;
+            }
+            content
+        };
+        let held = content.clone();
+        let digest = tokio::task::spawn_blocking(move || held.digest())
+            .await
+            .map_err(|error| unread(error.to_string()))?
+            .map_err(|source| CapabilityError::Io {
+                path: path.to_owned(),
+                source,
+            })?;
+        Ok(FileToLook {
+            path: path.to_owned(),
+            content_hash: super::hash_of(digest),
+            content,
         })
     }
 

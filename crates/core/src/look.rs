@@ -39,11 +39,26 @@ pub const MAX_GIVEN: usize = 256;
 /// **Provisional**: some ten thousand pages.
 pub const MAX_WORDS_BYTES: usize = 32 * 1024 * 1024;
 
-/// The most bytes read of one file.
+/// The most bytes read of one file, a recording or a video aside.
 ///
-/// **Provisional**: some minutes of a phone's video, and far past any document; a copy of it
-/// is held while it is read.
+/// **Provisional**: far past any document; a copy of it is held while it is read.
 pub const MAX_FILE_BYTES: u64 = 100 * 1024 * 1024;
+
+/// The most bytes of a recording or a video one look is at: it is held open, and read where
+/// it is.
+///
+/// **Provisional**: an hour or more of a camera's video, and what one file may be at the most
+/// on many a card.
+pub const MAX_RECORDING_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+/// How long what reads a recording or a video may take over it: what it has found by then is
+/// given, and what it had not reached is said.
+///
+/// **Provisional**: ten minutes of a camera's finest video, each frame of it read.
+pub const RECORDING_WITHIN: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// How much of a file, from its beginning, tells what it is.
+pub const TOLD_BY: usize = 64 * 1024;
 
 /// How a line that says where in a file what follows it stands begins and ends. No
 /// line of the file's own words begins so: one that did is written otherwise.
@@ -75,7 +90,8 @@ pub const OFFICE: Helper = Helper {
 pub const FFMPEG: Helper = Helper {
     names: &["ffmpeg"],
     package: "ffmpeg",
-    does: "what is seen in a video, and sound of rarer kinds",
+    does: "what is seen in a video, sound of rarer kinds, and a part of either cut out and made \
+           small enough to send",
 };
 
 /// What reads the words of a picture.
@@ -125,6 +141,11 @@ pub struct Asked {
     /// What of it to show, and as what.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub show: Option<Show>,
+    /// How long may be taken over a recording or a video, in thousandths of a second: what is
+    /// left of the time of a look that asks more than once. [`RECORDING_WITHIN`] where it is
+    /// not said, and never more.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub within: Option<u64>,
 }
 
 /// What of a file to show.
@@ -281,6 +302,14 @@ pub fn sniffed(bytes: &[u8], name: &str) -> Option<(&'static str, &'static str)>
     }
 }
 
+/// Whether a file called `name` that begins with `head` is a recording or a video.
+#[must_use]
+pub fn is_a_recording(head: &[u8], name: &str) -> bool {
+    sniffed(head, name).is_some_and(|(_, media_type)| {
+        media_type.starts_with("audio/") || media_type.starts_with("video/")
+    })
+}
+
 /// What a part of a file is shown as.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE", tag = "as")]
@@ -299,6 +328,18 @@ pub enum Form {
     Sound {
         /// How many samples a second.
         rate: u32,
+    },
+    /// Sound made small: one voice, as a model's provider takes it.
+    Voice,
+    /// A part of a video cut out and made small, with its sound; of a recording with nothing
+    /// to see in it, its sound made small.
+    Clip {
+        /// Its longer side, in pixels.
+        side: u32,
+        /// How many frames of a thousand seconds.
+        frames: u32,
+        /// The most bytes it may be: what of the part is past them is left out.
+        bytes: u64,
     },
 }
 
@@ -429,6 +470,13 @@ pub enum What {
         /// Until when.
         until: u64,
     },
+    /// The part of a video asked for, cut out.
+    Clip {
+        /// From when in the whole, in thousandths of a second.
+        from: u64,
+        /// Until when.
+        until: u64,
+    },
 }
 
 /// Why a file was not read.
@@ -519,6 +567,10 @@ pub struct Whole {
     /// The number its first page has in the file, where it holds only some pages of one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub begins: Option<u32>,
+    /// When in the file its first moment is, in thousandths of a second, where it is a part
+    /// cut out of a recording.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub begins_at: Option<u64>,
 }
 
 /// What of a file sent whole is shown.
@@ -587,6 +639,7 @@ impl Whole {
         say("until", self.part.until);
         say("frames", self.part.frames.map(u64::from));
         say("begins", self.begins.map(u64::from));
+        say("begins_at", self.begins_at);
         out
     }
 
@@ -614,6 +667,7 @@ impl Whole {
                 frames: small("frames"),
             },
             begins: small("begins"),
+            begins_at: number("begins_at"),
         })
     }
 
@@ -899,6 +953,7 @@ mod tests {
                 millis: None,
                 part,
                 begins: Some(5),
+                begins_at: Some(120_000),
             };
             let said = whole.media_type();
             assert!(said.starts_with("application/pdf; name="), "{said}");

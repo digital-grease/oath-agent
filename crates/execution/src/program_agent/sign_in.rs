@@ -712,6 +712,7 @@ impl Outside<'_> {
             shared: None,
             tools,
             reader: None,
+            looked_at: None,
             workspace_root: folder.to_path_buf(),
             layout,
             python_runtime: None,

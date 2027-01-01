@@ -680,6 +680,7 @@ impl Run<'_> {
                 millis: Some(1_000),
                 part: oath_core::look::Part::default(),
                 begins: None,
+                begins_at: None,
             }),
         });
         let request = self
@@ -861,6 +862,7 @@ impl Run<'_> {
                     millis: None,
                     part: oath_core::look::Part::default(),
                     begins: None,
+                    begins_at: None,
                 }),
             });
         messages.insert(1, observation);

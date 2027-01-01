@@ -147,6 +147,30 @@ pub trait ArtifactStore: std::fmt::Debug + Send + Sync {
     /// Returns [`crate::StoreError::Io`] if the bytes cannot be written.
     fn put(&self, bytes: &[u8], request: PutRequest) -> StoreResult<Artifact>;
 
+    /// Store all there is to read `from`, a piece at a time, so that none of it need be held:
+    /// what is too large to. A store that cannot, holds it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::StoreError::Io`] if it cannot be read or written.
+    fn put_from(&self, from: &mut dyn Read, request: PutRequest) -> StoreResult<Artifact> {
+        let mut bytes = Vec::new();
+        from.read_to_end(&mut bytes)
+            .map_err(|error| StoreError::io("what was given to be stored", error))?;
+        self.put(&bytes, request)
+    }
+
+    /// An artifact's content held open, to be read where it is: for one kept as it is, which
+    /// whatever is compact already is. Nothing for one kept otherwise, which is read whole.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::StoreError::NotFound`] if there is no such artifact.
+    fn held_open(&self, artifact_id: ArtifactId) -> StoreResult<Option<std::fs::File>> {
+        let _ = artifact_id;
+        Ok(None)
+    }
+
     /// Read an artifact's decompressed bytes.
     ///
     /// # Errors
@@ -340,6 +364,97 @@ impl LocalCasArtifactStore {
         blob_path(&self.root, storage_key)
     }
 
+    /// Where the artifact `id` is written before it is in place.
+    fn temporary(&self, id: ArtifactId) -> PathBuf {
+        self.root
+            .join("tmp")
+            .join(id.as_uuid().simple().to_string())
+    }
+
+    /// Record the artifact `id`, of `size` bytes whose digest is `digest`, its content put in
+    /// place by `place`, from where it may be written first to where it stays, where no other
+    /// artifact's is there already.
+    fn recorded(
+        &self,
+        request: PutRequest,
+        id: ArtifactId,
+        digest: ContentDigest,
+        size: u64,
+        compression: Compression,
+        place: impl FnOnce(&Path, &Path) -> StoreResult<()>,
+    ) -> StoreResult<Artifact> {
+        let hex = digest.to_hex();
+        let extension = match compression {
+            Compression::None => "bin",
+            Compression::Zstd => "zst",
+        };
+
+        // Content addressing lets two artifacts share a blob. Above the
+        // sensitivity ceiling that sharing would itself leak that two artifacts
+        // are byte-identical, so the key is made unique instead.
+        let storage_key = if request.sensitivity > DEDUP_SENSITIVITY_CEILING {
+            format!("{}/{hex}.{}.{extension}", &hex[..2], id.as_uuid().simple())
+        } else {
+            format!("{}/{hex}.{extension}", &hex[..2])
+        };
+
+        let target = self.blob_path(&storage_key);
+
+        // The writer lock is taken *before* the existence check and held across
+        // the catalog commit. Deciding not to write the blob and then committing
+        // a row that points at it are one decision: a concurrent `delete` that
+        // unlinked the blob in between would leave a committed artifact with no
+        // bytes. Blob writes therefore serialize with database writes, which
+        // costs throughput on large artifacts and buys the invariant that a
+        // catalog row always has content behind it.
+        let mut connection = self.db.writer();
+        // And the write transaction, before the check too: a host's
+        // collection, which judges a blob no record names and unlinks it
+        // inside a write of its own, cannot take a blob this put has decided
+        // to reuse, even from another process, a person's `oath python add`
+        // holding no host lock.
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        if !target.exists() {
+            let temp = self.temporary(id);
+            // Written, renamed and made durable, or nothing left of it: a
+            // temporary or a blob a failed write leaves is removed here, so
+            // a full disk leaves nothing half-written, and the next start's
+            // cleaning and collection find what an abort leaves.
+            if let Err(error) = place(&temp, &target) {
+                let _ = std::fs::remove_file(&temp);
+                return Err(error);
+            }
+        }
+
+        let artifact = Artifact {
+            id,
+            kind: request.kind,
+            mime_type: request.mime_type,
+            size,
+            digest,
+            compression,
+            sensitivity: request.sensitivity,
+            shown_by_yes: request.shown_by_yes,
+            storage_backend: StorageBackend::LocalCas,
+            storage_key,
+            // Encryption at rest is not implemented; the column exists so a
+            // later backend can record it without a schema change (02).
+            encryption: None,
+            retention_class: request.retention_class,
+            created_by_event_id: request.created_by_event_id,
+            created_at: catalog::now_from(self.clock.as_ref()),
+            content_state: ArtifactContentState::Available,
+            purged_at: None,
+        };
+
+        catalog::insert(&tx, &artifact)?;
+        tx.commit()?;
+        drop(connection);
+
+        Ok(artifact)
+    }
+
     fn load_metadata(&self, artifact_id: ArtifactId) -> StoreResult<Artifact> {
         let connection = self.db.reader()?;
         let artifact =
@@ -448,7 +563,42 @@ impl LocalCasArtifactStore {
     }
 }
 
-/// Write `encoded` to `temp`, sync it, rename it to `target`, and sync
+/// Write `encoded` to `temp` and sync it, and put it in place ([`place_blob`]).
+fn write_blob(root: &Path, temp: &Path, target: &Path, encoded: &[u8]) -> StoreResult<()> {
+    let mut file = std::fs::File::create(temp).map_err(|e| StoreError::io(temp.display(), e))?;
+    file.write_all(encoded)
+        .map_err(|e| StoreError::io(temp.display(), e))?;
+    place_blob(root, temp, &file, target)
+}
+
+/// Write all there is to read `from` to `temp` and sync it, so that nothing waits for the
+/// disk once it is put in place: its digest, and how many bytes it is.
+fn written_from(
+    from: &mut dyn Read,
+    temp: &Path,
+) -> StoreResult<(blake3::Hash, u64, std::fs::File)> {
+    /// A piece of it.
+    const PIECE: usize = 1024 * 1024;
+    let failed = |error| StoreError::io(temp.display(), error);
+    let mut file = std::fs::File::create(temp).map_err(failed)?;
+    let (mut hasher, mut size) = (blake3::Hasher::new(), 0);
+    let mut piece = vec![0; PIECE];
+    loop {
+        let read = match from.read(&mut piece) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(failed(error)),
+        };
+        hasher.update(&piece[..read]);
+        file.write_all(&piece[..read]).map_err(failed)?;
+        size += read as u64;
+    }
+    file.sync_all().map_err(failed)?;
+    Ok((hasher.finalize(), size, file))
+}
+
+/// Sync `file`, written whole to `temp`, rename it to `target`, and sync
 /// the directory it is in, and that directory's parent when the directory
 /// was made for it, before the caller commits the record naming it: a
 /// rename a crash forgets would leave a record whose content is gone, and
@@ -456,7 +606,7 @@ impl LocalCasArtifactStore {
 /// (as the account store and the publish's handles already sync theirs). A blob
 /// in place whose record cannot follow, a full disk's at
 /// `artifact.blob_stored`, is removed again: nothing names it.
-fn write_blob(root: &Path, temp: &Path, target: &Path, encoded: &[u8]) -> StoreResult<()> {
+fn place_blob(root: &Path, temp: &Path, file: &std::fs::File, target: &Path) -> StoreResult<()> {
     let shard = target.parent().expect("blob paths always have a parent");
     let blobs = root.join("blobs");
     let made_shard = match std::fs::create_dir(shard) {
@@ -469,14 +619,10 @@ fn write_blob(root: &Path, temp: &Path, target: &Path, encoded: &[u8]) -> StoreR
         Err(error) => return Err(StoreError::io(shard.display(), error)),
     };
 
-    let mut file = std::fs::File::create(temp).map_err(|e| StoreError::io(temp.display(), e))?;
-    file.write_all(encoded)
-        .map_err(|e| StoreError::io(temp.display(), e))?;
     // fsync before rename: a rename that lands before the data does
     // would leave a catalog row pointing at an empty file after a crash.
     file.sync_all()
         .map_err(|e| StoreError::io(temp.display(), e))?;
-    drop(file);
     // Written whole to its temporary, and not yet in place; a full disk
     // here refuses the artifact.
     oath_core::failpoint!(
@@ -619,102 +765,76 @@ fn should_compress(mime_type: &str, size: usize) -> bool {
 /// length, which is the only thing [`ContentDigest::new`] rejects.
 #[must_use]
 pub fn content_digest(bytes: &[u8]) -> ContentDigest {
-    ContentDigest::new(
-        DigestAlgorithm::Blake3,
-        blake3::hash(bytes).as_bytes().to_vec(),
-    )
-    .expect("blake3 output is the algorithm's declared length")
+    digest_of(*blake3::hash(bytes).as_bytes())
+}
+
+/// The digest this store records for what has the BLAKE3 digest `digest`, which its caller
+/// took a piece at a time.
+///
+/// # Panics
+///
+/// Never, as [`content_digest`].
+#[must_use]
+pub fn digest_of(digest: [u8; 32]) -> ContentDigest {
+    ContentDigest::new(DigestAlgorithm::Blake3, digest.to_vec())
+        .expect("blake3 output is the algorithm's declared length")
 }
 
 impl ArtifactStore for LocalCasArtifactStore {
     fn put(&self, bytes: &[u8], request: PutRequest) -> StoreResult<Artifact> {
-        let algorithm = DigestAlgorithm::Blake3;
-        let digest = ContentDigest::new(algorithm, blake3::hash(bytes).as_bytes().to_vec())?;
-        let hex = digest.to_hex();
-
+        let digest = content_digest(bytes);
         let compression = if should_compress(&request.mime_type, bytes.len()) {
             Compression::Zstd
         } else {
             Compression::None
         };
-        let extension = match compression {
-            Compression::None => "bin",
-            Compression::Zstd => "zst",
-        };
-
         let id = request.id.unwrap_or_else(|| self.ids.next());
-        // Content addressing lets two artifacts share a blob. Above the
-        // sensitivity ceiling that sharing would itself leak that two artifacts
-        // are byte-identical, so the key is made unique instead.
-        let storage_key = if request.sensitivity > DEDUP_SENSITIVITY_CEILING {
-            format!("{}/{hex}.{}.{extension}", &hex[..2], id.as_uuid().simple())
-        } else {
-            format!("{}/{hex}.{extension}", &hex[..2])
-        };
-
-        let target = self.blob_path(&storage_key);
-
-        // The writer lock is taken *before* the existence check and held across
-        // the catalog commit. Deciding not to write the blob and then committing
-        // a row that points at it are one decision: a concurrent `delete` that
-        // unlinked the blob in between would leave a committed artifact with no
-        // bytes. Blob writes therefore serialize with database writes, which
-        // costs throughput on large artifacts and buys the invariant that a
-        // catalog row always has content behind it.
-        let mut connection = self.db.writer();
-        // And the write transaction, before the check too: a host's
-        // collection, which judges a blob no record names and unlinks it
-        // inside a write of its own, cannot take a blob this put has decided
-        // to reuse, even from another process, a person's `oath python add`
-        // holding no host lock.
-        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-
-        if !target.exists() {
-            let temp = self
-                .root
-                .join("tmp")
-                .join(id.as_uuid().simple().to_string());
-            let encoded = match compression {
-                Compression::None => bytes.to_vec(),
-                Compression::Zstd => zstd::stream::encode_all(bytes, ZSTD_LEVEL)
-                    .map_err(|e| StoreError::io(temp.display(), e))?,
-            };
-            // Written, renamed and made durable, or nothing left of it: a
-            // temporary or a blob a failed write leaves is removed here, so
-            // a full disk leaves nothing half-written, and the next start's
-            // cleaning and collection find what an abort leaves.
-            if let Err(error) = write_blob(&self.root, &temp, &target, &encoded) {
-                let _ = std::fs::remove_file(&temp);
-                return Err(error);
-            }
-        }
-
-        let artifact = Artifact {
+        self.recorded(
+            request,
             id,
-            kind: request.kind,
-            mime_type: request.mime_type,
-            size: bytes.len() as u64,
             digest,
+            bytes.len() as u64,
             compression,
-            sensitivity: request.sensitivity,
-            shown_by_yes: request.shown_by_yes,
-            storage_backend: StorageBackend::LocalCas,
-            storage_key,
-            // Encryption at rest is not implemented; the column exists so a
-            // later backend can record it without a schema change (02).
-            encryption: None,
-            retention_class: request.retention_class,
-            created_by_event_id: request.created_by_event_id,
-            created_at: catalog::now_from(self.clock.as_ref()),
-            content_state: ArtifactContentState::Available,
-            purged_at: None,
-        };
+            |temp, target| {
+                let encoded = match compression {
+                    Compression::None => bytes.to_vec(),
+                    Compression::Zstd => zstd::stream::encode_all(bytes, ZSTD_LEVEL)
+                        .map_err(|e| StoreError::io(temp.display(), e))?,
+                };
+                write_blob(&self.root, temp, target, &encoded)
+            },
+        )
+    }
 
-        catalog::insert(&tx, &artifact)?;
-        tx.commit()?;
-        drop(connection);
+    fn put_from(&self, from: &mut dyn Read, request: PutRequest) -> StoreResult<Artifact> {
+        let id = request.id.unwrap_or_else(|| self.ids.next());
+        let temp = self.temporary(id);
+        // Written and digested before the writer is held, since it may take minutes; what is
+        // here already, or cannot be recorded, is then let go of.
+        let stored = written_from(from, &temp).and_then(|(hash, size, file)| {
+            let digest = digest_of(*hash.as_bytes());
+            self.recorded(
+                request,
+                id,
+                digest,
+                size,
+                Compression::None,
+                |temp, target| place_blob(&self.root, temp, &file, target),
+            )
+        });
+        let _ = std::fs::remove_file(&temp);
+        stored
+    }
 
-        Ok(artifact)
+    fn held_open(&self, artifact_id: ArtifactId) -> StoreResult<Option<std::fs::File>> {
+        let artifact = self.load_metadata(artifact_id)?;
+        if artifact.compression != Compression::None {
+            return Ok(None);
+        }
+        let path = self.blob_path(&artifact.storage_key);
+        std::fs::File::open(&path)
+            .map(Some)
+            .map_err(|error| self.missing_bytes(&artifact, &path, error))
     }
 
     fn get(&self, artifact_id: ArtifactId) -> StoreResult<Vec<u8>> {
@@ -804,12 +924,23 @@ impl ArtifactStore for LocalCasArtifactStore {
 
     fn verify(&self, artifact_id: ArtifactId) -> StoreResult<()> {
         let artifact = self.load_metadata(artifact_id)?;
-        let bytes = self.read_content(&artifact)?;
+        // A piece at a time: it may be gigabytes.
+        let path = self.blob_path(&artifact.storage_key);
+        let failed = |error| StoreError::io(path.display(), error);
+        let file = std::fs::File::open(&path)
+            .map_err(|error| self.missing_bytes(&artifact, &path, error))?;
+        let mut hasher = blake3::Hasher::new();
+        match artifact.compression {
+            Compression::None => hasher.update_reader(file).map(drop),
+            Compression::Zstd => zstd::stream::read::Decoder::new(file)
+                .and_then(|content| hasher.update_reader(content).map(drop)),
+        }
+        .map_err(failed)?;
         let recomputed = ContentDigest::new(
             artifact.digest.algorithm(),
-            blake3::hash(&bytes).as_bytes().to_vec(),
+            hasher.finalize().as_bytes().to_vec(),
         )?;
-        if recomputed == artifact.digest && bytes.len() as u64 == artifact.size {
+        if recomputed == artifact.digest && hasher.count() == artifact.size {
             Ok(())
         } else {
             Err(StoreError::ArtifactCorrupt {

@@ -37,7 +37,7 @@ gives it in a file, `--attach-password-file`. An editor opens a page of this
 computer's in your browser to type it on; one that opens no page says so, and the
 shell takes the file in the same session.
 
-A file may hold 100 MiB, and a picture 32.
+A file may hold 100 MiB, a picture 32, and a recording or a video 4 GiB.
 
 ## Pictures
 
@@ -81,7 +81,7 @@ of what the model can read at once.
 | with `IMAGE` | its pages as pictures, and their words | the same, with LibreOffice | what is said in it | frames of it, and what is said |
 | with `DOCUMENT` | the pages asked for, as a PDF its provider reads | the same, with LibreOffice; Google's read the file itself | | |
 | with `AUDIO` | | | what is heard, ten minutes at a time | frames, and what is heard |
-| with `VIDEO` | | | | the video itself, or the part asked for |
+| with `VIDEO` | | | | the video itself, ten minutes at a time |
 
 `oath setup` fills these in as each provider's pages say, and `oath doctor` names a
 model whose entry was written before oath could send it more. One provider's
@@ -107,6 +107,27 @@ read the page before you believe the answer; and of a scan or a chart, whose
 words cannot be read, `not checked`. A sheet is named by its name, a slide by
 its number and a recording by the time. In an editor each opens the file, at its
 page where your viewer can.
+
+## A long video or recording
+
+Of a video or a recording of any length the agent is shown a part at a time: ten
+minutes where it names no end, and more where it asks for more and its model has
+room. Ask in words: "what happens in `demo.mp4` after the first half hour?"
+
+**Only that part leaves your machine,** cut out by FFmpeg and made small: a picture
+a second, or as many as the agent asks for, and the sound of one voice, which is
+what the providers keep of one anyway. Ten minutes are some megabytes. Where it
+was filmed, who by, its chapters and its subtitles stay with you. Nothing is
+uploaded to be kept: it goes with the call, as a picture does.
+
+**The times are the file's.** An answer that takes something from the twelfth
+minute says `[demo.mp4 12:04, not checked]`, whichever part the model was shown:
+there are no words to look for it by, unless what is said was written down too.
+
+Ten minutes of a large video may take a few minutes to cut out. What is not ready
+after ten is left out, and the agent is told how far it got. Without FFmpeg, a
+recording goes as it is where its provider takes one of its size, whole, and the
+agent is told that it did.
 
 ## What is said in a recording
 
@@ -137,7 +158,7 @@ and `oath doctor` says which it has not:
 | Program | What it adds |
 | --- | --- |
 | LibreOffice | how the pages of a Word document or slides look, and the `doc` and `ppt` files of before 2007 |
-| FFmpeg | what is seen in a video, as frames of it, and rarer kinds of sound |
+| FFmpeg | what is seen in a video, a part of a long one or of a recording cut out and made small, and rarer kinds of sound |
 | Tesseract | the words of a scan, and of a picture for a model that sees none |
 | libheif | the photographs a phone takes, HEIC |
 
@@ -145,6 +166,7 @@ and `oath doctor` says which it has not:
 
 A file you were sent may have been made to break what opens it. So oath opens
 none itself: each is read by a program of its own in a sandbox that holds a copy
-of that one file and nothing else of yours, no folder, no key, no network, with
-bounds on its memory and its time. A file that breaks it is one file that could
-not be read, and the agent is told so.
+of that one file, or of a recording the file itself and no leave to change it, and
+nothing else of yours, no folder, no key, no network, with bounds on its memory
+and its time. A file that breaks it is one file that could not be read, and the
+agent is told so.

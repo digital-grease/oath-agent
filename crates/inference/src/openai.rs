@@ -208,6 +208,11 @@ const SOUNDS: &[&str] = &[
 /// What a second of sound costs: 1,200 tokens a minute.
 const SOUND_TOKENS: u64 = 20;
 
+/// The most sound a call holds, its earlier turns' among it, in thousandths of a second: 64 MiB
+/// of it decoded, as its pages say, at the 24,000 samples a second it is taken to decode to,
+/// each of two bytes.
+const SOUND_IN_ALL: u64 = 64 * 1024 * 1024 / (2 * 24) / 1_000 * 1_000;
+
 /// The most bytes of files a call carries: 50 MB in all, as its pages say, kept to once
 /// written as text.
 const FILE_BYTES: u64 = 34 * 1024 * 1024;
@@ -2341,6 +2346,7 @@ impl ProviderAdapter for OpenaiAdapter {
                 ..most
             }),
             video: None,
+            heard_in_all: Some(SOUND_IN_ALL),
             parts: false,
             cites: false,
         };

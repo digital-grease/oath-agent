@@ -23,6 +23,7 @@
 use std::sync::Arc;
 
 use oath_core::ids::ArtifactId;
+use oath_core::look::Whole;
 use oath_core::sensitivity::Sensitivity;
 
 use crate::observation::{Observation, PendingImage};
@@ -47,6 +48,10 @@ pub(crate) struct Room {
     pub(crate) tokens: Option<u64>,
     /// In bytes.
     pub(crate) bytes: u64,
+    /// In bytes of all but documents.
+    pub(crate) beside: u64,
+    /// In thousandths of a second of what is heard, where its provider counts that.
+    pub(crate) heard: Option<u64>,
 }
 
 impl Default for Room {
@@ -54,6 +59,8 @@ impl Default for Room {
         Self {
             tokens: None,
             bytes: oath_core::image::MAX_CALL_IMAGE_BYTES,
+            beside: oath_core::image::MAX_CALL_IMAGE_BYTES,
+            heard: None,
         }
     }
 }
@@ -62,6 +69,8 @@ impl Default for Room {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct Taken {
     bytes: u64,
+    beside: u64,
+    heard: u64,
     images: u64,
     tokens: u64,
 }
@@ -70,6 +79,8 @@ impl Taken {
     fn with(self, one: Self) -> Self {
         Self {
             bytes: self.bytes.saturating_add(one.bytes),
+            beside: self.beside.saturating_add(one.beside),
+            heard: self.heard.saturating_add(one.heard),
             images: self.images.saturating_add(one.images),
             tokens: self.tokens.saturating_add(one.tokens),
         }
@@ -78,6 +89,8 @@ impl Taken {
     fn without(self, one: Self) -> Self {
         Self {
             bytes: self.bytes.saturating_sub(one.bytes),
+            beside: self.beside.saturating_sub(one.beside),
+            heard: self.heard.saturating_sub(one.heard),
             images: self.images.saturating_sub(one.images),
             tokens: self.tokens.saturating_sub(one.tokens),
         }
@@ -87,6 +100,8 @@ impl Taken {
     fn most(room: Room) -> Self {
         Self {
             bytes: room.bytes,
+            beside: room.beside,
+            heard: room.heard.unwrap_or(u64::MAX),
             images: oath_core::image::MAX_CALL_IMAGES,
             tokens: room.tokens.unwrap_or(u64::MAX),
         }
@@ -95,20 +110,44 @@ impl Taken {
     fn half(self) -> Self {
         Self {
             bytes: self.bytes / 2,
+            beside: self.beside / 2,
+            heard: self.heard / 2,
             images: self.images / 2,
             tokens: self.tokens / 2,
         }
     }
 
     fn is_within(self, most: Self) -> bool {
-        self.bytes <= most.bytes && self.images <= most.images && self.tokens <= most.tokens
+        self.fits_a_call(most) && self.images <= most.images && self.tokens <= most.tokens
+    }
+
+    /// Whether its provider takes as much in one call.
+    fn fits_a_call(self, most: Self) -> bool {
+        self.bytes <= most.bytes && self.beside <= most.beside && self.heard <= most.heard
     }
 }
 
 /// What `pending` takes, at what `cost` says it does of the model's input.
 fn takes(pending: &PendingImage, cost: &impl Fn(&oath_core::context::Attachment) -> u64) -> Taken {
+    use oath_core::inference::Modality;
+    use oath_execution::capability::artifact::Sight;
+    let of_kind = |one: &oath_execution::capability::artifact::Viewed, kind| match &one.what {
+        Sight::Image(_) => false,
+        Sight::File(whole) => Whole::modality_of(&whole.essence) == Some(kind),
+    };
+    let viewed = || pending.viewed.iter();
     Taken {
         bytes: bytes_of(pending),
+        beside: viewed()
+            .filter(|one| !of_kind(one, Modality::Document))
+            .fold(0, |all, one| all.saturating_add(one.bytes.len() as u64)),
+        heard: viewed()
+            .filter(|one| of_kind(one, Modality::Audio))
+            .filter_map(|one| match &one.what {
+                Sight::File(whole) => whole.millis,
+                Sight::Image(_) => None,
+            })
+            .fold(0, u64::saturating_add),
         images: pending.viewed.len() as u64,
         tokens: pending
             .attachments(Sensitivity::Normal)
@@ -170,7 +209,7 @@ pub(crate) fn make_room(
         }
         let with_it = carried.with(takes(pending, &cost));
         let too_much = carried.images > 0 && with_it.tokens > most.tokens.saturating_mul(2);
-        if with_it.bytes <= most.bytes && !too_much {
+        if with_it.fits_a_call(most) && !too_much {
             carried = with_it;
             continue;
         }
@@ -178,11 +217,22 @@ pub(crate) fn make_room(
             "with it, what this call shows would take more than half of what the model can be \
              given; view it again in a later answer to see it"
                 .to_owned()
+        } else if with_it.heard > most.heard {
+            format!(
+                "with it, this call would hold more than {} minutes of sound, more than a \
+                 provider takes in one request; listen to it again in a later answer",
+                most.heard / 60_000
+            )
         } else {
+            let most = if with_it.beside > most.beside {
+                most.beside
+            } else {
+                most.bytes
+            };
             format!(
                 "with it, the images of this call would hold more than {} MiB together, more \
                  than a provider takes in one request; view it again in a later answer to see it",
-                most.bytes / (1024 * 1024)
+                most / (1024 * 1024)
             )
         });
     }
@@ -254,6 +304,7 @@ pub(crate) fn restore(
     // The most any provider takes; what this one does is settled at the next call.
     let most = Taken::most(Room {
         bytes: 2 * oath_core::image::MAX_SOURCE_BYTES,
+        beside: 2 * oath_core::image::MAX_SOURCE_BYTES,
         ..Room::default()
     });
     let mut taken = Taken::default();
@@ -301,7 +352,7 @@ pub(crate) fn again(
         .ok()
         .flatten()?;
     // A file given as itself says so by its media type, and what of it was shown.
-    if let Some(whole) = oath_core::look::Whole::read(&record.mime_type) {
+    if let Some(whole) = Whole::read(&record.mime_type) {
         return Some(oath_execution::capability::artifact::Viewed {
             artifact_id,
             what: oath_execution::capability::artifact::Sight::File(whole),
@@ -611,6 +662,74 @@ mod tests {
             shown(&results).iter().filter(|held| **held).count(),
             most / 2
         );
+    }
+
+    /// A look at a file given as itself, of `bytes` bytes and `millis` long.
+    fn given(essence: &str, bytes: usize, millis: Option<u64>, carried: bool) -> Observation {
+        let mut look = look("given", 1, carried);
+        let viewed = oath_execution::capability::artifact::Viewed {
+            artifact_id: look.shown[0],
+            what: oath_execution::capability::artifact::Sight::File(Whole {
+                essence: essence.into(),
+                name: "given".into(),
+                pages: None,
+                words: None,
+                millis,
+                part: oath_core::look::Part::default(),
+                begins: None,
+                begins_at: None,
+            }),
+            bytes: vec![0; bytes].into(),
+            closely: false,
+        };
+        look.image.as_mut().unwrap().viewed = vec![Arc::new(viewed)];
+        look
+    }
+
+    // What a provider holds apart is bounded apart: all but documents by its own bytes, and
+    // sound by how long it is, however little it weighs; an earlier one goes for a new one,
+    // and of those new together what is past it waits, saying why.
+    #[test]
+    fn documents_and_sound_are_each_held_to_their_own_bound() {
+        const PDF: &str = "application/pdf";
+        let room = Room {
+            bytes: 100,
+            beside: 40,
+            heard: Some(1_380_000),
+            ..Room::default()
+        };
+        let after = |mut results: Vec<Observation>| {
+            make_room(&mut [], &mut results, room, |_| 1);
+            let held = shown(&results);
+            let why = results
+                .iter()
+                .find_map(|one| one.image.as_ref()?.withheld.clone());
+            (held, why.unwrap_or_default())
+        };
+        let (held, _) = after(vec![
+            given(PDF, 60, None, false),
+            given("video/mp4", 30, Some(600_000), false),
+        ]);
+        assert_eq!(held, [true, true]);
+        let (held, why) = after(vec![
+            given("video/mp4", 30, Some(600_000), false),
+            given("image/png", 30, None, false),
+            given(PDF, 60, None, false),
+        ]);
+        assert_eq!(held, [true, false, true]);
+        assert!(why.contains("more than 0 MiB together"), "{why}");
+
+        let minutes =
+            |minutes: u64, carried| given("audio/mp4", 1, Some(minutes * 60_000), carried);
+        let (held, _) = after(vec![
+            minutes(10, true),
+            minutes(10, true),
+            minutes(10, false),
+        ]);
+        assert_eq!(held, [false, false, true], "down to half");
+        let (held, why) = after(vec![minutes(20, false), minutes(10, false)]);
+        assert_eq!(held, [true, false]);
+        assert!(why.contains("more than 23 minutes of sound"), "{why}");
     }
 
     // A turn begins with the last few images the turns before it looked at, in the order

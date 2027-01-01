@@ -261,6 +261,7 @@ fn a_locked_pdf_is_opened_by_its_password_alone() {
             form: Form::Pdf,
             ..Show::default()
         }),
+        within: None,
     };
     for wrong in [None, Some("guess")] {
         let refused = oath_look::look(locked.clone(), &asked(wrong)).unwrap_err();

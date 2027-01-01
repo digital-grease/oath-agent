@@ -22,7 +22,8 @@
 //! - `rich`: rich text.
 //! - `sheets`: spreadsheets, as rows of cells.
 //! - `pictures`: pictures of the kinds no model takes, drawn as one it does.
-//! - `sound`: recordings, a part of one as sound.
+//! - `sound`: recordings and videos, read where they are since one may be gigabytes: a
+//!   part of one as sound, as frames, or cut out and made small.
 //! - `programs`: what is asked of another program.
 
 #![forbid(unsafe_code)]
@@ -42,14 +43,17 @@ mod writing;
 mod xml;
 
 use std::io::{Read, Write};
+use std::path::Path;
 
-use oath_core::look::{Answer, Asked, Found, Given, Refused, TO_THE_LAST, What};
+use oath_core::look::{
+    Answer, Asked, Found, Given, MAX_FILE_BYTES, Refused, TO_THE_LAST, TOLD_BY, What,
+};
 
 /// How a zip begins, which is what an office document is.
 const ZIP: &[u8] = b"PK\x03\x04";
 
 /// What was read of a file: what is said of it, and what is given.
-type Taken = Result<(Found, Vec<Vec<u8>>), Refused>;
+pub type Taken = Result<(Found, Vec<Vec<u8>>), Refused>;
 
 /// Read what is asked, in JSON, from `asking`, and answer on `out` what `file` holds.
 ///
@@ -57,19 +61,49 @@ type Taken = Result<(Found, Vec<Vec<u8>>), Refused>;
 ///
 /// Returns the I/O error that kept it from being asked or from answering. A file that
 /// cannot be read is an answer.
-pub fn run(
-    asking: &mut impl Read,
-    file: impl FnOnce() -> std::io::Result<Vec<u8>>,
-    out: &mut impl Write,
-) -> std::io::Result<()> {
+pub fn run(asking: &mut impl Read, file: &Path, out: &mut impl Write) -> std::io::Result<()> {
     let mut said = Vec::new();
     asking.take(64 * 1024).read_to_end(&mut said)?;
     let asked: Asked = serde_json::from_slice(&said).map_err(std::io::Error::other)?;
-    let (answer, parts) = match look(file()?, &asked) {
+    let (answer, parts) = match look_at(file, &asked)? {
         Ok((found, parts)) => (Answer::Found(found), parts),
         Err(refused) => (Answer::Refused(refused), Vec::new()),
     };
     oath_core::look::write(&answer, &parts, out)
+}
+
+/// What the file at `file` holds of what is `asked`: a recording or a video read where it
+/// is, and anything else whole.
+///
+/// # Errors
+///
+/// Returns the I/O error that kept it from being opened or read.
+pub fn look_at(file: &Path, asked: &Asked) -> std::io::Result<Taken> {
+    let mut opened = std::fs::File::open(file)?;
+    let mut bytes = Vec::new();
+    Read::by_ref(&mut opened)
+        .take(TOLD_BY as u64)
+        .read_to_end(&mut bytes)?;
+    if !asked.unlocked && is_a_recording(&bytes) {
+        return Ok(sound::read(file, &bytes, asked));
+    }
+    opened.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_FILE_BYTES {
+        return Ok(Err(Refused::TooMuch {
+            detail: format!("it is larger than {} MiB", MAX_FILE_BYTES >> 20),
+        }));
+    }
+    Ok(look(bytes, asked))
+}
+
+/// Whether what begins with `head` is a PDF.
+fn is_a_pdf(head: &[u8]) -> bool {
+    head.windows(5).take(1_024).any(|w| w == b"%PDF-")
+}
+
+/// Whether what begins with `head` is a recording or a video, and nothing else read here.
+fn is_a_recording(head: &[u8]) -> bool {
+    !is_a_pdf(head) && !programs::is_heif(head) && sound::is_a_recording(head)
 }
 
 /// What `bytes`, a file, hold of what is `asked`.
@@ -81,7 +115,7 @@ pub fn look(bytes: Vec<u8>, asked: &Asked) -> Taken {
     if asked.unlocked {
         return opened(bytes, asked);
     }
-    if bytes.windows(5).take(1_024).any(|w| w == b"%PDF-") {
+    if is_a_pdf(&bytes) {
         return pdf::read(bytes, asked);
     }
     if bytes.starts_with(b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1") {
@@ -107,8 +141,9 @@ pub fn look(bytes: Vec<u8>, asked: &Asked) -> Taken {
         found.format = "heic".to_owned();
         return Ok((found, parts));
     }
-    if sound::is_a_recording(&bytes) {
-        return sound::read(bytes, asked);
+    if is_a_recording(&bytes) {
+        let (_bench, file) = programs::Bench::with(&bytes, "recording")?;
+        return sound::read(&file, &bytes[..bytes.len().min(TOLD_BY)], asked);
     }
     if let Some(format) = pictures::kind(&bytes, &asked.name) {
         return pictures::read(&bytes, format, asked);
@@ -118,7 +153,7 @@ pub fn look(bytes: Vec<u8>, asked: &Asked) -> Taken {
 
 /// What is asked of `bytes`, and they, without the password they open by.
 fn opened(bytes: Vec<u8>, asked: &Asked) -> Taken {
-    let (essence, bytes) = if bytes.windows(5).take(1_024).any(|w| w == b"%PDF-") {
+    let (essence, bytes) = if is_a_pdf(&bytes) {
         let password = asked.password.as_deref().unwrap_or_default();
         ("application/pdf", pdf::unlocked(bytes, password)?)
     } else {

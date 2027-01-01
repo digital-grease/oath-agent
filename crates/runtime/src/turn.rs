@@ -2766,7 +2766,7 @@ impl<'a> TurnRunner<'a> {
             let mut view_route = self.view_route(route.selected_deployment_id);
             progress.looks_room = crate::looks::Room {
                 tokens: Some(compiled.manifest.input_budget / crate::looks::SHARE),
-                bytes: self.attached_bytes(route.selected_deployment_id),
+                ..self.looks_room(route.selected_deployment_id)
             };
             view_route.room = progress.looks_room.tokens;
             progress.view_route = Some(view_route);
@@ -6814,14 +6814,17 @@ impl<'a> TurnRunner<'a> {
         })
     }
 
-    /// The most bytes a call to `deployment` may carry of what was looked at.
-    fn attached_bytes(&self, deployment: DeploymentId) -> u64 {
-        self.router
-            .registry()
-            .get(deployment)
-            .map_or(oath_core::image::MAX_CALL_IMAGE_BYTES, |entry| {
-                entry.adapter.attached_bytes()
-            })
+    /// The most a call to `deployment` may carry of what was looked at.
+    fn looks_room(&self, deployment: DeploymentId) -> crate::looks::Room {
+        let Some(entry) = self.router.registry().get(deployment) else {
+            return crate::looks::Room::default();
+        };
+        crate::looks::Room {
+            tokens: None,
+            bytes: entry.adapter.attached_bytes(),
+            beside: entry.adapter.attached_beside_documents(),
+            heard: entry.adapter.files_taken().heard_in_all,
+        }
     }
 
     /// What a route to `deployment` is to an `artifact.view`: whether its

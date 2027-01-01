@@ -1107,6 +1107,12 @@ pub trait ProviderAdapter: Send + Sync + std::fmt::Debug {
         oath_core::image::MAX_CALL_IMAGE_BYTES
     }
 
+    /// The most bytes of those that may be anything but documents, where its provider holds
+    /// pictures, sound and moving pictures to less.
+    fn attached_beside_documents(&self) -> u64 {
+        self.attached_bytes()
+    }
+
     /// The most a call asked for at `speed`, a session's, may cost of the deployment's
     /// price, in hundredths: what it is admitted at before its answer says what served it.
     fn costs_at_most(&self, speed: Option<oath_core::inference::Speed>) -> u32 {
