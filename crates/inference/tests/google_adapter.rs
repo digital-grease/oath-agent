@@ -443,6 +443,7 @@ async fn a_picture_looked_at_closely_is_read_at_the_finest_resolution() {
             modality: Modality::Image,
             mime_type: "image/png".to_owned(),
             sensitivity: oath_core::sensitivity::Sensitivity::Normal,
+            shown_by_yes: false,
             pixels: None,
             closely,
             whole: None,

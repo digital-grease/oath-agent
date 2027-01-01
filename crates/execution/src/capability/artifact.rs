@@ -134,8 +134,8 @@ pub trait ArtifactCapability: Send + Sync + std::fmt::Debug {
     /// when it is not an image a model is shown, by its recorded media type and
     /// then by its bytes ([`oath_core::image`]); and one classed `SENSITIVE` or
     /// `SECRET_ADJACENT` refused unless `route_on_host`, the route whose answer
-    /// called the view reaching its model at a loopback or a private address,
-    /// before a byte of it is read. The default shows nothing, so a host that
+    /// called the view reaching its model at a loopback or a private address, or
+    /// its person said a model may be shown it, before a byte of it is read. The default shows nothing, so a host that
     /// has not built it refuses.
     ///
     /// # Errors
@@ -187,6 +187,9 @@ pub struct OpenedArtifact {
     pub media_type: String,
     /// How its record classes it, which what is made of it is classed as too.
     pub sensitivity: Sensitivity,
+    /// Whether its person's yes lets a model be shown it wherever that model is,
+    /// which what is made of it carries too.
+    pub shown_by_yes: bool,
     /// Its bytes.
     pub bytes: Arc<[u8]>,
 }
@@ -196,6 +199,7 @@ impl std::fmt::Debug for OpenedArtifact {
         f.debug_struct("OpenedArtifact")
             .field("media_type", &self.media_type)
             .field("sensitivity", &self.sensitivity)
+            .field("shown_by_yes", &self.shown_by_yes)
             .field("bytes", &self.bytes.len())
             .finish()
     }
@@ -418,12 +422,13 @@ impl ArtifactCapability for LocalArtifacts {
                 record.size
             )));
         }
-        if record.sensitivity > Sensitivity::Normal && !route_on_host {
+        if record.stays_on_host() && !route_on_host {
             return Err(refused(sensitive_off_host(record.sensitivity)));
         }
         Ok(OpenedArtifact {
             media_type: record.mime_type,
             sensitivity: record.sensitivity,
+            shown_by_yes: record.shown_by_yes,
             bytes: Arc::from(self.artifacts.get(artifact_id)?),
         })
     }
@@ -460,7 +465,7 @@ impl ArtifactCapability for LocalArtifacts {
         // reaches on its own network, by its record's class, before a byte is
         // read. A narrowing of where it goes, never an authorization: the read
         // was authorized above.
-        if record.sensitivity > Sensitivity::Normal && !route_on_host {
+        if record.stays_on_host() && !route_on_host {
             return Err(refused(sensitive_off_host(record.sensitivity)));
         }
         // Then what its bytes are: the record is what a producer said, and

@@ -543,23 +543,38 @@ pub fn reserving_sources(
                 continue;
             };
             let what = format!("what the host runs for credential `{}`", binding.name);
-            // A bare name's program is the system's by where it is looked for,
-            // and may be a link to one of the person's own.
-            if let Ok(program) = token_command::check(command) {
-                reserved = reserved.reserving_program(&program, &what);
-            }
-            for path in paths_given(command) {
-                // The root, the home or what holds it is no script, and
-                // reserving one would leave no folder to work in.
-                let everything = path.parent().is_none()
-                    || reserved.homes().iter().any(|home| {
-                        oath_execution::reserved::canonical(&path)
-                            .is_some_and(|path| home.starts_with(path))
-                    });
-                if !everything {
-                    reserved = reserved.reserving_program(&path, &what);
-                }
-            }
+            reserved = reserving_command(reserved, &command.command, &what);
+        }
+    }
+    reserved
+}
+
+/// `reserved`, with what `command` runs: its program, where a bare name is found
+/// among them, and each absolute path it is given, a flag's value among them, a
+/// script an interpreter runs or a folder it runs from, there yet or not. `what`
+/// says what the host runs it for. No agent works in a folder that holds one,
+/// where it could write what the host then runs outside every sandbox.
+#[must_use]
+pub fn reserving_command(
+    mut reserved: ReservedDirectories,
+    command: &[String],
+    what: &str,
+) -> ReservedDirectories {
+    // A bare name's program is the system's by where it is looked for, and may
+    // be a link to one of the person's own.
+    if let Some(Ok(program)) = command.first().map(|program| token_command::find(program)) {
+        reserved = reserved.reserving_program(&program, what);
+    }
+    for path in paths_given(command) {
+        // The root, the home or what holds it is no script, and reserving one
+        // would leave no folder to work in.
+        let everything = path.parent().is_none()
+            || reserved.homes().iter().any(|home| {
+                oath_execution::reserved::canonical(&path)
+                    .is_some_and(|path| home.starts_with(path))
+            });
+        if !everything {
+            reserved = reserved.reserving_program(&path, what);
         }
     }
     reserved
@@ -567,9 +582,8 @@ pub fn reserving_sources(
 
 /// Every absolute path among `command`'s words: a word that is one, its program
 /// among them, or a flag's value written after its `=`.
-fn paths_given(command: &TokenCommand) -> Vec<PathBuf> {
+fn paths_given(command: &[String]) -> Vec<PathBuf> {
     command
-        .command
         .iter()
         .filter_map(|word| {
             if word.starts_with('/') {

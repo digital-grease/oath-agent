@@ -297,6 +297,11 @@ pub struct RuntimeConfig {
     /// folder that holds them could connect to as the person, and the state
     /// directory its accounts are.
     pub reserved_paths: Vec<(PathBuf, String)>,
+    /// What a client of this host's runs for its person outside every sandbox,
+    /// beside what the host itself does: each a program and its arguments, with
+    /// what it is run for. No session works in a folder that holds one, where its
+    /// agent could write what then runs as the person.
+    pub reserved_commands: Vec<(Vec<String>, String)>,
     /// The person's signed-in ChatGPT accounts, which a deployment on a
     /// plan is served. `None` for a runtime given none: such a deployment then
     /// refuses the runtime, naming its account.
@@ -492,6 +497,7 @@ impl RuntimeConfig {
             required_checks: crate::required_checks::VerifySettings::none(),
             state_dir: None,
             reserved_paths: Vec::new(),
+            reserved_commands: Vec::new(),
             accounts: None,
             mcp_sessions: None,
             cloud_identities: None,
@@ -695,6 +701,14 @@ impl RuntimeConfig {
     #[must_use]
     pub fn reserving(mut self, path: impl Into<PathBuf>, what: impl Into<String>) -> Self {
         self.reserved_paths.push((path.into(), what.into()));
+        self
+    }
+
+    /// Keep every session out of a folder that holds what `command` runs, its
+    /// program and the files it is given; `what` says what it is run for.
+    #[must_use]
+    pub fn reserving_command(mut self, command: Vec<String>, what: impl Into<String>) -> Self {
+        self.reserved_commands.push((command, what.into()));
         self
     }
 

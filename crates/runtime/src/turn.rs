@@ -6704,7 +6704,7 @@ impl<'a> TurnRunner<'a> {
                 .get(id)
                 .ok()
                 .flatten()
-                .map(|record| record.sensitivity)
+                .map(|record| (record.sensitivity, record.shown_by_yes))
         });
         progress.earlier_looks = Some(earlier);
     }

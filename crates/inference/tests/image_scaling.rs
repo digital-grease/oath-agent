@@ -220,6 +220,7 @@ fn showing(images: &[(&str, Arc<[u8]>, ArtifactId)]) -> InferenceRequest {
             modality: Modality::Image,
             mime_type: (*media_type).into(),
             sensitivity: oath_core::sensitivity::Sensitivity::Normal,
+            shown_by_yes: false,
             pixels: None,
             closely: false,
             whole: None,

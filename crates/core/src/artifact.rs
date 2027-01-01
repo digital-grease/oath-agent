@@ -313,6 +313,13 @@ pub struct Artifact {
     pub compression: Compression,
     /// Handling classification.
     pub sensitivity: Sensitivity,
+    /// Whether its person's yes lets a model look at it wherever that model
+    /// is, though its class would keep it on this host: what a browser signed
+    /// in as them at a site was given there, once they said it may go there
+    /// for their agent. It lowers no class, and says nothing of anybody but a
+    /// model of the session's. What is made of it carries the same.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shown_by_yes: bool,
     /// Which backend holds the bytes.
     pub storage_backend: StorageBackend,
     /// Backend-private location. Never derived from an untrusted display name.
@@ -334,6 +341,16 @@ pub struct Artifact {
     /// When the content was purged, if it was.
     #[serde(default)]
     pub purged_at: Option<Timestamp>,
+}
+
+impl Artifact {
+    /// Whether a model may look at it only where this host reaches that model
+    /// at a loopback or a private address: classed `SENSITIVE` or
+    /// `SECRET_ADJACENT`, with no yes of its person's to its being shown.
+    #[must_use]
+    pub fn stays_on_host(&self) -> bool {
+        self.sensitivity > Sensitivity::Normal && !self.shown_by_yes
+    }
 }
 
 /// Whether an artifact's content bytes are still held.
@@ -518,6 +535,7 @@ mod tests {
             digest: digest(),
             compression: Compression::None,
             sensitivity: Sensitivity::Normal,
+            shown_by_yes: false,
             storage_backend: StorageBackend::LocalCas,
             storage_key: "ab/abab".into(),
             encryption: None,
@@ -568,6 +586,7 @@ mod tests {
             digest: digest(),
             compression: Compression::Zstd,
             sensitivity: Sensitivity::Sensitive,
+            shown_by_yes: false,
             storage_backend: StorageBackend::LocalCas,
             storage_key: "ab/abababab".into(),
             encryption: None,

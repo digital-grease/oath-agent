@@ -1759,6 +1759,13 @@ async fn as_its_person_an_agent_reads_at_their_word_and_sends_nothing_unasked() 
         assert_eq!(sends[0].0 == OperationStatus::Completed, sent == 1);
 
         // It is theirs: the task holds their data, and what is kept of its pages is classed so.
+        assert!(
+            questions[0]
+                .0
+                .contains("pictures and files it takes there too"),
+            "{}",
+            questions[0].0
+        );
         let sources: Vec<_> = lab
             .events(session)
             .into_iter()
@@ -1771,18 +1778,25 @@ async fn as_its_person_an_agent_reads_at_their_word_and_sends_nothing_unasked() 
             sources,
             [oath_core::task::TaintSource::Site("club.example".into())]
         );
-        let kept: Vec<String> = lab
+        // The yes that lets its model read there lets it look too.
+        let kept: Vec<(String, bool)> = lab
             .db
             .reader()
             .unwrap()
-            .prepare("SELECT sensitivity FROM artifacts WHERE mime_type = 'image/png'")
+            .prepare(
+                "SELECT sensitivity, shown_by_yes FROM artifacts WHERE mime_type = 'image/png'",
+            )
             .unwrap()
-            .query_map([], |row| row.get(0))
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
             .unwrap()
             .collect::<Result<_, _>>()
             .unwrap();
         assert!(!kept.is_empty());
-        assert!(kept.iter().all(|class| class == "SENSITIVE"), "{kept:?}");
+        assert!(
+            kept.iter()
+                .all(|(class, shown)| class == "SENSITIVE" && *shown),
+            "{kept:?}"
+        );
         let run = &lab.runs(session)[0];
         assert_eq!(run.site.as_deref(), Some("club.example"));
         let renewed = lab.sites.get("club.example").unwrap().unwrap();

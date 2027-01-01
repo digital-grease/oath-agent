@@ -354,6 +354,7 @@ mod tests {
                             modality: Modality::Image,
                             mime_type: "image/png".into(),
                             sensitivity,
+                            shown_by_yes: false,
                             pixels: None,
                             closely: false,
                             whole: None,

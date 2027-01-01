@@ -449,7 +449,8 @@ fn sign_in(
         println!(
             "\nWhat {name} keeps of you is sent to {}. An agent has it only in a browser of its \
              own that goes nowhere else, once you say yes for its session; each change a page \
-             there would send is put to you first; and what it reads there goes to its model.",
+             there would send is put to you first; and what it reads there goes to its model, \
+             pictures and files it takes there too.",
             in_words(&reaches)
         );
         if keeps.left() > 0 {

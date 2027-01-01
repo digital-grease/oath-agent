@@ -290,6 +290,7 @@ async fn an_unsupported_modality_is_refused() {
             modality: Modality::Audio,
             mime_type: "audio/wav".into(),
             sensitivity: oath_core::sensitivity::Sensitivity::Normal,
+            shown_by_yes: false,
             pixels: None,
             closely: false,
             whole: None,

@@ -276,6 +276,7 @@ mod tests {
             modality: Modality::Document,
             mime_type: "application/pdf".into(),
             sensitivity: oath_core::sensitivity::Sensitivity::Normal,
+            shown_by_yes: false,
             pixels: None,
             closely: false,
             whole: Some(Whole {

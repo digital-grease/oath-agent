@@ -200,9 +200,10 @@ impl oath_execution::protected::Classifications for RootDirectories {
 /// and state directories, the policy and extension directories it reads, the
 /// system's and the person's configuration directories and the runtime
 /// directory a daemon's socket is in, wherever this host was told they are, and
-/// the paths its host reserved besides; and the files a credential with no key
-/// comes from ([`crate::cloud_identity::reserving_sources`]). The home is the
-/// reserved set's own.
+/// the paths its host reserved besides; the files a credential with no key
+/// comes from ([`crate::cloud_identity::reserving_sources`]); and what is run for
+/// the person outside every sandbox, their notifier, their browser and what a
+/// client of theirs runs. The home is the reserved set's own.
 #[must_use]
 pub fn reserved_for(config: &crate::config::RuntimeConfig) -> ReservedDirectories {
     let mut host: Vec<(PathBuf, String)> = Vec::new();
@@ -268,7 +269,25 @@ pub fn reserved_for(config: &crate::config::RuntimeConfig) -> ReservedDirectorie
         crate::config::ModelSource::Declared(declared) => &declared.directories,
         _ => &config.extension_directories,
     };
-    crate::cloud_identity::reserving_sources(ReservedDirectories::new(host), declared)
+    let mut reserved =
+        crate::cloud_identity::reserving_sources(ReservedDirectories::new(host), declared);
+    let mut run = |command: &[String], what: &str| {
+        let held = std::mem::take(&mut reserved);
+        reserved = crate::cloud_identity::reserving_command(held, command, what);
+    };
+    if let Some(command) = &config.notify.command {
+        run(command, "what the host runs for `[notify] command`");
+    }
+    if let Some(executable) = &config.browser.executable {
+        run(
+            &[executable.to_string_lossy().into_owned()],
+            "what the host runs for `[browser] executable`",
+        );
+    }
+    for (command, what) in &config.reserved_commands {
+        run(command, what);
+    }
+    reserved
 }
 
 /// The home and the host's own directories as a command that builds no

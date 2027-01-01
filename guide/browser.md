@@ -132,7 +132,8 @@ not answer there. `--by-page` does the same where there is a screen.
 
 Your agents are then offered that site. When one wants to go there as you:
 
-- **You are asked, for a session at most.** What it reads there goes to its model.
+- **You are asked, for a session at most.** What it reads there goes to its model,
+  the pictures it takes of a page and the files it is given there too.
 - **It goes there and nowhere else,** in a browser of its own. One browser at a time
   is signed in at a site.
 - **Each change is put to you before it is sent,** as at any site, and here also what

@@ -5037,6 +5037,9 @@ fn with_config_files(
     config = config.with_search(files.settings.search.clone());
     // The browsers its agents have, `[browser]`.
     config = config.with_browser(files.settings.browser.clone());
+    if let Some(open) = &files.settings.shell.open {
+        config = config.reserving_command(open.clone(), "what the shell runs for `[shell] open`");
+    }
     // The checks a pass must have run, by folder, before a standing answer
     // publishes it, `[verify]`: every broker, workspace service and publish
     // question the host builds holds them.

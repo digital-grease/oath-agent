@@ -273,8 +273,15 @@ jobs:
       - name: actionlint
         run: |
           set -eu
-          bash <(curl -sSfL https://raw.githubusercontent.com/rhysd/actionlint/03d0035246f3e81f36aed592ffb4bebf33a03106/scripts/download-actionlint.bash) 1.7.7
-          ./actionlint -color
+          # Fetched again where the server is busy, and held to its digest.
+          version=1.7.7
+          name="actionlint_${version}_linux_amd64.tar.gz"
+          curl -sSfL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/$name" \
+            "https://github.com/rhysd/actionlint/releases/download/v${version}/$name"
+          echo "023070a287cd8cccd71515fedc843f1985bf96c436b7effaecce67290e7e0757  $RUNNER_TEMP/$name" \
+            | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/$name" -C "$RUNNER_TEMP" actionlint
+          "$RUNNER_TEMP/actionlint" -color
 
   supply-chain:
     name: licences and advisories

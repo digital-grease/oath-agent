@@ -392,7 +392,7 @@ pub(crate) fn withhold(
             };
             let class = pending
                 .sensitivity
-                .filter(|class| *class > Sensitivity::Normal);
+                .filter(|class| *class > Sensitivity::Normal && !pending.shown_by_yes);
             if pending.withheld.is_some() || !pending.asks || only_kept_here && class.is_none() {
                 continue;
             }
@@ -418,12 +418,13 @@ pub(crate) fn withhold(
     not_local_excluded(routing) && gives_way(true) || gives_way(false)
 }
 
-/// Class each image to be sent as `class_of` reads its artifact's record now, never
-/// lower than an earlier read; one whose class cannot be read is withheld, saying why,
-/// and stays unclassed, which no compilation attaches.
+/// Class each image to be sent as `class_of` reads its artifact's record now, and whether its
+/// person's yes lets it be shown: never lower than an earlier read, and shown only where that is
+/// said of each of them that is classed to stay. One whose class cannot be read is withheld,
+/// saying why, and stays unclassed, which no compilation attaches.
 pub(crate) fn reclass<'r>(
     results: impl Iterator<Item = &'r mut Observation>,
-    class_of: impl Fn(ArtifactId) -> Option<Sensitivity>,
+    class_of: impl Fn(ArtifactId) -> Option<(Sensitivity, bool)>,
 ) {
     for result in results {
         let Some(pending) = result.image.as_mut() else {
@@ -436,10 +437,15 @@ pub(crate) fn reclass<'r>(
             .viewed
             .iter()
             .map(|one| class_of(one.artifact_id))
-            .reduce(|all, one| Some(all?.inherit(one?)))
+            .reduce(|all, one| {
+                let ((all, shown), (one, one_shown)) = (all?, one?);
+                let may = |class, shown| shown || class <= Sensitivity::Normal;
+                Some((all.inherit(one), may(all, shown) && may(one, one_shown)))
+            })
             .flatten();
         match class {
-            Some(class) => {
+            Some((class, shown)) => {
+                pending.shown_by_yes = shown;
                 pending.sensitivity =
                     Some(pending.sensitivity.map_or(class, |was| was.inherit(class)));
             }

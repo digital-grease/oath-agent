@@ -70,7 +70,11 @@ pub enum CommandError {
 
 /// Where `program` is: itself, when it is a path, or the first of the
 /// system's directories that holds it.
-fn find(program: &str) -> Result<PathBuf, CommandError> {
+///
+/// # Errors
+///
+/// Returns why it is nowhere the host looks.
+pub fn find(program: &str) -> Result<PathBuf, CommandError> {
     let executable = |path: &Path| {
         use std::os::unix::fs::PermissionsExt as _;
         std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)

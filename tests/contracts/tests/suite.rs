@@ -1673,6 +1673,7 @@ fn with_image(media_type: &str, bytes: Option<&[u8]>) -> InferenceRequest {
             modality: oath_core::inference::Modality::Image,
             mime_type: media_type.to_owned(),
             sensitivity: oath_core::sensitivity::Sensitivity::Normal,
+            shown_by_yes: false,
             pixels: None,
             closely: false,
             whole: None,

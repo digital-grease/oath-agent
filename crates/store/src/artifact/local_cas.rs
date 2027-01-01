@@ -58,6 +58,9 @@ pub struct PutRequest {
     pub mime_type: String,
     /// Handling classification.
     pub sensitivity: Sensitivity,
+    /// Whether its person's yes lets a model look at it wherever that model
+    /// is ([`Artifact::shown_by_yes`]).
+    pub shown_by_yes: bool,
     /// Retention policy class.
     pub retention_class: RetentionClass,
     /// The event this artifact belongs to, when the caller already knows it.
@@ -78,6 +81,7 @@ impl PutRequest {
             kind,
             mime_type: mime_type.into(),
             sensitivity: Sensitivity::Normal,
+            shown_by_yes: false,
             retention_class: RetentionClass::Standard,
             created_by_event_id: None,
             id: None,
@@ -95,6 +99,14 @@ impl PutRequest {
     #[must_use]
     pub fn sensitivity(mut self, sensitivity: Sensitivity) -> Self {
         self.sensitivity = sensitivity;
+        self
+    }
+
+    /// Let a model look at it wherever that model is, where `yes`: its
+    /// person's, or that of what it is made of.
+    #[must_use]
+    pub const fn shown_by_yes(mut self, yes: bool) -> Self {
+        self.shown_by_yes = yes;
         self
     }
 
@@ -685,6 +697,7 @@ impl ArtifactStore for LocalCasArtifactStore {
             digest,
             compression,
             sensitivity: request.sensitivity,
+            shown_by_yes: request.shown_by_yes,
             storage_backend: StorageBackend::LocalCas,
             storage_key,
             // Encryption at rest is not implemented; the column exists so a

@@ -93,11 +93,22 @@ impl Lab {
 
     /// An image of the session, classed `sensitivity`.
     fn classed(&self, sensitivity: oath_core::sensitivity::Sensitivity) -> ArtifactId {
+        self.classed_and_shown(sensitivity, false)
+    }
+
+    /// The same, its person's yes letting a model be shown it where `by_yes`.
+    fn classed_and_shown(
+        &self,
+        sensitivity: oath_core::sensitivity::Sensitivity,
+        by_yes: bool,
+    ) -> ArtifactId {
         let id = self
             .store
             .put(
                 PNG,
-                PutRequest::new(ArtifactKind::Blob, "image/png").sensitivity(sensitivity),
+                PutRequest::new(ArtifactKind::Blob, "image/png")
+                    .sensitivity(sensitivity)
+                    .shown_by_yes(by_yes),
             )
             .unwrap()
             .id;
@@ -366,10 +377,15 @@ fn an_image_classed_to_stay_on_the_host_is_shown_only_to_a_route_on_the_host() {
         assert_eq!(&*shown.bytes, PNG);
     }
     let normal = lab.classed(Sensitivity::Normal);
-    for on_host in [false, true] {
-        let shown = tool
-            .view_authorized(&authorization, normal, on_host)
-            .unwrap();
+    // And one its person said a model may be shown, which is sent nowhere else for it.
+    let let_out = lab.classed_and_shown(Sensitivity::Sensitive, true);
+    for (id, on_host) in [(normal, false), (normal, true), (let_out, false)] {
+        let shown = tool.view_authorized(&authorization, id, on_host).unwrap();
         assert_eq!(&*shown.bytes, PNG);
     }
+    let opened = tool
+        .open_authorized(&authorization, let_out, false)
+        .unwrap();
+    assert!(opened.shown_by_yes && opened.sensitivity == Sensitivity::Sensitive);
+    assert!(tool.read_to_send(&authorization, let_out, 1_000).is_err());
 }

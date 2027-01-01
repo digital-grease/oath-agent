@@ -134,7 +134,7 @@ const address = () => seen?.browser.tabs.find((tab) => tab.name === seen.tab)?.a
 const told = async () => {
   if (!["WEB", "NEAR"].includes(seen.browser.pages) || body.dataset.signing || warned === which) return true;
   const yes = await box(
-    `From the first key you type here, this browser is yours at ${site()}. Given back, your agent goes on there as you: at that site and those you typed at, with no script of its own, and each change its pages would send is put to you first. What it reads there goes to its model.`,
+    `From the first key you type here, this browser is yours at ${site()}. Given back, your agent goes on there as you: at that site and those you typed at, with no script of its own, and each change its pages would send is put to you first. What it reads there goes to its model, pictures and files it takes there too.`,
     { yes: "Type here", no: "Not now" },
   );
   if (yes !== null) warned = which;

@@ -793,8 +793,8 @@ fn browsers_question(
     Some(match capability.as_str() {
         "browser.signed_in" => format!(
             "its browser would open {to} signed in as you, and go nowhere else{} ({capability}): \
-             what it reads there goes to its model, and each change a page there would send is \
-             put to you first; {steps}",
+             what it reads there goes to its model, pictures and files it takes there too, and \
+             each change a page there would send is put to you first; {steps}",
             if through.is_empty() {
                 String::new()
             } else {

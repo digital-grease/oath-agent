@@ -21,7 +21,7 @@ const ENTITY: &str = "artifact";
 
 const COLUMNS: &str = "id, kind, mime_type, size, digest, compression, sensitivity, \
                        storage_backend, storage_key, encryption, retention_class, \
-                       created_by_event_id, created_at, content_state, purged_at";
+                       created_by_event_id, created_at, content_state, purged_at, shown_by_yes";
 
 /// An artifact eligible for collection, with the reason it qualified.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -111,8 +111,9 @@ pub(crate) fn insert(tx: &Transaction<'_>, artifact: &Artifact) -> StoreResult<(
     let result = tx.execute(
         "INSERT INTO artifacts (id, kind, mime_type, size, digest, compression, sensitivity,
                                 storage_backend, storage_key, encryption, retention_class,
-                                created_by_event_id, created_at, content_state, purged_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                                created_by_event_id, created_at, content_state, purged_at,
+                                shown_by_yes)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
         params![
             artifact.id.to_string(),
             enum_to_sql(&artifact.kind)?,
@@ -133,6 +134,7 @@ pub(crate) fn insert(tx: &Transaction<'_>, artifact: &Artifact) -> StoreResult<(
             artifact.created_at.to_rfc3339(),
             enum_to_sql(&artifact.content_state)?,
             artifact.purged_at.map(|t| t.to_rfc3339()),
+            artifact.shown_by_yes,
         ],
     );
     match result {
@@ -309,6 +311,7 @@ fn from_row(row: &rusqlite::Row<'_>) -> StoreResult<Artifact> {
         purged_at: opt_text(row, 14)?
             .map(|raw| timestamp_from_sql(TABLE, "purged_at", &raw))
             .transpose()?,
+        shown_by_yes: column(row, 15)?,
     })
 }
 

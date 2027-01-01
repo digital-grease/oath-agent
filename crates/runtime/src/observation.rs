@@ -256,6 +256,10 @@ pub struct PendingImage {
     /// reaches at a loopback or a private address. None until read, and an
     /// image whose class is not known is never attached.
     pub sensitivity: Option<oath_core::sensitivity::Sensitivity>,
+    /// Whether its person's yes lets a model be shown it wherever that model is,
+    /// whatever its class: so of every one of them that is classed above
+    /// `NORMAL`.
+    pub shown_by_yes: bool,
     /// Why it is not sent after all, when it is not: no route that takes an
     /// image could be had for the call.
     pub withheld: Option<String>,
@@ -276,6 +280,7 @@ impl PendingImage {
         Self {
             viewed,
             sensitivity: None,
+            shown_by_yes: false,
             withheld: None,
             asks: true,
             outdated: false,
@@ -287,6 +292,7 @@ impl PendingImage {
         &self,
         sensitivity: oath_core::sensitivity::Sensitivity,
     ) -> impl Iterator<Item = oath_core::context::Attachment> {
+        let shown_by_yes = self.shown_by_yes;
         self.viewed.iter().map(move |viewed| {
             use oath_core::inference::Modality;
             use oath_execution::capability::artifact::Sight;
@@ -304,6 +310,7 @@ impl PendingImage {
                 modality,
                 mime_type: viewed.essence().to_owned(),
                 sensitivity,
+                shown_by_yes,
                 pixels,
                 closely: viewed.closely,
                 whole,
@@ -1160,6 +1167,7 @@ mod tests {
                 ),
             )],
             sensitivity: Some(oath_core::sensitivity::Sensitivity::Normal),
+            shown_by_yes: false,
             withheld: withheld.map(str::to_owned),
             asks: true,
             outdated: false,

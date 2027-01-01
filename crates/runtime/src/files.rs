@@ -236,6 +236,8 @@ struct Source {
     name: String,
     artifact_id: ArtifactId,
     sensitivity: Sensitivity,
+    /// Whether its person's yes lets a model be shown it wherever that model is.
+    shown_by_yes: bool,
 }
 
 /// What a model is shown of a picture.
@@ -279,6 +281,7 @@ fn as_shown(facts: ImageFacts, bytes: &[u8], region: Option<Region>) -> Result<S
 struct Kept<'s> {
     store: &'s dyn ArtifactStore,
     sensitivity: Sensitivity,
+    shown_by_yes: bool,
     artifacts: Vec<ArtifactId>,
     viewed: Vec<Arc<Viewed>>,
     /// What other models it asked were paid.
@@ -290,7 +293,9 @@ impl Kept<'_> {
     fn put(&mut self, bytes: &[u8], media_type: &str) -> Result<ArtifactId, CapabilityError> {
         let kept = self.store.put(
             bytes,
-            PutRequest::new(ArtifactKind::Blob, media_type).sensitivity(self.sensitivity),
+            PutRequest::new(ArtifactKind::Blob, media_type)
+                .sensitivity(self.sensitivity)
+                .shown_by_yes(self.shown_by_yes),
         )?;
         self.artifacts.push(kept.id);
         Ok(kept.id)
@@ -381,6 +386,7 @@ impl ToolCatalog {
                     artifact_id: kept.id,
                     // Read for the model by its own authority.
                     sensitivity: Sensitivity::Normal,
+                    shown_by_yes: false,
                 }
             }
             (None, Some(artifact_id)) => {
@@ -395,6 +401,7 @@ impl ToolCatalog {
                     name: request.called.clone().unwrap_or_default(),
                     artifact_id,
                     sensitivity: opened.sensitivity,
+                    shown_by_yes: opened.shown_by_yes,
                 }
             }
             (None, None) => return Err(refused("is not named")),
@@ -402,6 +409,7 @@ impl ToolCatalog {
         let mut kept = Kept {
             store: store.as_ref(),
             sensitivity: source.sensitivity,
+            shown_by_yes: source.shown_by_yes,
             artifacts,
             viewed: Vec::new(),
             spent: Vec::new(),
@@ -569,6 +577,7 @@ pub(crate) fn page_tokens(cost: impl Fn(&oath_core::context::Attachment) -> u64)
             modality: oath_core::inference::Modality::Image,
             mime_type: "image/png".to_owned(),
             sensitivity: Sensitivity::Normal,
+            shown_by_yes: false,
             // As an A4 sheet's sides are to each other.
             pixels: Some(oath_core::image::Pixels {
                 width: side * 70 / 99,
@@ -989,6 +998,7 @@ async fn written_down(
         let recording = crate::hearing::Recording {
             artifact_id: source.artifact_id,
             sensitivity: source.sensitivity,
+            shown_by_yes: source.shown_by_yes,
             sound,
         };
         let spent = |all: &[oath_core::inference::Usage]| {
@@ -1664,6 +1674,7 @@ mod tests {
             name: "talks/Costs 2026.docx".to_owned(),
             artifact_id: ArtifactId::generate(),
             sensitivity: Sensitivity::Normal,
+            shown_by_yes: false,
         }
     }
 

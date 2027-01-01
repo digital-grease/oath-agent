@@ -156,11 +156,23 @@ impl Lab {
 
     /// A PNG classed `sensitivity`, referenced by `session_id`'s events.
     pub(crate) fn image(&self, session_id: SessionId, sensitivity: Sensitivity) -> ArtifactId {
+        self.image_shown(session_id, sensitivity, false)
+    }
+
+    /// The same, its person's yes letting a model be shown it where `by_yes`.
+    fn image_shown(
+        &self,
+        session_id: SessionId,
+        sensitivity: Sensitivity,
+        by_yes: bool,
+    ) -> ArtifactId {
         let id = self
             .artifacts
             .put(
                 PNG,
-                PutRequest::new(ArtifactKind::Blob, "image/png").sensitivity(sensitivity),
+                PutRequest::new(ArtifactKind::Blob, "image/png")
+                    .sensitivity(sensitivity)
+                    .shown_by_yes(by_yes),
             )
             .unwrap()
             .id;
@@ -494,6 +506,63 @@ async fn a_sensitive_image_reaches_a_live_model_at_a_loopback_address() {
     assert!(
         lab.asked(&manifests[1]).1,
         "its call asked for a local route"
+    );
+}
+
+// One its person said a model may be shown asks for no local route, though it is classed as it
+// was; and what is cut from it, an artifact of its own, is classed and let out as it is.
+#[tokio::test]
+async fn an_image_its_person_let_be_shown_asks_for_no_local_route_nor_does_a_part_of_it() {
+    let lab = Lab::new();
+    let session = lab.session().await;
+    let image = lab.image_shown(session, Sensitivity::Sensitive, true);
+    let (url, seen) = messages_api(vec![
+        message(
+            json!([{ "type": "tool_use", "id": "t1", "name": "artifact_view",
+                     "input": { "artifact_id": image } },
+                   { "type": "tool_use", "id": "t2", "name": "artifact_view",
+                     "input": { "artifact_id": image, "region": [0, 0, 1000, 1000] } }]),
+            "tool_use",
+        ),
+        message(
+            json!([{ "type": "text", "text": "a single pixel" }]),
+            "end_turn",
+        ),
+    ])
+    .await;
+    let host = lab.runtime(anthropic(url, &[Modality::Text, Modality::Image]));
+    let outcome = host
+        .prompt(session, "what does the plot show?", Cancellation::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        outcome.outcome,
+        LoopOutcome::TurnComplete,
+        "{:?}",
+        outcome.failure
+    );
+    let sent = seen.lock().unwrap().clone();
+    assert_eq!(images_in(&sent[1]).len(), 2, "{}", sent[1]);
+    let manifests = lab.manifests(session);
+    assert_eq!(
+        lab.asked(&manifests[1]),
+        (vec![Modality::Text, Modality::Image], false)
+    );
+    let kept: Vec<(String, bool)> = lab
+        .db
+        .reader()
+        .unwrap()
+        .prepare("SELECT sensitivity, shown_by_yes FROM artifacts WHERE mime_type = 'image/png'")
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(kept.len(), 2, "itself, and its part: {kept:?}");
+    assert!(
+        kept.iter()
+            .all(|(class, shown)| class == "SENSITIVE" && *shown),
+        "{kept:?}"
     );
 }
 

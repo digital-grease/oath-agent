@@ -1311,6 +1311,7 @@ fn with_images(sides: &[u32]) -> InferenceRequest {
                 modality: Modality::Image,
                 mime_type: "image/png".into(),
                 sensitivity: oath_core::sensitivity::Sensitivity::Normal,
+                shown_by_yes: false,
                 pixels: None,
                 closely: false,
                 whole: None,

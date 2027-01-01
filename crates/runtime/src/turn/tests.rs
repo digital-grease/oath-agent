@@ -305,9 +305,9 @@ fn an_images_class_is_read_before_each_compilation_never_lowered_and_unread_with
         .collect();
     let read = |id| {
         if id == ids[0] {
-            Some(Sensitivity::Sensitive)
+            Some((Sensitivity::Sensitive, false))
         } else if id == ids[1] {
-            Some(Sensitivity::Normal)
+            Some((Sensitivity::Normal, false))
         } else {
             None
         }
@@ -321,14 +321,45 @@ fn an_images_class_is_read_before_each_compilation_never_lowered_and_unread_with
     // Read again lower, it is not lowered; read again higher, raised.
     crate::looks::reclass(results.iter_mut(), |id| {
         Some(if id == ids[0] {
-            Sensitivity::Normal
+            (Sensitivity::Normal, false)
         } else {
-            Sensitivity::SecretAdjacent
+            (Sensitivity::SecretAdjacent, false)
         })
     });
     assert_eq!(class(&results[0]), Some(Sensitivity::Sensitive));
     assert_eq!(class(&results[1]), Some(Sensitivity::SecretAdjacent));
     assert_eq!(class(&results[2]), None, "a withheld one is left as it is");
+}
+
+// A person's yes to its being shown lets an image go to a model anywhere, whatever it is
+// classed; one shown beside another they said nothing of stays with it.
+#[test]
+fn an_image_its_person_let_be_shown_asks_for_no_local_model() {
+    use oath_core::sensitivity::Sensitivity;
+    let local = |result: &crate::observation::Observation| {
+        let pending = result.image.as_ref().unwrap();
+        pending
+            .attachments(pending.sensitivity.unwrap())
+            .any(|attachment| attachment.stays_on_host())
+    };
+    let mut results = [waiting(None), waiting(None), waiting(None)];
+    let other = waiting(None).image.unwrap().viewed.remove(0);
+    let unsaid = other.artifact_id;
+    results[2].image.as_mut().unwrap().viewed.push(other);
+    let kept = results[1].image.as_ref().unwrap().viewed[0].artifact_id;
+    crate::looks::reclass(results.iter_mut(), |id| {
+        Some((Sensitivity::Sensitive, id != kept && id != unsaid))
+    });
+    assert!(!local(&results[0]));
+    assert!(local(&results[1]));
+    assert!(local(&results[2]));
+    // One that may go nowhere else gives way alone.
+    assert!(crate::looks::withhold(
+        &mut results,
+        &no_route(oath_inference::routing::LOCAL_REQUIRED)
+    ));
+    assert_eq!(withheld(&results[0]), None);
+    assert!(withheld(&results[1]).unwrap().contains("classed SENSITIVE"));
 }
 
 // A question about a process's own authority says what a person would approve,

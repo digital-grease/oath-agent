@@ -229,3 +229,67 @@ fn the_build_cache_is_among_the_directories_no_session_works_in() {
         assert!(refused.to_string().contains("build cache"), "{refused}");
     }
 }
+
+// What is run for a person outside every sandbox is no agent's to write: their notifier and the
+// script it is given, their browser, and what opens a file for them.
+#[test]
+fn no_session_works_in_a_folder_that_holds_what_is_run_for_its_person() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = |name: &str| {
+        let folder = dir.path().join(name);
+        std::fs::create_dir_all(&folder).unwrap();
+        folder
+    };
+    let (told, script, browser, editor, other) = (
+        folder("told"),
+        folder("script"),
+        folder("browser"),
+        folder("editor"),
+        folder("other"),
+    );
+    let within = |folder: &std::path::Path, name: &str| folder.join(name).display().to_string();
+    let config = |notify: Vec<String>| {
+        oath_runtime::RuntimeConfig::new(
+            dir.path().join("work"),
+            oath_runtime::ModelSource::Scripted {
+                script: "[]".to_owned(),
+            },
+        )
+        .with_notify(oath_runtime::settings::NotifySettings {
+            command: Some(notify),
+            ..Default::default()
+        })
+        .with_browser(oath_runtime::browsers::BrowserSettings {
+            executable: Some(browser.join("chromium")),
+            ..Default::default()
+        })
+        .reserving_command(
+            vec![within(&editor, "open"), "{path}".to_owned()],
+            "what the shell runs for `[shell] open`",
+        )
+    };
+    let refused = |notify: Vec<String>, folder: &std::path::Path| {
+        oath_runtime::roots::reserved_for(&config(notify))
+            .check_root(folder)
+            .err()
+            .map(|refused| refused.to_string())
+    };
+    // There yet or not.
+    let own = || vec![within(&told, "ring")];
+    for (folder, what) in [
+        (&told, "[notify] command"),
+        (&browser, "[browser] executable"),
+        (&editor, "[shell] open"),
+    ] {
+        let why = refused(own(), folder).unwrap();
+        assert!(why.contains(what), "{why}");
+    }
+    let why = refused(
+        vec!["python3".to_owned(), within(&script, "ring.py")],
+        &script,
+    )
+    .unwrap();
+    assert!(why.contains("[notify] command"), "{why}");
+    assert_eq!(refused(own(), &other), None);
+    assert_eq!(refused(own(), &script), None, "it runs nothing there");
+}

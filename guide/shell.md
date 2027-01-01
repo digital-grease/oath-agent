@@ -490,7 +490,9 @@ the agent wrote. It runs outside the sandbox with the daemon's environment
 and no credential, and is ended after 10 seconds. It never answers anything:
 the agent's question waits for you however long it waits, and an approval
 left unanswered for a day lapses, which refuses its call; a notifier
-answers neither.
+answers neither. No agent works in a folder that holds the program, or a script
+it is given by its full path, since it could write what then runs as you; the
+same is so of what `[shell] open` and `[browser] executable` name.
 
 ## Themes
 

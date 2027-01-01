@@ -661,6 +661,11 @@ pub struct Attachment {
     /// before this field existed reads back as it was.
     #[serde(default, skip_serializing_if = "is_normal")]
     pub sensitivity: crate::sensitivity::Sensitivity,
+    /// Whether its person's yes lets a model be shown it wherever that model
+    /// is, whatever its class, as its artifact's record says
+    /// ([`crate::artifact::Artifact::shown_by_yes`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shown_by_yes: bool,
     /// An image's size, where it is known: what its cost is counted by.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pixels: Option<crate::image::Pixels>,
@@ -681,10 +686,10 @@ fn is_normal(sensitivity: &crate::sensitivity::Sensitivity) -> bool {
 impl Attachment {
     /// Whether it may go only to a model this host reaches at a loopback or
     /// a private address: an artifact classed `SENSITIVE` or
-    /// `SECRET_ADJACENT`.
+    /// `SECRET_ADJACENT`, with no yes of its person's to its being shown.
     #[must_use]
     pub fn stays_on_host(&self) -> bool {
-        self.sensitivity > crate::sensitivity::Sensitivity::Normal
+        self.sensitivity > crate::sensitivity::Sensitivity::Normal && !self.shown_by_yes
     }
 }
 
@@ -1108,6 +1113,7 @@ mod tests {
             modality: Modality::Image,
             mime_type: "image/png".into(),
             sensitivity,
+            shown_by_yes: false,
             pixels: None,
             closely: false,
             whole: None,
@@ -1116,6 +1122,11 @@ mod tests {
         assert!(!attachment(Sensitivity::Normal).stays_on_host());
         assert!(attachment(Sensitivity::Sensitive).stays_on_host());
         assert!(attachment(Sensitivity::SecretAdjacent).stays_on_host());
+        let let_out = Attachment {
+            shown_by_yes: true,
+            ..attachment(Sensitivity::Sensitive)
+        };
+        assert!(!let_out.stays_on_host(), "its person said it may be shown");
 
         let normal = attachment(Sensitivity::Normal);
         let written = serde_json::to_value(&normal).unwrap();

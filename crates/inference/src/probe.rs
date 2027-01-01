@@ -669,6 +669,7 @@ impl Run<'_> {
             modality: oath_core::inference::Modality::Audio,
             mime_type: "audio/wav".to_owned(),
             sensitivity: oath_core::sensitivity::Sensitivity::Normal,
+            shown_by_yes: false,
             pixels: None,
             closely: false,
             whole: Some(oath_core::look::Whole {
@@ -789,6 +790,7 @@ impl Run<'_> {
                 mime_type: "image/png".to_owned(),
                 // The probe's own image, stored nowhere: nothing classes it.
                 sensitivity: oath_core::sensitivity::Sensitivity::Normal,
+                shown_by_yes: false,
                 pixels: None,
                 closely: false,
                 whole: None,
@@ -848,6 +850,7 @@ impl Run<'_> {
                 mime_type: crate::files::PDF[0].to_owned(),
                 // As the image check's: stored nowhere, and nothing classes it.
                 sensitivity: oath_core::sensitivity::Sensitivity::Normal,
+                shown_by_yes: false,
                 pixels: None,
                 closely: false,
                 whole: Some(oath_core::look::Whole {

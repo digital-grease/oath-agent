@@ -587,7 +587,8 @@ impl List<'_> {
     }
 
     /// How what is kept of its pages is classed: where its person is signed in it is theirs, as
-    /// what a private integration answers is.
+    /// what a private integration answers is, and goes to nobody for it. Their agent's model may
+    /// look at it all the same: the yes that lets it read there says so.
     const fn classed(&self) -> oath_core::sensitivity::Sensitivity {
         if self.as_them_at.is_some() {
             oath_core::sensitivity::Sensitivity::Sensitive
@@ -621,7 +622,8 @@ impl List<'_> {
             .put(
                 &bytes,
                 PutRequest::new(oath_core::artifact::ArtifactKind::Blob, &media_type)
-                    .sensitivity(self.classed()),
+                    .sensitivity(self.classed())
+                    .shown_by_yes(self.as_them_at.is_some()),
             )
             .map_err(|error| Cut::Said(format!("it was not kept: {error}")))?;
         let mut told = format!("kept {name}, {} bytes, as {}", bytes.len(), kept.id);
@@ -1361,7 +1363,8 @@ impl List<'_> {
                 .put(
                     &bytes,
                     PutRequest::new(oath_core::artifact::ArtifactKind::Blob, "image/png")
-                        .sensitivity(self.classed()),
+                        .sensitivity(self.classed())
+                        .shown_by_yes(self.as_them_at.is_some()),
                 )
                 .map_err(|error| failed(format!("a picture could not be kept: {error}")))?;
             artifacts.push(kept.id);
@@ -1408,7 +1411,8 @@ impl List<'_> {
                         oath_core::artifact::ArtifactKind::ResultSet,
                         "text/plain; charset=utf-8",
                     )
-                    .sensitivity(self.classed()),
+                    .sensitivity(self.classed())
+                    .shown_by_yes(self.as_them_at.is_some()),
                 )
                 .ok()
                 .map(|artifact| artifact.id);

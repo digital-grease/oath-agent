@@ -47,6 +47,8 @@ pub(crate) struct Recording {
     pub(crate) artifact_id: ArtifactId,
     /// How it is classed: one that stays on this computer goes to no server beyond it.
     pub(crate) sensitivity: Sensitivity,
+    /// Whether its person's yes lets a model be given it wherever that model is.
+    pub(crate) shown_by_yes: bool,
     /// The part, as sound.
     pub(crate) sound: Sound,
 }
@@ -132,6 +134,7 @@ fn asked(recording: Recording, most_cost_micros: Option<u64>) -> Ask {
         modality: Modality::Audio,
         mime_type: whole.essence.clone(),
         sensitivity: recording.sensitivity,
+        shown_by_yes: recording.shown_by_yes,
         pixels: None,
         closely: false,
         whole: Some(whole),

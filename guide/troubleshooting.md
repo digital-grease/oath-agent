@@ -81,7 +81,7 @@ editor.
 
 | Class | Next step |
 | --- | --- |
-| `AUTHENTICATION` | check the credential: `oath model key status` |
+| `AUTHENTICATION` | check the credential: `oath model key status` shows its name and where it is kept, and `oath model key set <name>` gives a key anew |
 | `AUTHORIZATION` | the account may not use this model |
 | `BILLING` | the account is out of credit or at a limit on its spending: put it right with the provider, or add a deployment on another account |
 | `NOT_FOUND` | the provider does not serve the model at that host: `oath model discover <deployment>` |

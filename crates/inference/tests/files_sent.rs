@@ -197,6 +197,7 @@ fn showing(whole: Whole, closely: bool) -> InferenceRequest {
         modality: Whole::modality_of(&essence).unwrap(),
         mime_type: essence.clone(),
         sensitivity: oath_core::sensitivity::Sensitivity::Normal,
+        shown_by_yes: false,
         pixels: None,
         closely,
         whole: Some(whole),
