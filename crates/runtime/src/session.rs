@@ -67,6 +67,7 @@ mod said;
 pub use said::Said;
 pub(crate) use said::{as_it_stands, heard_in, said_to, taken_back_unheard};
 mod sign_in_waits;
+mod taking;
 mod waits;
 
 pub use checkpoints::checkpoint_task_state;
@@ -565,6 +566,19 @@ pub trait SessionRuntime: Send + Sync + std::fmt::Debug {
     async fn end_idle_kernels(&self) -> usize {
         0
     }
+
+    /// What this host holds of its person's settings, in the one place every part of
+    /// it reads.
+    fn held(&self) -> &crate::held::Held;
+
+    /// Read the person's files again and hold what they say from now on, giving back what
+    /// reading them warned about.
+    ///
+    /// # Errors
+    ///
+    /// For a file that would refuse a start, nothing taken up then, and on a host that reads
+    /// none.
+    fn take_files(&self) -> RuntimeResult<Vec<String>>;
 
     /// How often a serving host looks for idle kernels, `None` for a
     /// runtime that runs none.
@@ -1178,8 +1192,8 @@ pub struct InProcessSessionRuntime {
     events: SqliteEventStore,
     artifacts: Arc<dyn ArtifactStore>,
     clock: Arc<dyn Clock>,
-    /// The host's one router, for every agent and the curator.
-    router: Arc<Router>,
+    /// What the host routes to, for every agent and its own calls.
+    models: crate::models::Models,
     /// The folders its sessions work in: the host's own, and each an editor
     /// opened a session on.
     roots: Arc<crate::roots::WorkspaceRoots>,
@@ -1193,7 +1207,7 @@ pub struct InProcessSessionRuntime {
     loopbacks: Arc<crate::loopbacks::Loopbacks>,
     browsers: crate::browsers::Browsers,
     /// What writes down what is said in a recording, where a deployment is named for it.
-    transcriber: Option<crate::hearing::Transcriber>,
+    transcriber: crate::hearing::Transcriber,
     /// The files given to each session, for its person's next message.
     given: Arc<crate::given::Held>,
     /// Each session's Python kernel, when the host runs Python.
@@ -1206,7 +1220,7 @@ pub struct InProcessSessionRuntime {
     /// that asks for it (`RuntimeConfig::undo`) and a state directory to
     /// keep the restore store. Held even with `[undo] enabled = false`, so a
     /// host's start still closes the points an earlier host left open.
-    restore: Option<Arc<crate::restore_points::RestorePoints>>,
+    undo: Option<Arc<crate::restore_points::RestorePoints>>,
     config: Arc<RuntimeConfig>,
     policy_warnings: Vec<String>,
     /// When the runtime was built, its host's start: what a daemon measures
@@ -1247,6 +1261,8 @@ pub struct InProcessSessionRuntime {
     restoring: Arc<restore::Restoring>,
     /// The agent programs at work on tasks here.
     programs: Arc<crate::program_worker::AtWork>,
+    /// Held while its person's files are taken up, one time after another.
+    taking: Arc<std::sync::Mutex<()>>,
 }
 
 /// A person's message, about to be recorded.
@@ -1623,7 +1639,8 @@ impl InProcessSessionRuntime {
             trigger_event: trigger,
         };
 
-        let estimator = self.estimator();
+        let routed = self.models.now();
+        let estimator = Self::estimator(&routed.router);
         let catalog = self.catalog_for(identity)?;
         let approvals = self.approval_desk();
         // What runs its children while its execution waits in a join.
@@ -1638,30 +1655,30 @@ impl InProcessSessionRuntime {
             writer: &self.writer,
             events: &self.events,
             artifacts: &self.artifacts,
-            router: &self.router,
+            router: &routed.router,
             catalog: &catalog,
             clock: self.clock.as_ref(),
             estimator: &estimator,
             system_policy: &self.config.system_policy,
             limits: admission.limits,
-            limits_from_settings: self.config.limits_from_settings,
+            limits_from_settings: self.config.held.now().limits_from_settings,
             admitting: Some(admission.admitting),
             intent: Some(admission.admitting.intent),
-            watched: self.config.limits,
-            default_reasoning: self.config.reasoning,
+            watched: self.config.held.now().limits,
+            default_reasoning: self.config.held.now().reasoning,
             cancellation,
             approvals: &approvals,
             python: self.python.as_deref(),
             memory: self.memory_in_effect(),
             baseline_compiler: !self.config.runs(Subsystem::ContextCompiler),
-            harness: self.config.harness,
+            harness: self.config.held.now().harness,
             starts_agent: false,
             model_slots: &self.model_slots,
-            retry_timing: self.config.retry_timing,
+            retry_timing: self.config.held.now().retry_timing,
             pause: None,
             waits: &self.waits,
             children: Some(&children),
-            instruction_names: &self.config.instruction_names,
+            instruction_names: &self.config.held.now().instruction_names,
             disk_floor: &self.config.disk_floor,
             restore: self.turn_points(checkpoint),
             commands: crate::let_go::Commands::default(),
@@ -1717,9 +1734,8 @@ impl InProcessSessionRuntime {
     fn turn_points(
         &self,
         checkpoint: Option<oath_core::ids::CheckpointId>,
-    ) -> Option<crate::restore_points::TurnPoints<'_>> {
-        self.restore
-            .as_ref()
+    ) -> Option<crate::restore_points::TurnPoints> {
+        self.restore_points()
             .filter(|points| points.enabled())
             .map(|points| crate::restore_points::TurnPoints {
                 points,
@@ -1727,10 +1743,14 @@ impl InProcessSessionRuntime {
             })
     }
 
-    /// The host's restore points, where it keeps undo: what its start's
-    /// step 8 closes.
-    pub(crate) fn restore_points(&self) -> Option<&Arc<crate::restore_points::RestorePoints>> {
-        self.restore.as_ref()
+    /// The host's restore points, where it keeps undo, by the settings held now:
+    /// a turn's as it begins, and what its start's step 8 closes.
+    pub(crate) fn restore_points(&self) -> Option<Arc<crate::restore_points::RestorePoints>> {
+        let points = self.undo.as_ref()?;
+        Some(match &self.config.held.now().undo {
+            Some(settings) => points.by(settings),
+            None => Arc::clone(points),
+        })
     }
 
     /// Whether `outcome` waits on processes alone, and one of them has
@@ -2166,7 +2186,7 @@ impl InProcessSessionRuntime {
         turn: &oath_core::session::Turn,
     ) -> RuntimeResult<crate::budget::TurnLimits> {
         let Some(id) = turn.budget_id else {
-            return Ok(self.config.limits);
+            return Ok(self.config.held.now().limits);
         };
         let allocation =
             oath_store::repository::budget::get(&self.db.reader()?, id)?.ok_or_else(|| {
@@ -2210,7 +2230,7 @@ impl InProcessSessionRuntime {
             &self.db,
             &self.writer,
             &self.clock,
-            &self.config.required_checks,
+            &self.config.held.checks(),
         ));
         // The paths its root's policy files classify as protected, which its
         // file tools write only under `workspace.protected_path_write` and
@@ -2380,7 +2400,7 @@ impl InProcessSessionRuntime {
                             &self.db,
                             &self.writer,
                             &self.clock,
-                            &self.config.required_checks,
+                            &self.config.held.checks(),
                         ),
                     )),
                 ),
@@ -2415,6 +2435,7 @@ impl InProcessSessionRuntime {
             return None;
         }
         let workspaces = self.workspaces.as_ref()?;
+        let routed = self.models.now();
         Some(
             crate::agents::AgentHost::new(
                 Arc::clone(&self.db),
@@ -2423,19 +2444,20 @@ impl InProcessSessionRuntime {
                 Arc::clone(&self.artifacts),
                 Arc::clone(&self.clock),
                 Arc::clone(workspaces),
-                self.router
+                routed
+                    .router
                     .registry()
                     .deployments()
                     .iter()
                     .map(|entry| Arc::clone(&entry.adapter))
                     .collect(),
-                self.config.limits.root_budget(),
+                self.config.held.now().limits.root_budget(),
             )
             .with_profiles({
                 let roots = Arc::clone(&self.roots);
                 Arc::new(move |workspace_id| roots.profiles(workspace_id))
             })
-            .routing(Arc::clone(&self.router), self.transcriber.is_some()),
+            .routing(routed),
         )
     }
 
@@ -2514,7 +2536,7 @@ impl InProcessSessionRuntime {
             limits: crate::budget::TurnLimits {
                 resources: limits,
                 max_tool_calls: limits.max_tool_calls,
-                ..self.config.limits
+                ..self.config.held.now().limits
             },
             wall_time: limits
                 .max_wall_time_ms
@@ -3086,13 +3108,14 @@ impl InProcessSessionRuntime {
         let _unlink = Unlink(parent.clone());
         let (cancellation, out_of_time) = child_cancellation(parent, scope.wall_time);
         let timer = cancellation.clone();
-        let estimator = self.estimator();
+        let routed = self.models.now();
+        let estimator = Self::estimator(&routed.router);
         let approvals = self.approval_desk();
         let runner = TurnRunner {
             writer: &self.writer,
             events: &self.events,
             artifacts: &self.artifacts,
-            router: &self.router,
+            router: &routed.router,
             catalog: &scope.catalog,
             clock: self.clock.as_ref(),
             estimator: &estimator,
@@ -3101,21 +3124,21 @@ impl InProcessSessionRuntime {
             limits_from_settings: false,
             admitting: None,
             intent: None,
-            watched: self.config.limits,
-            default_reasoning: self.config.reasoning,
+            watched: self.config.held.now().limits,
+            default_reasoning: self.config.held.now().reasoning,
             cancellation,
             approvals: &approvals,
             python: None,
             memory: self.memory_in_effect(),
             baseline_compiler: !self.config.runs(Subsystem::ContextCompiler),
-            harness: self.config.harness,
+            harness: self.config.held.now().harness,
             starts_agent: true,
             model_slots: &self.model_slots,
-            retry_timing: self.config.retry_timing,
+            retry_timing: self.config.held.now().retry_timing,
             pause: Some(pause),
             waits: &self.waits,
             children: None,
-            instruction_names: &self.config.instruction_names,
+            instruction_names: &self.config.held.now().instruction_names,
             disk_floor: &self.config.disk_floor,
             // A child works in its view and takes no restore point: its
             // runner's spans pass it by (`TurnRunner::open_span`).
@@ -3483,7 +3506,8 @@ impl InProcessSessionRuntime {
         let state =
             task_repo::get_state(&reader, task_id)?.ok_or(RuntimeError::TaskNotFound(task_id))?;
         let resumption = self.resumption(identity.session_id, turn, task, state)?;
-        let estimator = self.estimator();
+        let routed = self.models.now();
+        let estimator = Self::estimator(&routed.router);
         let approvals = self.approval_desk();
         if is_root {
             let handle = SessionHandle {
@@ -3504,30 +3528,30 @@ impl InProcessSessionRuntime {
                 writer: &self.writer,
                 events: &self.events,
                 artifacts: &self.artifacts,
-                router: &self.router,
+                router: &routed.router,
                 catalog: &catalog,
                 clock: self.clock.as_ref(),
                 estimator: &estimator,
                 system_policy: &self.config.system_policy,
                 limits: self.turn_limits(turn)?,
-                limits_from_settings: self.config.limits_from_settings,
+                limits_from_settings: self.config.held.now().limits_from_settings,
                 admitting: None,
                 intent: turn.intent,
-                watched: self.config.limits,
-                default_reasoning: self.config.reasoning,
+                watched: self.config.held.now().limits,
+                default_reasoning: self.config.held.now().reasoning,
                 cancellation: cancellation.clone(),
                 approvals: &approvals,
                 python: self.python.as_deref(),
                 memory: self.memory_in_effect(),
                 baseline_compiler: !self.config.runs(Subsystem::ContextCompiler),
-                harness: self.config.harness,
+                harness: self.config.held.now().harness,
                 starts_agent: false,
                 model_slots: &self.model_slots,
-                retry_timing: self.config.retry_timing,
+                retry_timing: self.config.held.now().retry_timing,
                 pause: None,
                 waits: &self.waits,
                 children: Some(&children),
-                instruction_names: &self.config.instruction_names,
+                instruction_names: &self.config.held.now().instruction_names,
                 disk_floor: &self.config.disk_floor,
                 restore: self.turn_points(None),
                 commands: crate::let_go::Commands::default(),
@@ -3559,7 +3583,7 @@ impl InProcessSessionRuntime {
             writer: &self.writer,
             events: &self.events,
             artifacts: &self.artifacts,
-            router: &self.router,
+            router: &routed.router,
             catalog: &scope.catalog,
             clock: self.clock.as_ref(),
             estimator: &estimator,
@@ -3568,21 +3592,21 @@ impl InProcessSessionRuntime {
             limits_from_settings: false,
             admitting: None,
             intent: None,
-            watched: self.config.limits,
-            default_reasoning: self.config.reasoning,
+            watched: self.config.held.now().limits,
+            default_reasoning: self.config.held.now().reasoning,
             cancellation: child_cancel,
             approvals: &approvals,
             python: None,
             memory: self.memory_in_effect(),
             baseline_compiler: !self.config.runs(Subsystem::ContextCompiler),
-            harness: self.config.harness,
+            harness: self.config.held.now().harness,
             starts_agent: false,
             model_slots: &self.model_slots,
-            retry_timing: self.config.retry_timing,
+            retry_timing: self.config.held.now().retry_timing,
             pause,
             waits: &self.waits,
             children: None,
-            instruction_names: &self.config.instruction_names,
+            instruction_names: &self.config.held.now().instruction_names,
             disk_floor: &self.config.disk_floor,
             // A child works in its view and takes no restore point: its
             // runner's spans pass it by (`TurnRunner::open_span`).
@@ -4117,7 +4141,7 @@ pub(crate) fn landlock_at_start(
 fn reader_over(
     supervisor: &ProcessSupervisor,
     config: &RuntimeConfig,
-    transcriber: Option<crate::hearing::Transcriber>,
+    transcriber: crate::hearing::Transcriber,
 ) -> Option<Arc<crate::files::Files>> {
     let (executable, room) = config.file_reader.clone()?;
     let reader = oath_execution::sandbox::reader::FileReader::new(
@@ -4287,7 +4311,7 @@ impl InProcessSessionRuntime {
                     Arc::clone(&artifacts),
                     Arc::clone(&resolver),
                     http.clone(),
-                    &config.required_checks,
+                    &config.held.checks(),
                 )
                 .with_sessions(Arc::clone(&sessions)),
             );
@@ -4299,10 +4323,10 @@ impl InProcessSessionRuntime {
             )
             .with_gateway(gateway)
             .with_mcp_sessions(sessions)
-            .with_tool_policy(config.harness.tools)
+            .with_tool_policy(config.held.now().harness.tools)
             // Its brokers hold the checks a person requires of a folder's
             // pass, as every broker the runtime builds does.
-            .with_required_checks(config.required_checks.clone())
+            .with_required_checks(config.held.checks())
             .with_state(config.state_dir.clone());
             // A remote agent's card is read through the same client.
             if let Some(http) = http {
@@ -4373,60 +4397,31 @@ impl InProcessSessionRuntime {
         // among them, reading the host's observations of each.
         let loaded = crate::models::load(&db, &writer, clock.as_ref(), &config, &resolver)?;
         let model_slots = Arc::new(tokio::sync::Semaphore::new(crate::budget::HOST_MODEL_SLOTS));
-        let router = Arc::new(
-            Router::new(loaded.registry)
-                .with_health(Arc::new(oath_inference::health::Health::new())),
-        );
-        let curator = (loaded.curates && config.model_curator).then(|| {
-            // The curator's demand is planned, as an agent's is, with the
-            // most conservative estimator of the deployments that serve it;
-            // its compilation uses the selected route's.
-            let estimator = ConservativeEstimator::serving(
-                &router,
-                &[
+        let models = crate::models::Models::new(loaded);
+        let asking = |workloads: &'static [WorkloadClass]| crate::asking::HostModel {
+            models: models.clone(),
+            workloads,
+            writer: Arc::clone(&writer),
+            clock: Arc::clone(&clock),
+            slots: Arc::clone(&model_slots),
+            held: config.held.clone(),
+        };
+        // Each is there whether or not a deployment is held that it could ask, since one may be
+        // taken up while the host runs.
+        let curator = config.model_curator.then(|| {
+            Arc::new(crate::curator::ModelCurator::new(
+                asking(&[
                     WorkloadClass::MemoryExtraction,
                     WorkloadClass::MemoryConsolidation,
-                ],
-            );
-            Arc::new(crate::curator::ModelCurator::new(
-                crate::asking::HostModel {
-                    router: Arc::clone(&router),
-                    estimator: Arc::new(estimator),
-                    writer: Arc::clone(&writer),
-                    clock: Arc::clone(&clock),
-                    slots: Arc::clone(&model_slots),
-                    retry_timing: config.retry_timing,
-                },
+                ]),
                 Arc::new(SqliteEventStore::from_writer(&writer)),
             ))
         });
-        let transcriber = loaded.transcribes.then(|| {
-            crate::hearing::Transcriber::new(crate::asking::HostModel {
-                router: Arc::clone(&router),
-                estimator: Arc::new(ConservativeEstimator::serving(
-                    &router,
-                    &[WorkloadClass::Transcription],
-                )),
-                writer: Arc::clone(&writer),
-                clock: Arc::clone(&clock),
-                slots: Arc::clone(&model_slots),
-                retry_timing: config.retry_timing,
-            })
-        });
+        let transcriber = crate::hearing::Transcriber::new(asking(&[WorkloadClass::Transcription]));
         let events = SqliteEventStore::from_writer(&writer);
         let searcher = crate::searching::Searcher::new(crate::searching::Parts {
-            settings: config.search.clone(),
-            model: crate::asking::HostModel {
-                router: Arc::clone(&router),
-                estimator: Arc::new(ConservativeEstimator::serving(
-                    &router,
-                    &[WorkloadClass::WebSearch, WorkloadClass::AgentForeground],
-                )),
-                writer: Arc::clone(&writer),
-                clock: Arc::clone(&clock),
-                slots: Arc::clone(&model_slots),
-                retry_timing: config.retry_timing,
-            },
+            held: config.held.clone(),
+            model: asking(&[WorkloadClass::WebSearch, WorkloadClass::AgentForeground]),
             db: Arc::clone(&db),
             events: Arc::new(SqliteEventStore::from_writer(&writer)),
             clock: Arc::clone(&clock),
@@ -4449,7 +4444,7 @@ impl InProcessSessionRuntime {
             &clock,
             &artifacts,
             &config,
-            roots.reserved(),
+            &roots.reserved(),
         ));
         let loopbacks = Arc::new(crate::loopbacks::Loopbacks::new(
             config.state_dir.as_deref(),
@@ -4475,7 +4470,7 @@ impl InProcessSessionRuntime {
             Arc::clone(&artifacts),
             Arc::clone(&clock),
         )
-        .with_harness(&config.harness);
+        .with_harness(&config.held.now().harness);
         if let Some(embedder) = embedder {
             memory = memory.with_embedder(embedder);
         }
@@ -4484,7 +4479,7 @@ impl InProcessSessionRuntime {
         }
         // The restore store, in the data directory a host gives as its
         // state directory, where it keeps undo.
-        let restore_store = match (&config.undo, &config.state_dir) {
+        let restore_store = match (&config.held.now().undo, &config.state_dir) {
             (Some(_), Some(dir)) => Some(Arc::new(oath_store::restore::RestoreStore::open(
                 oath_store::paths::restore_root(dir),
                 Arc::clone(&db),
@@ -4504,7 +4499,7 @@ impl InProcessSessionRuntime {
                     &artifacts,
                     &clock,
                     dir,
-                    &config.required_checks,
+                    &config.held.checks(),
                 )
                 // No change set publishes a path its root classifies as
                 // protected.
@@ -4517,7 +4512,7 @@ impl InProcessSessionRuntime {
                 .map_err(oath_execution::isolation::WorkspaceError::from)
             })
             .transpose()?;
-        let restore = match (&config.undo, &workspaces, restore_store) {
+        let restore = match (&config.held.now().undo, &workspaces, restore_store) {
             (Some(settings), Some(workspaces), Some(store)) => {
                 Some(Arc::new(crate::restore_points::RestorePoints::new(
                     Arc::clone(&db),
@@ -4539,7 +4534,7 @@ impl InProcessSessionRuntime {
             events,
             artifacts,
             clock,
-            router,
+            models,
             roots,
             files: reader_over(&supervisor, &config, transcriber.clone()),
             searcher,
@@ -4551,7 +4546,7 @@ impl InProcessSessionRuntime {
             python: None,
             memory,
             workspaces,
-            restore,
+            undo: restore,
             config: Arc::new(config),
             policy_warnings,
             default_refusal,
@@ -4566,6 +4561,7 @@ impl InProcessSessionRuntime {
             client_sign_ins: crate::client_sign_in::ClientSignIns::default(),
             restoring: Arc::default(),
             programs: Arc::default(),
+            taking: Arc::default(),
         };
         built.python = built.python_host().map(Arc::new);
         built.launch_local_servers();
@@ -4747,7 +4743,7 @@ impl InProcessSessionRuntime {
                 Arc::clone(&self.supervisor),
                 self.roots.directories(),
                 Some(data_dir.clone()),
-                self.config.kernels,
+                self.config.held.clone(),
                 Arc::clone(&self.loopbacks),
             )
         })
@@ -4885,7 +4881,7 @@ impl InProcessSessionRuntime {
             &self.clock,
             &self.artifacts,
             &self.config,
-            self.roots.reserved(),
+            &self.roots.reserved(),
         ));
         // Built before any session ran, so no kernel or server is lost by
         // this.
@@ -5119,7 +5115,7 @@ impl InProcessSessionRuntime {
             &self.db,
             &self.writer,
             &self.clock,
-            &self.config.required_checks,
+            &self.config.held.checks(),
         ));
         let context = oath_execution::CapabilityContext {
             principal_id: identity.principal_id,
@@ -5184,7 +5180,7 @@ impl InProcessSessionRuntime {
                 agent_id: identity.agent_id,
                 workspace_id: identity.workspace_id,
             },
-            &self.config.granted_capabilities,
+            &self.config.held.now().granted,
             self.clock.now(),
         )
     }
@@ -5293,7 +5289,7 @@ impl InProcessSessionRuntime {
             &self.db,
             &self.writer,
             &self.clock,
-            &self.config.required_checks,
+            &self.config.held.checks(),
         );
         let capability: oath_core::capability::Capability = "workspace.publish"
             .parse()
@@ -5327,7 +5323,7 @@ impl InProcessSessionRuntime {
             Arc::clone(&self.clock),
         )
         .with_artifacts(Arc::clone(&self.artifacts))
-        .with_required_checks(self.config.required_checks.shared());
+        .with_required_checks(self.config.held.checks().shared());
         let asked = desk
             .raise(
                 &request,
@@ -5640,7 +5636,7 @@ impl InProcessSessionRuntime {
                             &self.db,
                             &self.writer,
                             &self.clock,
-                            &self.config.required_checks,
+                            &self.config.held.checks(),
                         ),
                     )),
                 ),
@@ -5660,7 +5656,7 @@ impl InProcessSessionRuntime {
                             &self.db,
                             &self.writer,
                             &self.clock,
-                            &self.config.required_checks,
+                            &self.config.held.checks(),
                         ),
                     ))
                     .with_launches(self.process_secrets(), Arc::clone(&self.supervisor)),
@@ -5681,9 +5677,9 @@ impl InProcessSessionRuntime {
     /// most conservative of the deployments that serve an agent's turn, a
     /// verifier's included.
     /// Final compilation estimates with the selected deployment's own.
-    fn estimator(&self) -> ConservativeEstimator {
+    fn estimator(router: &Router) -> ConservativeEstimator {
         ConservativeEstimator::serving(
-            &self.router,
+            router,
             &[
                 WorkloadClass::AgentForeground,
                 WorkloadClass::AgentSubtask,
@@ -5958,6 +5954,14 @@ impl SessionRuntime for InProcessSessionRuntime {
         }
     }
 
+    fn held(&self) -> &crate::held::Held {
+        &self.config.held
+    }
+
+    fn take_files(&self) -> RuntimeResult<Vec<String>> {
+        self.take_up_files()
+    }
+
     fn idle_kernel_look(&self) -> Option<std::time::Duration> {
         self.python
             .as_ref()
@@ -6058,7 +6062,7 @@ impl SessionRuntime for InProcessSessionRuntime {
     }
 
     fn default_reasoning(&self) -> Option<oath_core::inference::ReasoningIntensity> {
-        self.config.reasoning
+        self.config.held.now().reasoning
     }
 
     fn pending_sign_ins(&self, session_id: SessionId) -> RuntimeResult<Vec<PendingSignIn>> {
@@ -6075,7 +6079,7 @@ impl SessionRuntime for InProcessSessionRuntime {
             &self.db,
             self.clock.as_ref(),
             &root,
-            &self.config.instruction_names,
+            &self.config.held.now().instruction_names,
         )
     }
 
@@ -6807,7 +6811,7 @@ impl InProcessSessionRuntime {
         if task.workspace_spec.mode != oath_core::workspace::WorkspaceMode::Ephemeral {
             return Vec::new();
         }
-        let required = self.config.required_checks.shared();
+        let required = self.config.held.checks().shared();
         let mut out: Vec<String> = Vec::new();
         for changeset in task.context_spec.changesets() {
             match oath_execution::publication::required_of(
@@ -6842,7 +6846,7 @@ impl InProcessSessionRuntime {
             Arc::clone(&self.clock),
         )
         .with_artifacts(Arc::clone(&self.artifacts))
-        .with_required_checks(self.config.required_checks.shared())
+        .with_required_checks(self.config.held.checks().shared())
     }
 
     /// The session's latest turn, if it is waiting.
@@ -7759,7 +7763,7 @@ impl InProcessSessionRuntime {
             id: self.writer.ids().next(),
             owner: oath_core::budget::BudgetOwner::Agent(agent_id),
             parent_budget_id: None,
-            limits: self.config.limits.root_budget(),
+            limits: self.config.held.now().limits.root_budget(),
             max_no_progress_iterations: None,
             created_at: now,
         };

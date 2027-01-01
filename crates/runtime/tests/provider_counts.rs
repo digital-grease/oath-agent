@@ -163,7 +163,7 @@ impl Lab {
             )
             .unwrap(),
         );
-        let mut config = RuntimeConfig::new(folder, ModelSource::Configured)
+        let config = RuntimeConfig::new(folder, ModelSource::Configured)
             .with_disk_floor(oath_runtime::disk::DiskFloor::ample_for_tests())
             .granting(tool_capabilities())
             .unwrap()
@@ -172,7 +172,9 @@ impl Lab {
                 user: Some(config),
                 project: false,
             });
-        config.limits.resources.max_input_tokens = ceiling;
+        config
+            .held
+            .take(|held| held.limits.resources.max_input_tokens = ceiling);
         let rt = InProcessSessionRuntime::with_credential_resolver(
             db,
             Arc::clone(&writer),

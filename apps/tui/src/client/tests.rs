@@ -678,7 +678,7 @@ fn the_transcript_draws_a_held_task_and_a_changed_configuration() {
     assert!(shown.contains(&format!("held      {line}")), "{shown}");
     assert!(shown.contains(&format!("  {line}")), "{shown}");
     assert!(
-        shown.contains("changed since the daemon started: /home/pat/.config/oath/models.toml"),
+        shown.contains("changed since the daemon read it: /home/pat/.config/oath/models.toml"),
         "{shown}"
     );
 }

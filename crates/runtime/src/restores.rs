@@ -887,8 +887,14 @@ pub(crate) fn settle_folders(
     // What each journal's root's policy files classify, read as the host
     // reads a root it has not opened; a root whose files cannot be read
     // waits for a later start, never scanned by the built-in list alone.
-    let classified =
-        crate::roots::RootDirectories::reading(Arc::clone(db), Arc::clone(clock), policy.clone());
+    // Read for what is secret: what may be written was judged as each
+    // journal's restore was planned, so the configuration is not looked for.
+    let classified = crate::roots::RootDirectories::reading(
+        Arc::clone(db),
+        Arc::clone(clock),
+        policy.clone(),
+        oath_execution::held::Held::default(),
+    );
     let waiting: Vec<RestoreJournal> = waiting
         .into_iter()
         .filter(

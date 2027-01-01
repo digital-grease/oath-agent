@@ -10,8 +10,11 @@
 //! honoured before trust since it restricts. A path is classified when it, or a
 //! directory it lies within, matches one. A fourth fixed kind, an editor's
 //! settings ([`EDITOR_CONFIGURATIONS`]), is treated as a classified path is,
-//! whatever the policy files say. Nothing else is protected unless a policy
-//! file says so.
+//! whatever the policy files say. A fifth is a file the person's own oath
+//! configuration is a link to, among their dotfiles, with every link on the way
+//! to it ([`ProtectedPathKind::PersonConfiguration`]): treated as a classified
+//! path is, and written by no agent whatever it is granted. Nothing else is
+//! protected unless a policy file says so.
 //!
 //! # Two planes
 //!
@@ -62,6 +65,18 @@
 //! to keep it. A path created after launch was never bound, so the process
 //! could write it, whoever made it: it is quarantined too.
 //!
+//! # The person's configuration
+//!
+//! A person saves theirs while a process runs, and most editors save by
+//! putting another file in the place of the one that was there. That takes
+//! away whatever was mounted over it in a sandbox, so a file bound read-only
+//! by itself is writable from then on. So the directory it lies in is bound
+//! instead, which holds whatever is put in it, and where that is
+//! the workspace's own root the whole workspace is read-only to the process.
+//! The walk afterwards then knows whose a file is: one in the directory that
+//! was bound is the person's and is left, and one in another at its place is
+//! the process's and is quarantined.
+//!
 //! A process could hide what it made from the walk by taking its owner's
 //! read or search away from the directory holding it (`chmod 000 sub`), or
 //! keep it where it is by taking write away. The launch refuses such a
@@ -97,6 +112,7 @@ use rustix::fs::{AtFlags, FileType, Mode, OFlags, RenameFlags};
 
 use crate::broker::{CapabilityBroker, CapabilityRequest};
 use crate::capability::CapabilityContext;
+use crate::reserved::KeptHere;
 
 /// The most protected paths one launch binds read-only, past which the
 /// launch is refused.
@@ -214,6 +230,17 @@ pub fn editor_configuration(relative: &str) -> Option<String> {
 pub struct ClassifiedPaths {
     globs: Arc<RwLock<Arc<Vec<String>>>>,
     secrets: crate::secret_paths::SecretPaths,
+    configuration: Option<Arc<LinkedConfiguration>>,
+}
+
+/// What of the configuration is kept in one root, a link in its own folder leading to it.
+#[derive(Debug)]
+struct LinkedConfiguration {
+    root: PathBuf,
+    /// What the host keeps from every agent, which knows where the configuration is.
+    reserved: crate::held::Held<crate::reserved::ReservedDirectories>,
+    /// As it was found when last looked for, relative to the root.
+    found: RwLock<Arc<Vec<KeptHere>>>,
 }
 
 impl ClassifiedPaths {
@@ -233,6 +260,64 @@ impl ClassifiedPaths {
         let classified = Self::of(["**".to_owned()]);
         classified.replace_secrets(vec!["**".to_owned()], Vec::new());
         classified
+    }
+
+    /// The same, for the root at `root`: a file there that the configuration `reserved` knows of
+    /// is a link to is no agent's to write.
+    #[must_use]
+    pub fn keeping_configuration(
+        mut self,
+        root: &Path,
+        reserved: crate::held::Held<crate::reserved::ReservedDirectories>,
+    ) -> Self {
+        self.configuration = Some(Arc::new(LinkedConfiguration {
+            root: root.to_path_buf(),
+            reserved,
+            found: RwLock::default(),
+        }));
+        self.look_again();
+        self
+    }
+
+    /// Look for the root's files the configuration is a link to: a person links one while a host
+    /// runs, so before each thing judged by them.
+    pub fn look_again(&self) {
+        if let Some(linked) = &self.configuration {
+            let found = linked.reserved.now().linked_within(&linked.root);
+            *linked
+                .found
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(found);
+        }
+    }
+
+    /// Whether `directory` is the root the configuration is kept in.
+    fn is_root(&self, directory: &Path) -> bool {
+        self.configuration.as_ref().is_some_and(|linked| {
+            match (directory.canonicalize(), linked.root.canonicalize()) {
+                (Ok(directory), Ok(root)) => directory == root,
+                // One that cannot be told apart is taken for it.
+                _ => true,
+            }
+        })
+    }
+
+    fn configuration(&self) -> Arc<Vec<KeptHere>> {
+        self.configuration.as_ref().map_or_else(Arc::default, |c| {
+            Arc::clone(
+                &c.found
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            )
+        })
+    }
+
+    /// Whether `relative`, a workspace-relative path, is one the configuration is a link to, or
+    /// lies within one, as last looked for.
+    #[must_use]
+    pub fn is_configuration(&self, relative: &str) -> bool {
+        let relative = relative.to_lowercase();
+        (self.configuration().iter()).any(|kept| within(&relative, &kept.relative.to_lowercase()))
     }
 
     /// The secret paths, the built-in list until policy files are read.
@@ -279,10 +364,13 @@ impl ClassifiedPaths {
     /// Whether `relative`, a workspace-relative path, is classified: it or
     /// a directory it lies within matches a glob, or it is an editor's
     /// settings, the fourth fixed kind, which is treated as a classified path
-    /// is whatever the policy files say ([`editor_configuration`]).
+    /// is whatever the policy files say ([`editor_configuration`]), or one the
+    /// configuration is a link to ([`Self::is_configuration`]).
     #[must_use]
     pub fn classifies(&self, relative: &str) -> bool {
-        classified_by(&self.globs(), relative) || editor_configuration(relative).is_some()
+        classified_by(&self.globs(), relative)
+            || editor_configuration(relative).is_some()
+            || self.is_configuration(relative)
     }
 
     /// The classified path a write to `relative` reaches, the shortest: the
@@ -430,7 +518,9 @@ impl Protection {
     }
 
     fn rules(&self, context: &CapabilityContext) -> Rules {
+        self.classified.look_again();
         Rules {
+            configuration: self.classified.configuration(),
             globs: self.classified.globs(),
             broker: self.broker.clone(),
             context: Some(*context),
@@ -454,6 +544,8 @@ pub fn protected_path_write() -> Capability {
 #[derive(Debug, Clone)]
 struct Rules {
     globs: Arc<Vec<String>>,
+    /// The root's files and directories the person's configuration is a link to.
+    configuration: Arc<Vec<KeptHere>>,
     broker: Option<Arc<dyn CapabilityBroker>>,
     context: Option<CapabilityContext>,
     /// What makes a path secret: judged at launch alone.
@@ -724,6 +816,8 @@ type LaunchPaths = (Vec<FoundPath>, Vec<Channel>, Vec<DirectoryStamp>);
 struct Mover<'a> {
     /// What the launch bound, by place.
     bound: HashMap<&'a str, &'a Bound>,
+    /// The directories it bound for the person's configuration.
+    kept: &'a [Kept],
     quarantine: &'a Quarantine,
     process_id: ProcessId,
     /// The walk's number, asked for only once something is to be moved.
@@ -1142,9 +1236,19 @@ impl<'a> Walk<'a> {
         let editor = protects
             && self.rules.editors
             && name.to_str().is_some_and(is_editor_configuration_name);
+        // A file of the person's configuration, which no grant opens. At launch
+        // the directory it lies in is bound, not it (`keep_configuration`).
+        let configuration = protects
+            && !self.launching()
+            && self
+                .rules
+                .configuration
+                .iter()
+                .any(|kept| kept.relative == self.path);
         let classified = protects
             && (within
                 || editor
+                || configuration
                 || self
                     .rules
                     .globs
@@ -1153,7 +1257,9 @@ impl<'a> Walk<'a> {
         let kind = if classified {
             // Classified: it or a directory it lies within matches, each
             // directory on the way judged on its own way down.
-            if self.rules.granted(&self.path) {
+            if configuration {
+                Some(ProtectedPathKind::PersonConfiguration)
+            } else if self.rules.granted(&self.path) {
                 child_within = true;
                 None
             } else if editor {
@@ -1695,11 +1801,20 @@ impl<'a> Walk<'a> {
             }
             return Ok(());
         };
-        if mover
-            .bound
-            .get(self.path.as_str())
-            .is_some_and(|bound| bound.identity.is_none_or(|known| known == identity))
-        {
+        let whose = if kind == ProtectedPathKind::PersonConfiguration {
+            let directory = parent_of(&self.path);
+            let here = self.frames.last().map(|f| f.identity);
+            mover.kept.iter().any(|kept| {
+                (kept.relative == directory && Some(kept.identity) == here)
+                    || (kept.relative == self.path && kept.identity == identity)
+            })
+        } else {
+            mover
+                .bound
+                .get(self.path.as_str())
+                .is_some_and(|bound| bound.identity.is_none_or(|known| known == identity))
+        };
+        if whose {
             return Ok(());
         }
         // The fault matrix's host killed during a walk afterwards: something
@@ -2312,6 +2427,7 @@ fn after_walk(
         found: Vec::new(),
         mover: Some(Mover {
             bound,
+            kept: &launch.kept,
             quarantine,
             process_id,
             number,
@@ -2426,8 +2542,12 @@ pub struct ProtectedLaunch {
     root: PathBuf,
     rules: Rules,
     bound: Vec<Bound>,
+    kept: Vec<Kept>,
     masked: Vec<Mask>,
     writable: bool,
+    /// For a workspace asked for writable that is read-only, the person's
+    /// configuration lying in its root: whether the root holds a `.git`.
+    narrowed: Option<bool>,
 }
 
 /// One path a launch masks, relative to the workspace's root, and how: a secret
@@ -2468,6 +2588,68 @@ struct Bound {
     identity: Option<(u64, u64)>,
 }
 
+/// A directory a file of the person's configuration lies in, bound read-only
+/// whole or lying within one that is.
+#[derive(Debug, Clone)]
+struct Kept {
+    /// Where, relative to the workspace's root; empty for the root itself.
+    relative: String,
+    identity: (u64, u64),
+    /// Held while the process may run, so that no other directory is given
+    /// its inode's number.
+    _held: Arc<OwnedFd>,
+}
+
+/// The directory `relative` lies in, empty for the root.
+fn parent_of(relative: &str) -> &str {
+    relative.rsplit_once('/').map_or("", |(parent, _)| parent)
+}
+
+/// The directories under `root` the person's configuration is, or a file of
+/// it lies in, those that are there, each opened from the root through no
+/// link.
+fn kept_directories(root: &Path, configuration: &[KeptHere]) -> Result<Vec<Kept>, WalkRefusal> {
+    let directories: std::collections::BTreeSet<&str> = configuration
+        .iter()
+        .map(|kept| {
+            if kept.directory {
+                kept.relative.as_str()
+            } else {
+                parent_of(&kept.relative)
+            }
+        })
+        .collect();
+    let io = |relative: &str, errno: rustix::io::Errno| {
+        WalkRefusal::Io(format!("{relative}: {}", std::io::Error::from(errno)))
+    };
+    let top = rustix::fs::open(root, HANDLE, Mode::empty()).map_err(|e| io(".", e))?;
+    let mut kept = Vec::new();
+    for relative in directories {
+        let at = if relative.is_empty() { "." } else { relative };
+        let opened = rustix::fs::openat2(
+            &top,
+            at,
+            HANDLE,
+            Mode::empty(),
+            rustix::fs::ResolveFlags::BENEATH | rustix::fs::ResolveFlags::NO_SYMLINKS,
+        );
+        let held = match opened {
+            Ok(held) => held,
+            // Not there: a process may make it, and what of the
+            // configuration it puts in it is set aside.
+            Err(rustix::io::Errno::NOENT | rustix::io::Errno::NOTDIR) => continue,
+            Err(errno) => return Err(io(at, errno)),
+        };
+        let stat = rustix::fs::fstat(&held).map_err(|e| io(at, e))?;
+        kept.push(Kept {
+            relative: relative.to_owned(),
+            identity: identity(&stat),
+            _held: Arc::new(held),
+        });
+    }
+    Ok(kept)
+}
+
 impl ProtectedLaunch {
     /// The paths to bind read-only, relative to the workspace's root.
     #[must_use]
@@ -2479,6 +2661,63 @@ impl ProtectedLaunch {
     #[must_use]
     pub fn masked(&self) -> &[Mask] {
         &self.masked
+    }
+
+    /// Bind the directories the person's configuration lies in, each but
+    /// one that lies within what is bound already; or, where one is the root,
+    /// have the whole workspace read-only.
+    fn keep_configuration(&mut self) -> Result<(), WalkRefusal> {
+        self.kept = kept_directories(&self.root, &self.rules.configuration)?;
+        if self.kept.iter().any(|kept| kept.relative.is_empty()) {
+            self.writable = false;
+            self.bound.clear();
+            self.narrowed = Some(std::fs::symlink_metadata(self.root.join(".git")).is_ok());
+            return Ok(());
+        }
+        for kept in &self.kept {
+            if !self
+                .bound
+                .iter()
+                .any(|bound| within(&kept.relative, &bound.relative))
+            {
+                self.bound.push(Bound {
+                    relative: kept.relative.clone(),
+                    kind: Some(ProtectedPathKind::PersonConfiguration),
+                    identity: Some(kept.identity),
+                });
+            }
+        }
+        self.bound.sort_by(|a, b| a.relative.cmp(&b.relative));
+        if self.bound.len() + self.masked.len() > MAX_BOUND_PATHS {
+            return Err(WalkRefusal::TooMany);
+        }
+        Ok(())
+    }
+
+    /// The folders the person's configuration lies in, read-only to the
+    /// process: `.` for the workspace's own root.
+    #[must_use]
+    pub fn kept(&self) -> Vec<String> {
+        if self.narrowed.is_some() {
+            return vec![".".to_owned()];
+        }
+        self.kept
+            .iter()
+            .filter(|kept| {
+                !self.kept.iter().any(|other| {
+                    other.relative != kept.relative && within(&kept.relative, &other.relative)
+                })
+            })
+            .map(|kept| kept.relative.clone())
+            .collect()
+    }
+
+    /// Whether the workspace was asked for writable and is read-only, the
+    /// person's configuration lying in its root, and then whether the root
+    /// holds a `.git`.
+    #[must_use]
+    pub const fn narrowed(&self) -> Option<bool> {
+        self.narrowed
     }
 
     /// Whether the workspace is mounted writable, so its protected paths
@@ -2508,10 +2747,15 @@ pub fn launch_walk(
     context: &CapabilityContext,
     writable: bool,
 ) -> Result<ProtectedLaunch, WalkRefusal> {
-    let rules = protection.rules(context);
+    let mut rules = protection.rules(context);
+    // A view of the root is a copy, and what is changed in a copy of the
+    // person's configuration reaches theirs by no publish.
+    if !protection.classified.is_root(root) {
+        rules.configuration = Arc::default();
+    }
     let (found, channels, _) = launch_paths(root, &rules, writable, None)?;
     let (masked, bound) = masks_of(found, channels)?;
-    Ok(ProtectedLaunch {
+    let mut launch = ProtectedLaunch {
         root: root.to_path_buf(),
         rules,
         bound: bound
@@ -2522,9 +2766,15 @@ pub fn launch_walk(
                 identity: Some(found.identity),
             })
             .collect(),
+        kept: Vec::new(),
+        narrowed: None,
         masked,
         writable,
-    })
+    };
+    if writable && !launch.rules.configuration.is_empty() {
+        launch.keep_configuration()?;
+    }
+    Ok(launch)
 }
 
 /// What a launch's walk found, as the masks it lays and the paths it binds
@@ -2617,6 +2867,7 @@ pub fn toolchain_walk(
     bounds: crate::isolation::walk::Bounds,
 ) -> Result<ToolchainWalk, WalkRefusal> {
     let rules = Rules {
+        configuration: Arc::default(),
         globs: Arc::new(Vec::new()),
         broker: None,
         context: None,
@@ -2812,6 +3063,7 @@ pub fn recover(
         root: root.to_path_buf(),
         rules: Rules {
             globs: Arc::new(Vec::new()),
+            configuration: Arc::default(),
             broker: None,
             context: None,
             secrets: Arc::default(),
@@ -2828,6 +3080,8 @@ pub fn recover(
                 identity: None,
             })
             .collect(),
+        kept: Vec::new(),
+        narrowed: None,
     };
     walk_again(&launch, process_id, quarantine, || {
         quarantine
@@ -2956,6 +3210,23 @@ pub fn repository_written<'a>(
     })
 }
 
+/// What a failed command's result says of `folders`, read-only to it since the
+/// person's configuration lies in them.
+#[must_use]
+pub fn read_only_notice(folders: &[String]) -> Option<String> {
+    let named = match folders {
+        [] => return None,
+        [whole] if whole == "." => "This whole folder is".to_owned(),
+        [one] => format!("{one}/ is"),
+        many => format!("{}/ are", many.join("/, ")),
+    };
+    Some(format!(
+        "{named} read-only to a command, since this person's own oath configuration is kept \
+         there. The file tools write the other files there; what is of the configuration is the \
+         person's to change."
+    ))
+}
+
 /// What the agent is told of protected paths a process created: one line,
 /// naming each with what became of it.
 #[must_use]
@@ -3012,7 +3283,8 @@ fn told(found: &[ProtectedPathFound], count: usize, incomplete: bool) -> Option<
         "The process created protected path(s) it was not granted, which the host set aside \
          rather than leave writable: {}{}. Nothing was deleted; a person may move one back. \
          A `.git`, a `.oath` or a directory git takes as a repository is changed through the \
-         person, not a process, and a path a policy classifies, or an editor's settings, needs \
+         person, not a process, as is a file their own oath configuration is a link to, and a \
+         path a policy classifies, or an editor's settings, needs \
          workspace.protected_path_write.{unreadable}{partial}",
         listed.join(", "),
         if more > 0 {
@@ -4045,6 +4317,52 @@ mod tests {
                 .join("1/sub/.oath/policies/x.toml")
                 .is_file()
         );
+    }
+
+    // The person saves a file of their configuration, kept in the folder, while a process runs
+    // there: another file at its place, in the directory it lay in, is theirs and is left. One in
+    // a directory put in that one's place is the process's, and is set aside.
+    #[test]
+    fn a_configuration_its_person_saves_while_a_process_runs_is_left() {
+        let top = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let (root, config) = (top.path().join("dots"), top.path().join("config"));
+        for dir in [&root.join("oath"), &config] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let kept = root.join("oath/config.toml");
+        std::fs::write(&kept, "one\n").unwrap();
+        std::os::unix::fs::symlink(&kept, config.join("config.toml")).unwrap();
+        let reserved = crate::reserved::ReservedDirectories::default().configured_in([config]);
+        let classified =
+            ClassifiedPaths::none().keeping_configuration(&root, crate::held::Held::new(reserved));
+        let context = context();
+        let launch =
+            launch_walk(&root, &Protection::classified(classified), &context, true).unwrap();
+        assert_eq!(launch.bound(), ["oath"]);
+        let watch = ProtectedWatch::new(
+            ProcessId::generate(),
+            context,
+            launch,
+            Quarantine::in_data_dir(data.path()),
+        );
+        std::fs::write(root.join("oath/.new"), "two\n").unwrap();
+        std::fs::rename(root.join("oath/.new"), &kept).unwrap();
+        assert!(watch.check(false).is_empty());
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), "two\n");
+
+        std::fs::rename(root.join("oath"), root.join("moved")).unwrap();
+        std::fs::create_dir(root.join("oath")).unwrap();
+        std::fs::write(&kept, "the process's\n").unwrap();
+        assert_eq!(
+            watch.check(true).found,
+            [ProtectedPathFound {
+                path: "oath/config.toml".into(),
+                kind: ProtectedPathKind::PersonConfiguration,
+                outcome: QuarantineOutcome::Moved,
+            }]
+        );
+        assert!(!kept.exists());
     }
 
     fn mode(path: &Path) -> u32 {

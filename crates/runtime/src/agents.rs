@@ -628,7 +628,7 @@ pub struct AgentHost {
     extensions: Option<crate::extensions::ExtensionHost>,
     /// What routes a child's calls, and whether what is said in a recording is written down
     /// for a model that hears none; none checks nothing of what a child is handed.
-    routing: Option<(Arc<oath_inference::Router>, bool)>,
+    routing: Option<Arc<crate::models::Routed>>,
 }
 
 /// The profiles in effect for the root a workspace identity names.
@@ -677,15 +677,10 @@ impl AgentHost {
         }
     }
 
-    /// The same host, its children routed by `router`, what is said in a recording
-    /// `written_down` for a model that hears none.
+    /// The same host, its children routed by what is held as it is made.
     #[must_use]
-    pub(crate) fn routing(
-        mut self,
-        router: Arc<oath_inference::Router>,
-        written_down: bool,
-    ) -> Self {
-        self.routing = Some((router, written_down));
+    pub(crate) fn routing(mut self, routed: Arc<crate::models::Routed>) -> Self {
+        self.routing = Some(routed);
         self
     }
 
@@ -698,13 +693,14 @@ impl AgentHost {
     ) -> Result<(), CapabilityError> {
         use oath_core::inference::{Modality, WorkloadClass};
         use oath_core::session::RoutePinKind;
-        let Some((router, written_down)) = &self.routing else {
+        let Some(routed) = &self.routing else {
             return Ok(());
         };
+        let router = &routed.router;
         let pin = oath_store::repository::session::get(&self.db.reader()?, session)?
             .and_then(|session| session.route_pin);
         for file in crate::given::handed(&self.db, session, handed) {
-            let Some(needed) = crate::given::needs(&file.media_type, *written_down) else {
+            let Some(needed) = crate::given::needs(&file.media_type, routed.transcribes) else {
                 continue;
             };
             let taken = router.registry().deployments().iter().any(|entry| {

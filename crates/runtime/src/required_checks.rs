@@ -96,10 +96,22 @@ pub struct VerifyKeys {
 
 /// The required checks in effect: the system's entries and the person's,
 /// both applying.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+///
+/// They are these, or those a host holds, read each time they are asked for.
+#[derive(Debug, Clone, Default)]
 pub struct VerifySettings {
     entries: Vec<RequiredEntry>,
+    held: Option<crate::held::Held>,
 }
+
+/// Two are the same where they require the same now.
+impl PartialEq for VerifySettings {
+    fn eq(&self, other: &Self) -> bool {
+        self.entries() == other.entries()
+    }
+}
+
+impl Eq for VerifySettings {}
 
 impl VerifySettings {
     /// None required anywhere.
@@ -119,10 +131,23 @@ impl VerifySettings {
         self
     }
 
+    /// Those `held` holds, whatever they are when they are asked for: what every part
+    /// of a host that lasts is given.
+    #[must_use]
+    pub(crate) const fn following(held: crate::held::Held) -> Self {
+        Self {
+            entries: Vec::new(),
+            held: Some(held),
+        }
+    }
+
     /// Every entry, the system's first.
     #[must_use]
-    pub fn entries(&self) -> &[RequiredEntry] {
-        &self.entries
+    pub fn entries(&self) -> Vec<RequiredEntry> {
+        self.held.as_ref().map_or_else(
+            || self.entries.clone(),
+            |held| held.now().required_checks.entries.clone(),
+        )
     }
 
     /// The checks required of a pass published into the folder at `root`:
@@ -132,12 +157,13 @@ impl VerifySettings {
     /// `/project`.
     #[must_use]
     pub fn for_folder(&self, root: &Path) -> Vec<String> {
-        if self.entries.is_empty() {
+        let entries = self.entries();
+        if entries.is_empty() {
             return Vec::new();
         }
         let root = canonical(root);
         let mut out: Vec<String> = Vec::new();
-        for entry in &self.entries {
+        for entry in &entries {
             if !root.starts_with(canonical(&entry.folder)) {
                 continue;
             }

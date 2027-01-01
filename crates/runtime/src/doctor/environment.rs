@@ -469,8 +469,9 @@ pub fn browser(settings: &crate::browsers::BrowserSettings) -> Option<Environmen
 /// for real, by a host of its own whose every record is in a folder that goes with it. Nothing
 /// where it starts and keeps its own sandbox, and nothing said twice where there is none.
 pub async fn browser_starts(config: crate::RuntimeConfig) -> Option<EnvironmentFinding> {
-    if config.browser.max == 0
-        || oath_execution::browser::Browser::find(config.browser.executable.as_deref()).is_err()
+    if config.held.now().browser.max == 0
+        || oath_execution::browser::Browser::find(config.held.now().browser.executable.as_deref())
+            .is_err()
     {
         return None;
     }
@@ -523,7 +524,7 @@ async fn tried(of: crate::RuntimeConfig) -> Result<(), String> {
     // What starts a browser and nothing else of the person's: no cache of theirs is made, and
     // nothing of theirs is read.
     let mut config = crate::RuntimeConfig::new(&workspace, of.model);
-    config.browser = of.browser;
+    config = config.with_browser(of.held.now().browser.clone());
     config.egress_forwarder = of.egress_forwarder;
     config.landlock_step = of.landlock_step;
     config.landlock_probe = of.landlock_probe;

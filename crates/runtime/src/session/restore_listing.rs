@@ -147,7 +147,13 @@ impl InProcessSessionRuntime {
         let session = session_repo::get(&reader, session_id)?
             .filter(|session| session.principal_id == by)
             .ok_or(RuntimeError::SessionNotFound(session_id))?;
-        let enabled = self.config.undo.as_ref().is_some_and(|undo| undo.enabled);
+        let enabled = self
+            .config
+            .held
+            .now()
+            .undo
+            .as_ref()
+            .is_some_and(|undo| undo.enabled);
         let line = line_of(&self.db, &session)?;
         let folder = workspace_repo::of_session(&reader, session_id)?;
         let spans: Vec<LineSpan> = match &folder {

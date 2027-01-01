@@ -58,10 +58,41 @@ cannot start.
 oath config validate   # every file, changing nothing; non-zero on what a start would refuse
 oath config show       # every file found, absent or set aside and why; every value and the layer that set it; every directory
 oath config paths      # where each file and directory is
+oath config reload     # what your files say that the running daemon does not go by, and take it up
 ```
 
-A daemon reads its files when it starts: `oath status` says when one has
-changed since, and `oath daemon restart` applies it.
+## When a change takes effect
+
+A daemon goes by what your files said when it read them. Nothing you save
+beside it takes effect by itself, whichever file it is: `config.toml`,
+`models.toml`, `credentials.toml`, `harness.toml`, your policies, your
+profiles, your integrations. `oath status` and your shell say when one has
+changed since.
+
+`oath config reload` shows each setting that differs, by file and key, and
+asks. On your yes the daemon goes by all of them from the next turn on, with
+no restart; a turn at work ends by what it began with. If any file has a line
+oath cannot read, it says which and takes up nothing. `--yes` takes it up with
+nobody asked. `oath daemon restart` reads every file again too, and is what
+another version of oath needs.
+
+A setting a flag of `oath daemon run` gives stays as the flag says, and the
+list says so. A trusted project's own files are read when a session opens its
+folder.
+
+## Keeping your configuration elsewhere
+
+Any of these files, and the `policies`, `profiles`, `integrations` and
+`plugins` folders, may be a link to one you keep elsewhere, in a folder of
+dotfiles for example. You can work on that folder with an agent as on any
+other: it can read what you linked and change what lies beside it, and it
+cannot write a linked file, or anything in a linked folder, whatever you allow
+it. It tells you what to change instead. A command it runs cannot write
+anywhere in the folder a linked file lies in, so keep yours in a folder of
+their own, `dotfiles/oath/` and not `dotfiles/` itself, where a command could
+write nothing at all. The whole `~/.config/oath` folder may be a link too: you
+can work on the folder that holds what it leads to, and nothing in that is
+written but by you.
 
 ## `config.toml`
 
@@ -118,8 +149,8 @@ Yours and the system's, never a project's. Every key is optional.
 | `[undo] include`, `exclude` | none | globs of what Git ignores to keep anyway, and of what to leave out |
 | `[[verify.required]] folder`, `checks` | none | for a folder, by its absolute path, and every folder within it, the commands a verifier must have run, and listed, before a `policy` answer publishes its pass without asking you; one to 64, each as the verifier would run it ([below](#required-checks)) |
 
-A daemon applies a change to `[sandbox]`, `[python]`, `[memory]`,
-`[notify]`, `[search]`, `[browser]`, `[turn]` and `[verify]` at `oath daemon restart`. A turn keeps the `[turn]`
+A running daemon takes up a change at `oath config reload`
+([above](#when-a-change-takes-effect)); your shell reads `[shell]` when it opens. A turn keeps the `[turn]`
 limits it started with to its end, through a wait and a restart; a change
 bounds the turns that start after it.
 

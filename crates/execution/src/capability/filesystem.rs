@@ -581,6 +581,7 @@ impl LocalFilesystem {
     /// it resolved: its own path and every rename's destination. Each needs
     /// `workspace.protected_path_write` naming it.
     fn classified_among(&self, named: &[(String, Option<String>)]) -> Vec<String> {
+        self.classified.look_again();
         let mut targets: Vec<String> = Vec::new();
         for (path, resolved) in named {
             for candidate in std::iter::once(path).chain(resolved) {
@@ -591,6 +592,15 @@ impl LocalFilesystem {
             }
         }
         targets
+    }
+
+    /// Refuse a patch that writes a file the person's configuration is a link to, among `named`:
+    /// asked before anything of a person, since no answer of theirs would let it through.
+    fn refuse_configuration(&self, named: &[String]) -> CapabilityResult<()> {
+        match named.iter().find(|p| self.classified.is_configuration(p)) {
+            Some(path) => Err(CapabilityError::PersonConfiguration { path: path.clone() }),
+            None => Ok(()),
+        }
     }
 
     /// The classified paths `request` writes, each as named and as it
@@ -1222,6 +1232,8 @@ impl FilesystemCapability for LocalFilesystem {
         // naming it, which the host's built-in rule asks the person about.
         // Asked first, as the doubtful one, so a one-use grant for the write is
         // not spent on a call the question stops.
+        let targets = self.classified_targets(request);
+        self.refuse_configuration(&targets)?;
         let context = self.scoped(context);
         // A patch of an existing secret path reads it, and its diff is
         // stored, so its read is asked first; creating one is not.
@@ -1231,7 +1243,7 @@ impl FilesystemCapability for LocalFilesystem {
             }
             _ => None,
         };
-        for target in self.classified_targets(request) {
+        for target in targets {
             let Some(scope) = ResourceScope::workspace_path(context.workspace_id, &target) else {
                 return Err(CapabilityError::PathOutsideWorkspace { path: target });
             };
@@ -1464,7 +1476,9 @@ impl FilesystemCapability for LocalFilesystem {
                 .iter()
                 .map(|(to, resolved)| (to.clone(), Some(resolved.relative()))),
         );
-        if !self.classified_among(&named).is_empty() {
+        let classified = self.classified_among(&named);
+        self.refuse_configuration(&classified)?;
+        if !classified.is_empty() {
             authorization.require(&[crate::protected::protected_path_write()])?;
         }
         let creating = request

@@ -832,7 +832,7 @@ fn invocation_words(frame: &EventFrame) -> Option<String> {
 /// and tabs made visible, so a display's text, which the model's code
 /// wrote, cannot move the cursor or recolour the terminal.
 /// `daemon.configuration_changed`'s line: each file changed since the
-/// daemon started, whether its executable was replaced, and what applies
+/// daemon read it, or taken up since, whether its executable was replaced, and what applies
 /// it, every word the host's revealed.
 fn configuration_changed(frame: &EventFrame) -> String {
     let files: Vec<String> = frame
@@ -858,9 +858,15 @@ fn configuration_changed(frame: &EventFrame) -> String {
         .and_then(serde_json::Value::as_str)
         .map_or_else(String::new, |r| format!("; {}", reveal(r)));
     let mut said = Vec::new();
+    let taken = frame.data.get("taken").and_then(serde_json::Value::as_bool) == Some(true);
     if !files.is_empty() {
         said.push(format!(
-            "changed since the daemon started: {}",
+            "{}: {}",
+            if taken {
+                "settings taken up"
+            } else {
+                "changed since the daemon read it"
+            },
             files.join(", ")
         ));
     }

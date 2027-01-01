@@ -227,11 +227,11 @@ impl InProcessSessionRuntime {
         ask: &RestoreAsk,
         plan_digest: &ContentDigest,
     ) -> RuntimeResult<RestoreMade> {
-        let points = Arc::clone(self.restore.as_ref().ok_or_else(|| {
+        let points = self.restore_points().ok_or_else(|| {
             RuntimeError::Refused(
                 "this host keeps no restore points, so nothing can be undone".to_owned(),
             )
-        })?);
+        })?;
         session_repo::get(&self.db.reader()?, session_id)?
             .filter(|session| session.principal_id == by)
             .ok_or(RuntimeError::SessionNotFound(session_id))?;

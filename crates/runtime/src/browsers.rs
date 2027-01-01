@@ -56,8 +56,9 @@ use oath_execution::{CapabilityError, CapabilityResult};
 use oath_store::artifact::ArtifactStore;
 use oath_store::{Database, EventWriter, StateMutation};
 use serde_json::{Value, json};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+use tokio::sync::watch;
 
+use crate::held::{Held, Places, Taken};
 use crate::tools::Success;
 
 pub(crate) use asked::{
@@ -149,12 +150,12 @@ struct Host {
     writer: Arc<EventWriter>,
     clock: Arc<dyn Clock>,
     artifacts: Arc<dyn ArtifactStore>,
-    settings: BrowserSettings,
+    held: Held,
     /// What tells which things on a page mean what is looked for.
-    meaning: Option<Arc<dyn Meaning>>,
+    meaning: oath_execution::held::Held<Option<Arc<dyn Meaning>>>,
     /// The sites its person signed in to for their agents; none where this host keeps none.
     sites: Option<Sites>,
-    places: Arc<Semaphore>,
+    places: Arc<Places>,
     /// Where the folder of each is that files are passed by; none where this host keeps none.
     folders: Option<PathBuf>,
     workers: Mutex<HashMap<Whose, Arc<Worker>>>,
@@ -183,6 +184,12 @@ pub(crate) struct AgentsBrowser {
     pub(crate) filesystem: Arc<dyn FilesystemCapability>,
     /// Whether it runs commands, which find in their `/tmp` what is kept of a page.
     pub(crate) runs_commands: bool,
+}
+
+fn by_meaning(
+    embedder: Option<Arc<dyn oath_inference::embedding::Embedder>>,
+) -> Option<Arc<dyn Meaning>> {
+    embedder.map(|embedder| Arc::new(ByEmbedding(embedder)) as Arc<dyn Meaning>)
 }
 
 /// How near things are by meaning, told by the vectors memory is searched with.
@@ -568,7 +575,7 @@ struct Live {
     frozen: bool,
     /// The sign-in it has, where its person is signed in with it.
     taken: Option<sites::Taken>,
-    _place: OwnedSemaphorePermit,
+    _place: Taken,
 }
 
 fn failed(detail: impl Into<String>) -> CapabilityError {
@@ -592,9 +599,9 @@ impl Browsers {
         config: &crate::config::RuntimeConfig,
         embedder: Option<Arc<dyn oath_inference::embedding::Embedder>>,
     ) -> Self {
-        let settings = config.browser.clone();
+        let held = config.held.clone();
         let sites = config.sites.clone();
-        let places = Arc::new(Semaphore::new(settings.max.max(1)));
+        let places = Places::new(held.clone(), |held| held.browser.max);
         // What a command that was killed as somebody signed in left holds what it was signed in by.
         if let Some(state) = config.state_dir.as_deref() {
             oath_execution::sandbox::shared::Folder::sweep(&state.join(signing_in::PROFILES));
@@ -618,8 +625,8 @@ impl Browsers {
             writer,
             clock,
             artifacts,
-            settings,
-            meaning: embedder.map(|embedder| Arc::new(ByEmbedding(embedder)) as Arc<dyn Meaning>),
+            held,
+            meaning: oath_execution::held::Held::new(by_meaning(embedder)),
             sites,
             places,
             folders,
@@ -628,12 +635,23 @@ impl Browsers {
         }))
     }
 
+    /// Look through pages by what `embedder` says from now on, or by words alone.
+    pub(crate) fn take_meaning(
+        &self,
+        embedder: Option<Arc<dyn oath_inference::embedding::Embedder>>,
+    ) {
+        self.0.meaning.take(by_meaning(embedder));
+    }
+
     /// Whether there is a browser here to run.
     pub(crate) fn is_there(&self) -> bool {
-        self.0.settings.max > 0
+        self.0.held.now().browser.max > 0
             && self.0.folders.is_some()
             && self.0.supervisor.own_network().is_some()
-            && oath_execution::browser::Browser::find(self.0.settings.executable.as_deref()).is_ok()
+            && oath_execution::browser::Browser::find(
+                self.0.held.now().browser.executable.as_deref(),
+            )
+            .is_ok()
     }
 
     /// The other sites its person signed in to `site` through, which its pages may send them on to.
@@ -811,11 +829,12 @@ impl Browsers {
         root: &std::path::Path,
         loopback: &Loopback,
         pages: BrowserPages,
-        place: OwnedSemaphorePermit,
+        place: Taken,
     ) -> CapabilityResult<Live> {
         let host = &self.0;
-        let browser = oath_execution::browser::Browser::find(host.settings.executable.as_deref())
-            .map_err(|why| failed(why.to_string()))?;
+        let browser =
+            oath_execution::browser::Browser::find(host.held.now().browser.executable.as_deref())
+                .map_err(|why| failed(why.to_string()))?;
         let shared = match (pages, loopback) {
             (BrowserPages::Own, Loopback::Program(shared)) => Some(shared.clone()),
             (BrowserPages::Own, Loopback::Agent(Some(own))) => {
@@ -883,7 +902,7 @@ impl Browsers {
                     shared,
                     loads: match pages {
                         BrowserPages::Own => Loads::Nothing,
-                        _ if host.settings.loads => Loads::Anything,
+                        _ if host.held.now().browser.loads => Loads::Anything,
                         _ => Loads::Nothing,
                     },
                     files: Some(files.path().to_owned()),
@@ -916,7 +935,7 @@ impl Browsers {
         )
         .await;
         let opened = match opened {
-            Ok(opened) => opened.with_meaning(host.meaning.clone()),
+            Ok(opened) => opened.with_meaning(host.meaning.now()),
             Err(why) => {
                 control.stop();
                 tracing::warn!(browser = %browser.label, said = %control.stderr_tail(2_000),
@@ -1027,11 +1046,12 @@ impl Browsers {
 
     /// A place among the browsers that run, made where all are taken by ending the one nobody has
     /// used for longest.
-    pub(crate) async fn place(&self) -> CapabilityResult<OwnedSemaphorePermit> {
+    pub(crate) async fn place(&self) -> CapabilityResult<Taken> {
         let places = &self.0.places;
         let waited = Instant::now();
         loop {
-            if let Ok(place) = Arc::clone(places).try_acquire_owned() {
+            let changed = places.changed().notified();
+            if let Some(place) = places.take() {
                 return Ok(place);
             }
             // One may have been let be for long enough only while this waits.
@@ -1043,15 +1063,11 @@ impl Browsers {
                 return Err(failed(format!(
                     "as many browsers are at work as this host runs at once, {}: try again when \
                      another agent is done with its, or its person raises `[browser] max`",
-                    self.0.settings.max
+                    self.0.held.now().browser.max
                 )));
             }
             let next = left.min(Duration::from_secs(2));
-            if let Ok(Ok(place)) =
-                tokio::time::timeout(next, Arc::clone(places).acquire_owned()).await
-            {
-                return Ok(place);
-            }
+            let _ = tokio::time::timeout(next, changed).await;
         }
     }
 
@@ -1063,7 +1079,9 @@ impl Browsers {
             workers
                 .iter()
                 .map(|(whose, worker)| (*lock(&worker.used), *whose, Arc::clone(worker)))
-                .filter(|(used, ..)| used.elapsed() >= MAY_MAKE_ROOM.min(self.0.settings.idle / 2))
+                .filter(|(used, ..)| {
+                    used.elapsed() >= MAY_MAKE_ROOM.min(self.0.held.now().browser.idle / 2)
+                })
                 .collect()
         };
         idle.sort_by_key(|(used, ..)| *used);
@@ -1088,7 +1106,7 @@ impl Browsers {
             return;
         }
         let host: Weak<Host> = Arc::downgrade(&self.0);
-        let idle = self.0.settings.idle;
+        let idle = self.0.held.now().browser.idle;
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(
@@ -1153,7 +1171,7 @@ impl Browsers {
         let why = match reason {
             BrowserEndReason::Idle => Some(format!(
                 "nobody used it for {} minutes",
-                self.0.settings.idle.as_secs().div_ceil(60)
+                self.0.held.now().browser.idle.as_secs().div_ceil(60)
             )),
             BrowserEndReason::Evicted => {
                 Some("another agent's was wanted, and it had gone unused for longest".to_owned())

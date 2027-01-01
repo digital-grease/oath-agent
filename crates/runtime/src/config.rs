@@ -4,10 +4,10 @@
 //!
 //! Instructions are not authority. No project file, skill, prompt, model output,
 //! MCP resource, or agent message can produce a grant.
-//! [`RuntimeConfig::granted_capabilities`] starts **empty**, and the only way it
-//! fills is a host — a person running the CLI, or a caller constructing this
-//! value — saying so. A runtime built with the default authorizes nothing, which
-//! is what means by denial dominating.
+//! What a [`RuntimeConfig`] grants starts **empty**, and the only way it fills is
+//! a host, a person running the CLI or a caller constructing this value, saying
+//! so ([`RuntimeConfig::granting`]). A runtime built with the default authorizes
+//! nothing.
 //!
 //! # Why the model source is a configuration value
 //!
@@ -215,24 +215,22 @@ impl ProgramAgentsConfig {
 /// Everything a session runtime needs to be built.
 #[derive(Debug, Clone)]
 pub struct RuntimeConfig {
+    /// The settings it starts with, and holds from then on in one place, which every
+    /// part of it reads as it acts ([`crate::held`]).
+    pub held: crate::held::Held,
+    /// The person's and the system's `config.toml`, where the host reads them and may be told to
+    /// again. `None` for a runtime given none.
+    pub config_files: Option<crate::instructions::ConfigFiles>,
+    /// The person's and the system's `harness.toml`, the same way.
+    pub harness_files: Option<crate::harness::HarnessDirectories>,
+    /// Which of its settings a command's flags set, which no file changes while it runs.
+    pub flagged: crate::held::Flagged,
     /// The directory the workspace view is rooted at.
     pub workspace_root: PathBuf,
     /// Where the model comes from.
     pub model: ModelSource,
-    /// The capabilities the host grants this session.
-    ///
-    /// Empty by default. Every entry is a deliberate act by whoever built this
-    /// value.
-    pub granted_capabilities: Vec<Capability>,
     /// The P0 policy fragment.
     pub system_policy: String,
-    /// The bounds one turn runs under: an interactive root turn's, and a
-    /// child's own limits are carved from its root turn's.
-    pub limits: TurnLimits,
-    /// The bounds an unattended root turn runs under:
-    /// [`TurnLimits::unattended`] by default; [`RuntimeConfig::with_limits`]
-    /// sets both intents' to what it is given.
-    pub unattended_limits: TurnLimits,
     /// What a turn this runtime's own `prompt` and `resume` admit declares:
     /// interactive by default, the host being its person's process; a host
     /// that runs turns no person watches, a headless command or an
@@ -240,17 +238,6 @@ pub struct RuntimeConfig {
     /// request declares its own through
     /// [`crate::session::SessionRuntime::prompt_declaring`].
     pub intent: oath_core::session::TurnIntent,
-    /// Whether [`RuntimeConfig::limits`] are a person's `[turn]`, so a root
-    /// turn stopped at one names the key that raises it
-    /// ([`crate::budget::BudgetExhausted::for_person`]); `false` for limits
-    /// an embedding or an evaluation sets, which no key of theirs changes.
-    pub limits_from_settings: bool,
-    /// The level the host's sessions' turns prefer to reason at where a
-    /// session sets none: a person's `[turn] reasoning`, `MEDIUM` unless
-    /// they set another ([`crate::settings::TurnSettings`]). None by default
-    /// here, so a host an embedding or a test builds asks a deployment for the
-    /// least it offers, as before the setting existed.
-    pub reasoning: Option<oath_core::inference::ReasoningIntensity>,
     /// The floor of free space on the disk holding the store, below which
     /// a new turn is refused and a running one ends at its next iteration: the
     /// host's by default, read by `statvfs`.
@@ -268,25 +255,8 @@ pub struct RuntimeConfig {
     /// directory. `None` for a runtime that runs no Python: a `python.execute`
     /// then fails, saying so.
     pub python_data_dir: Option<PathBuf>,
-    /// The host's bounds on its kernels, `[python]`'s: a kernel no execution
-    /// has used for its idle bound is saved and ended, and at most its bound
-    /// run at once. chosen numbers by default.
-    pub kernels: crate::kernels::KernelBounds,
-    /// The person's bell and notifier, `[notify]`'s: a daemon runs the notifier
-    /// ([`crate::notify`]). None by default.
-    pub notify: crate::settings::NotifySettings,
-    /// Who searches the web for an agent, `[search]`'s: by default a model
-    /// whose provider does.
-    pub search: crate::settings::SearchSettings,
-    /// The browsers this host's agents have.
-    pub browser: crate::browsers::BrowserSettings,
     /// The sites its person signed in to for their agents. `None` for a runtime given none.
     pub sites: Option<crate::browsers::Sites>,
-    /// The checks a pass must have run, by folder, before a person's
-    /// standing answer publishes it, `[verify]`'s: given to every broker,
-    /// workspace service and publish question the runtime builds, and named in
-    /// a verifier's contract. None by default.
-    pub required_checks: crate::required_checks::VerifySettings,
     /// Where workspace views are made, the host's state directory. `None` for a
     /// runtime that makes none: an agent then cannot delegate, since a child
     /// works in a snapshot view.
@@ -363,6 +333,8 @@ pub struct RuntimeConfig {
     /// into each sandbox that runs a command or a kernel. `None`: a sandbox is
     /// as before.
     pub toolchain: Option<ToolchainConfig>,
+    /// The same whatever it declares, with the home and the cache one declared later is judged by.
+    toolchain_of: Option<ToolchainConfig>,
     /// The person's toolchain already judged, shared with whoever judged it,
     /// over [`Self::toolchain`]: an evaluation lab's, judged once for every
     /// run it makes, so each folder is walked once a lab and not once a run.
@@ -381,9 +353,6 @@ pub struct RuntimeConfig {
     /// named no other deployment serves one. [`Self::curator`], the flags', overrides
     /// it. `None`: every deployment declaring a memory workload curates, as before.
     pub curator_deployment: Option<String>,
-    /// How long a failed invocation's chain waits before trying its route
-    /// again. A host keeps the default; a test shortens it.
-    pub retry_timing: oath_inference::chain::RetryTiming,
     /// Where agent profiles are read. None by default, so a runtime built for a
     /// test or an embedding has the built-in profiles alone; the hosts that
     /// serve a person ask for [`crate::profiles::ProfileDirectories::host`].
@@ -391,23 +360,6 @@ pub struct RuntimeConfig {
     /// Profiles an evaluation variant tries for one lab's runs, over the
     /// rest. Empty, and set only by a lab.
     pub profile_overrides: Vec<oath_core::agent::ProfileDefinition>,
-    /// The harness policy: the built-in one by default; a host serving a person
-    /// sets what its `harness.toml` files give (`crate::harness::load`), and a
-    /// lab what its variant carries.
-    pub harness: oath_core::harness::HarnessPolicy,
-    /// The project instruction files a session's work reads: `AGENTS.md`,
-    /// and the compatible names the system's or the person's `config.toml`
-    /// lists, never a project's. `AGENTS.md` alone by default; a host serving a
-    /// person sets what its files give ([`crate::instructions::load`]).
-    pub instruction_names: crate::instructions::InstructionNames,
-    /// Undo of the main agent's edits: whether, and within what, a root
-    /// turn's spans take restore points. `None` by default, so a runtime built
-    /// for an embedding, a test or an evaluation lab takes none unless asked;
-    /// every host `oath` builds for a person sets what its `config.toml` files
-    /// give, `[undo] enabled` on by default ([`crate::instructions::load`]). A
-    /// runtime with no state directory takes none either, having no restore
-    /// store.
-    pub undo: Option<crate::restore_points::UndoSettings>,
     /// The profile a session's root is made from: the person's `root`, or
     /// the host's eval agent's in its mining lab.
     pub(crate) root_profile: String,
@@ -455,6 +407,49 @@ pub enum EmbeddingConfig {
 }
 
 impl EmbeddingConfig {
+    /// The source `setting`, `[memory] embedding`, names, a local model installed under `data`.
+    ///
+    /// # Errors
+    ///
+    /// Where that model is not installed.
+    pub fn named(
+        setting: &crate::settings::EmbeddingKey,
+        data: &std::path::Path,
+    ) -> RuntimeResult<Self> {
+        use crate::settings::EmbeddingKey;
+        Ok(match setting {
+            EmbeddingKey::Local { .. } => Self::Local {
+                dir: crate::embedding::local_model_installed(data).ok_or_else(|| {
+                    RuntimeError::Configuration(
+                        "the local embedding model is not installed; run `oath memory \
+                         install-embedder`"
+                            .to_owned(),
+                    )
+                })?,
+            },
+            EmbeddingKey::Endpoint {
+                endpoint,
+                model,
+                dimensions,
+                credential,
+                local_network,
+            } => Self::Endpoint {
+                local_network: *local_network,
+                url: endpoint.clone(),
+                model: model.clone(),
+                dimensions: *dimensions,
+                credential: credential.as_ref().map(|name| {
+                    oath_inference::credential::CredentialBinding::for_provider(
+                        oath_core::ids::CredentialBindingId::generate(),
+                        name.clone(),
+                        "embeddings",
+                        None,
+                    )
+                }),
+            },
+        })
+    }
+
     /// Whether what it is given goes no further than this computer or this host's network.
     #[must_use]
     pub fn stays_near(&self) -> bool {
@@ -476,25 +471,19 @@ impl RuntimeConfig {
     /// configured value can actually be honoured.
     pub fn new(workspace_root: impl Into<PathBuf>, model: ModelSource) -> Self {
         Self {
+            held: crate::held::Held::default(),
+            config_files: None,
+            harness_files: None,
+            flagged: crate::held::Flagged::default(),
             workspace_root: workspace_root.into(),
             model,
-            granted_capabilities: Vec::new(),
             system_policy: DEFAULT_SYSTEM_POLICY.to_owned(),
-            limits: TurnLimits::default(),
-            unattended_limits: TurnLimits::unattended(),
             intent: oath_core::session::TurnIntent::Interactive,
-            limits_from_settings: false,
-            reasoning: None,
             disk_floor: crate::disk::DiskFloor::host(),
             policy_directories: crate::policy_files::PolicyDirectories::none(),
             extension_directories: oath_extensions::ExtensionDirectories::none(),
             python_data_dir: None,
-            kernels: crate::kernels::KernelBounds::default(),
-            notify: crate::settings::NotifySettings::default(),
-            search: crate::settings::SearchSettings::default(),
-            browser: crate::browsers::BrowserSettings::default(),
             sites: None,
-            required_checks: crate::required_checks::VerifySettings::none(),
             state_dir: None,
             reserved_paths: Vec::new(),
             reserved_commands: Vec::new(),
@@ -512,17 +501,14 @@ impl RuntimeConfig {
             landlock_step: None,
             landlock_probe: None,
             toolchain: None,
+            toolchain_of: None,
             judged_toolchain: None,
             embedding: None,
             curator: None,
             curator_deployment: None,
-            retry_timing: oath_inference::chain::RetryTiming::default(),
             ablation: BTreeSet::new(),
             profile_directories: crate::profiles::ProfileDirectories::none(),
             profile_overrides: Vec::new(),
-            harness: oath_core::harness::HarnessPolicy::BUILTIN,
-            instruction_names: crate::instructions::InstructionNames::agents_only(),
-            undo: None,
             root_profile: crate::profiles::ROOT.to_owned(),
             model_curator: true,
             asks_a_person: true,
@@ -549,12 +535,14 @@ impl RuntimeConfig {
     #[must_use]
     pub(crate) fn for_proposer(mut self) -> Self {
         self.root_profile = crate::profiles::PROPOSER.to_owned();
-        self.granted_capabilities = vec![
-            "filesystem.read"
-                .parse()
-                .expect("filesystem.read is a capability"),
-        ];
-        self.ablating([
+        self.holding(|held| {
+            held.granted = vec![
+                "filesystem.read"
+                    .parse()
+                    .expect("filesystem.read is a capability"),
+            ];
+        })
+        .ablating([
             Subsystem::Memory,
             Subsystem::Subagents,
             Subsystem::Python,
@@ -572,9 +560,11 @@ impl RuntimeConfig {
         source: std::sync::Arc<crate::eval::mining::MiningSource>,
     ) -> Self {
         self.root_profile = crate::profiles::EVALUATOR.to_owned();
-        self.granted_capabilities = vec![oath_execution::capability::history::mine_capability()];
         self.mining = Some(source);
-        self.ablating([
+        self.holding(|held| {
+            held.granted = vec![oath_execution::capability::history::mine_capability()];
+        })
+        .ablating([
             Subsystem::Memory,
             Subsystem::Subagents,
             Subsystem::Python,
@@ -592,25 +582,34 @@ impl RuntimeConfig {
 
     /// Run under `policy`.
     #[must_use]
-    pub const fn with_harness(mut self, policy: oath_core::harness::HarnessPolicy) -> Self {
-        self.harness = policy;
-        self
+    pub fn with_harness(self, policy: oath_core::harness::HarnessPolicy) -> Self {
+        self.holding(|held| held.harness = policy)
+    }
+
+    /// Run under the policy the `harness.toml` files in `files` give, which say `policy` now, and
+    /// by what they say then whenever the host is told to read its person's files again.
+    #[must_use]
+    pub fn with_harness_files(
+        mut self,
+        files: crate::harness::HarnessDirectories,
+        policy: oath_core::harness::HarnessPolicy,
+    ) -> Self {
+        self.harness_files = Some(files);
+        self.with_harness(policy)
     }
 
     /// Read the instruction files `names` gives: `AGENTS.md` and the
     /// compatible names a person or the system configured.
     #[must_use]
-    pub fn with_instruction_names(mut self, names: crate::instructions::InstructionNames) -> Self {
-        self.instruction_names = names;
-        self
+    pub fn with_instruction_names(self, names: crate::instructions::InstructionNames) -> Self {
+        self.holding(|held| held.instruction_names = names)
     }
 
     /// Take restore points as `settings` say: what a host serving a person
     /// asks, from `[undo]`; a test asks with smaller bounds.
     #[must_use]
-    pub fn with_undo(mut self, settings: crate::restore_points::UndoSettings) -> Self {
-        self.undo = Some(settings);
-        self
+    pub fn with_undo(self, settings: crate::restore_points::UndoSettings) -> Self {
+        self.holding(|held| held.undo = Some(settings))
     }
 
     /// Read agent profiles from `directories`.
@@ -792,6 +791,7 @@ impl RuntimeConfig {
     /// runs a command or a kernel. One declaring nothing changes nothing.
     #[must_use]
     pub fn with_toolchain(mut self, toolchain: ToolchainConfig) -> Self {
+        self.toolchain_of = Some(toolchain.clone());
         self.toolchain = (!toolchain.declaration.is_empty()).then_some(toolchain);
         self
     }
@@ -836,19 +836,19 @@ impl RuntimeConfig {
 
     /// Wait as `timing` says before retrying a failed route.
     #[must_use]
-    pub const fn with_retry_timing(mut self, timing: oath_inference::chain::RetryTiming) -> Self {
-        self.retry_timing = timing;
-        self
+    pub fn with_retry_timing(self, timing: oath_inference::chain::RetryTiming) -> Self {
+        self.holding(|held| held.retry_timing = timing)
     }
 
     /// Have a turn wait no longer than `longest` in all for a provider's limit,
     /// where a person set one: `[turn] max_waiting_minutes`.
     #[must_use]
-    pub const fn with_longest_wait(mut self, longest: Option<std::time::Duration>) -> Self {
-        if longest.is_some() {
-            self.retry_timing.patience = longest;
-        }
-        self
+    pub fn with_longest_wait(self, longest: Option<std::time::Duration>) -> Self {
+        self.holding(|held| {
+            if longest.is_some() {
+                held.retry_timing.patience = longest;
+            }
+        })
     }
 
     /// Embed memory with `source`.
@@ -874,16 +874,14 @@ impl RuntimeConfig {
 
     /// Keep the host's kernels within `bounds`, `[python]`'s.
     #[must_use]
-    pub const fn with_kernel_bounds(mut self, bounds: crate::kernels::KernelBounds) -> Self {
-        self.kernels = bounds;
-        self
+    pub fn with_kernel_bounds(self, bounds: crate::kernels::KernelBounds) -> Self {
+        self.holding(|held| held.kernels = bounds)
     }
 
     /// Notify the person as `notify`, `[notify]`'s, says.
     #[must_use]
-    pub fn with_notify(mut self, notify: crate::settings::NotifySettings) -> Self {
-        self.notify = notify;
-        self
+    pub fn with_notify(self, notify: crate::settings::NotifySettings) -> Self {
+        self.holding(|held| held.notify = notify)
     }
 
     /// Let agents' browsers be signed in as their person at `sites`, each at their word.
@@ -895,27 +893,21 @@ impl RuntimeConfig {
 
     /// Run agents' browsers as `browser`, `[browser]`'s, says.
     #[must_use]
-    pub fn with_browser(mut self, browser: crate::browsers::BrowserSettings) -> Self {
-        self.browser = browser;
-        self
+    pub fn with_browser(self, browser: crate::browsers::BrowserSettings) -> Self {
+        self.holding(|held| held.browser = browser)
     }
 
     /// Have the web searched as `search`, `[search]`'s, says.
     #[must_use]
-    pub fn with_search(mut self, search: crate::settings::SearchSettings) -> Self {
-        self.search = search;
-        self
+    pub fn with_search(self, search: crate::settings::SearchSettings) -> Self {
+        self.holding(|held| held.search = search)
     }
 
     /// Require of a pass the checks `required` names for its folder before
     /// a standing answer publishes it, `[verify]`'s.
     #[must_use]
-    pub fn with_required_checks(
-        mut self,
-        required: crate::required_checks::VerifySettings,
-    ) -> Self {
-        self.required_checks = required;
-        self
+    pub fn with_required_checks(self, required: crate::required_checks::VerifySettings) -> Self {
+        self.holding(|held| held.required_checks = required)
     }
 
     /// Read policy rules from `directories` when the runtime is built.
@@ -955,26 +947,19 @@ impl RuntimeConfig {
     ///
     /// [`HOST_ONLY_CAPABILITIES`] are refused: they are the host's to give,
     /// to its own agents, and no person or file grants them.
-    pub fn granting<I, S>(mut self, capabilities: I) -> RuntimeResult<Self>
+    pub fn granting<I, S>(self, capabilities: I) -> RuntimeResult<Self>
     where
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
-        for name in capabilities {
-            let name = name.as_ref();
-            let capability: Capability = name.parse().map_err(|e| {
-                RuntimeError::Configuration(format!("`{name}` is not a capability: {e}"))
-            })?;
-            if HOST_ONLY_CAPABILITIES.contains(&capability.to_string().as_str()) {
-                return Err(RuntimeError::Configuration(format!(
-                    "`{name}` is granted only by the host, to its eval agent"
-                )));
+        let capabilities = capabilities_of(capabilities)?;
+        Ok(self.holding(|held| {
+            for capability in capabilities {
+                if !held.granted.contains(&capability) {
+                    held.granted.push(capability);
+                }
             }
-            if !self.granted_capabilities.contains(&capability) {
-                self.granted_capabilities.push(capability);
-            }
-        }
-        Ok(self)
+        }))
     }
 
     /// Replace the system policy fragment.
@@ -988,11 +973,12 @@ impl RuntimeConfig {
     /// one's alike: an embedding or an evaluation that sets its limits sets
     /// what every turn it runs is bounded by.
     #[must_use]
-    pub const fn with_limits(mut self, limits: TurnLimits) -> Self {
-        self.limits = limits;
-        self.unattended_limits = limits;
-        self.limits_from_settings = false;
-        self
+    pub fn with_limits(self, limits: TurnLimits) -> Self {
+        self.holding(|held| {
+            held.limits = limits;
+            held.unattended_limits = limits;
+            held.limits_from_settings = false;
+        })
     }
 
     /// Replace the limits of a turn no person is known to watch with a
@@ -1000,9 +986,8 @@ impl RuntimeConfig {
     /// ([`crate::settings::TurnSettings::unattended_limits`]), after
     /// [`RuntimeConfig::with_turn_settings`].
     #[must_use]
-    pub const fn with_unattended_turn_settings(mut self, limits: TurnLimits) -> Self {
-        self.unattended_limits = limits;
-        self
+    pub fn with_unattended_turn_settings(self, limits: TurnLimits) -> Self {
+        self.holding(|held| held.unattended_limits = limits)
     }
 
     /// Admit the turns this runtime's own `prompt` and `resume` start as
@@ -1013,13 +998,68 @@ impl RuntimeConfig {
         self
     }
 
+    /// Follow the system's and the person's `config.toml` in `files`, which say `loaded`: what
+    /// each gives is held from the start, and again whenever the host is told to read them.
+    ///
+    /// # Errors
+    ///
+    /// For a setting that names what is not there.
+    pub fn with_config_files(
+        mut self,
+        files: crate::instructions::ConfigFiles,
+        loaded: &crate::instructions::Loaded,
+    ) -> RuntimeResult<Self> {
+        self.config_files = Some(files);
+        self.following(loaded)
+    }
+
+    /// The same configuration by what `loaded` says now, but for what a flag set.
+    pub(crate) fn following(mut self, loaded: &crate::instructions::Loaded) -> RuntimeResult<Self> {
+        let mut result = Ok(());
+        self.held = self
+            .held
+            .apart(|held| result = held.follow(loaded, self.flagged));
+        result?;
+        // The one deployment that curates, `[memory] curator`, unless a curator's flag names
+        // one of its own.
+        self.curator_deployment
+            .clone_from(&loaded.settings.memory.curator);
+        if !self.flagged.embedding {
+            self.embedding = match (&loaded.settings.memory.embedding, &self.state_dir) {
+                (Some(setting), Some(data)) => Some(EmbeddingConfig::named(setting, data)?),
+                _ => None,
+            };
+        }
+        if let Some(toolchain) = &mut self.toolchain_of {
+            toolchain.declaration = loaded.settings.sandbox.declaration();
+            self.toolchain = (!toolchain.declaration.is_empty()).then(|| toolchain.clone());
+        }
+        self.reserved_commands = loaded
+            .settings
+            .shell
+            .open
+            .iter()
+            .map(|open| {
+                (
+                    open.clone(),
+                    "what the shell runs for `[shell] open`".to_owned(),
+                )
+            })
+            .collect();
+        Ok(self)
+    }
+
     /// The limits a root turn admitted as `intent` runs within.
     #[must_use]
-    pub const fn limits_for(&self, intent: oath_core::session::TurnIntent) -> TurnLimits {
-        match intent {
-            oath_core::session::TurnIntent::Interactive => self.limits,
-            oath_core::session::TurnIntent::Unattended => self.unattended_limits,
-        }
+    pub fn limits_for(&self, intent: oath_core::session::TurnIntent) -> TurnLimits {
+        self.held.now().limits_for(intent)
+    }
+
+    /// The same configuration, `change` made in what it starts with; no other host's,
+    /// made from the same one, is changed by it.
+    fn holding(mut self, change: impl FnOnce(&mut crate::held::Holding)) -> Self {
+        self.held = self.held.apart(change);
+        self
     }
 
     /// Replace the per-turn limits with a person's `[turn]`
@@ -1027,20 +1067,48 @@ impl RuntimeConfig {
     /// [`RuntimeConfig::with_limits`], and a root turn stopped at one of them
     /// says which key raises it.
     #[must_use]
-    pub const fn with_turn_settings(mut self, limits: TurnLimits) -> Self {
-        self.limits = limits;
-        self.limits_from_settings = true;
-        self
+    pub fn with_turn_settings(self, limits: TurnLimits) -> Self {
+        self.holding(|held| {
+            held.limits = limits;
+            held.limits_from_settings = true;
+        })
     }
 
     /// Prefer `level` for every session's turns that sets none of its own:
     /// a person's `[turn] reasoning` ([`crate::settings::TurnSettings`]),
     /// met by the nearest level a deployment offers where it lacks it.
     #[must_use]
-    pub const fn with_reasoning(mut self, level: oath_core::inference::ReasoningIntensity) -> Self {
-        self.reasoning = Some(level);
-        self
+    pub fn with_reasoning(self, level: oath_core::inference::ReasoningIntensity) -> Self {
+        self.holding(|held| held.reasoning = Some(level))
     }
+}
+
+/// The capabilities `names` name, each once.
+///
+/// # Errors
+///
+/// For a name that is none, or one only the host grants.
+pub fn capabilities_of<I, S>(names: I) -> RuntimeResult<Vec<Capability>>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut out = Vec::new();
+    for name in names {
+        let name = name.as_ref();
+        let capability: Capability = name.parse().map_err(|e| {
+            RuntimeError::Configuration(format!("`{name}` is not a capability: {e}"))
+        })?;
+        if HOST_ONLY_CAPABILITIES.contains(&capability.to_string().as_str()) {
+            return Err(RuntimeError::Configuration(format!(
+                "`{name}` is granted only by the host, to its eval agent"
+            )));
+        }
+        if !out.contains(&capability) {
+            out.push(capability);
+        }
+    }
+    Ok(out)
 }
 
 /// Capabilities only the host grants, to an agent of its own: `history.mine`,
@@ -1141,7 +1209,7 @@ mod tests {
     fn a_new_configuration_grants_nothing() {
         // As a value rather than as a convention: the thing you get without
         // asking authorizes nothing.
-        assert!(config().granted_capabilities.is_empty());
+        assert!(config().held.now().granted.is_empty());
     }
 
     #[test]
@@ -1166,7 +1234,9 @@ mod tests {
             .granting(["filesystem.read", "process.exec", "filesystem.read"])
             .unwrap();
         let names: Vec<String> = config
-            .granted_capabilities
+            .held
+            .now()
+            .granted
             .iter()
             .map(ToString::to_string)
             .collect();
@@ -1176,10 +1246,10 @@ mod tests {
     #[test]
     fn the_named_tool_set_parses_and_covers_every_tool() {
         let config = config().granting(tool_capabilities()).unwrap();
-        assert_eq!(config.granted_capabilities.len(), 18);
+        assert_eq!(config.held.now().granted.len(), 18);
         // Every namespace the tools reach, and nothing else: no network and
         // no secrets. Agents, to delegate, join and cancel, and to message.
-        for capability in &config.granted_capabilities {
+        for capability in &config.held.now().granted {
             assert!(matches!(
                 capability.namespace(),
                 oath_core::capability::CapabilityNamespace::Filesystem
@@ -1194,7 +1264,9 @@ mod tests {
         // Of memory, only reading, proposing and its own notes: curating,
         // pinning, deleting and administering are not an agent's.
         let memory: Vec<String> = config
-            .granted_capabilities
+            .held
+            .now()
+            .granted
             .iter()
             .filter(|c| c.namespace() == oath_core::capability::CapabilityNamespace::Memory)
             .map(ToString::to_string)

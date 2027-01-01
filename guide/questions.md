@@ -151,9 +151,10 @@ clipboard. [Pictures, documents and recordings](files.md)
 
 ### I changed a setting and nothing happened. Why?
 
-A daemon keeps most settings it started with: `oath daemon restart` has it read
-them again, and goes on with what was running. `oath config show` says which file
-set each. [Configuration](configuration.md#configtoml)
+A running daemon goes by what your files said when it read them. `oath config
+reload` shows what differs and, on your yes, has it go by that from the next turn
+on. `oath config show` says which file set each.
+[When a change takes effect](configuration.md#when-a-change-takes-effect)
 
 ### Something is wrong. Where do I look?
 

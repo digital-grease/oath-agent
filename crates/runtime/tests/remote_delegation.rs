@@ -340,7 +340,9 @@ impl Lab {
             user: Some(self.dir.path().join("config")),
             project: false,
         });
-        config.limits.resources.max_external_calls = max_external_calls;
+        config
+            .held
+            .take(|held| held.limits.resources.max_external_calls = max_external_calls);
         if let Some(decisions) = curator {
             config = config.with_curator(ModelSource::Scripted {
                 script: json!({ "turns": decisions.iter().map(|d| text(d)).collect::<Vec<_>>() })

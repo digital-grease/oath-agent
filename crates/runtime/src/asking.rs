@@ -11,7 +11,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use oath_cognition::context::{Compiler, FragmentSource, Situation, TokenEstimator, plan_demand};
+use oath_cognition::context::{Compiler, FragmentSource, Situation, plan_demand};
 use oath_core::event::{DomainEvent, NewEvent, StreamRef};
 use oath_core::ids::{
     ContextDemandId, ContextManifestId, DeploymentId, EventId, InvocationId, RouteDecisionId,
@@ -22,32 +22,34 @@ use oath_core::inference::{
 };
 use oath_core::time::Clock;
 use oath_inference::catalog::priced;
-use oath_inference::chain::{Chain, FailedRoute, Next, RetryTiming, Stopped};
+use oath_inference::chain::{Chain, FailedRoute, Next, Stopped};
 use oath_inference::contract::{
     AttachmentContent, ElementMark, InferenceOutputItem, InferenceRequest,
 };
 use oath_inference::health::Observed;
-use oath_inference::routing::{RouteRequest, Router};
+use oath_inference::routing::RouteRequest;
 use oath_inference::{ErrorClass, ProviderError};
 use oath_store::{EventWriter, StateMutation};
 
 use crate::error::{RuntimeError, RuntimeResult};
+use crate::held::Held;
 use crate::memory::Origin;
+use crate::models::Models;
 
 /// What the host's own calls are routed by and recorded through.
 #[derive(Debug, Clone)]
 pub(crate) struct HostModel {
-    /// The host's one router, an agent's too.
-    pub(crate) router: Arc<Router>,
-    /// What a demand is planned with: the most conservative estimator of the deployments
-    /// that serve it. Its compilation uses the selected route's.
-    pub(crate) estimator: Arc<dyn TokenEstimator>,
+    /// What the host routes to, an agent's calls too: as it is held when one is made.
+    pub(crate) models: Models,
+    /// What its calls are for. A demand is planned with the most conservative estimator of the
+    /// deployments that serve any of these; its compilation uses the selected route's.
+    pub(crate) workloads: &'static [WorkloadClass],
     pub(crate) writer: Arc<EventWriter>,
     pub(crate) clock: Arc<dyn Clock>,
     /// The host's model slots: such a call waits for one as an agent's does.
     pub(crate) slots: Arc<tokio::sync::Semaphore>,
     /// How long a failed call's chain waits before trying a route again.
-    pub(crate) retry_timing: RetryTiming,
+    pub(crate) held: Held,
 }
 
 /// What is asked.
@@ -257,13 +259,16 @@ impl HostModel {
             task_id: None,
             workload,
         };
-        let minimum = self.router.registry().minimum_quality(workload);
+        let routed = self.models.now();
+        let router = &routed.router;
+        let estimator = crate::session::ConservativeEstimator::serving(router, self.workloads);
+        let minimum = router.registry().minimum_quality(workload);
 
         loop {
             // Each attempt plans its demand again.
             let now = self.clock.now();
             let demand_id: ContextDemandId = self.writer.ids().next();
-            let mut demand = plan_demand(demand_id, &situation, self.estimator.as_ref(), now);
+            let mut demand = plan_demand(demand_id, &situation, &estimator, now);
             // One that only hears is told nothing in words.
             if workload == WorkloadClass::Transcription {
                 demand
@@ -354,7 +359,7 @@ impl HostModel {
                     }),
                     ..RouteRequest::new(&intent, &demand)
                 };
-                match self.router.route(route_id, &request, self.clock.now()) {
+                match router.route(route_id, &request, self.clock.now()) {
                     Ok(routed) => break (routed.decision, lease, routed.lease),
                     // A step that finds nothing gives way to the next; a
                     // retry its route's health will not admit gives the
@@ -421,14 +426,13 @@ impl HostModel {
                 .pop()
                 .map(|committed| committed.id);
             if begins && let Some(lease_id) = route.route_lease_id {
-                self.router.health().lease_began(
+                router.health().lease_began(
                     lease_id,
                     route.selected_deployment_id,
                     self.clock.now(),
                 );
             }
-            let entry = self
-                .router
+            let entry = router
                 .registry()
                 .get(route.selected_deployment_id)
                 .ok_or("the router chose a deployment it does not hold")?;
@@ -453,11 +457,7 @@ impl HostModel {
             // The route's own estimator, corrected by what any overflow on it
             // showed.
             let route_estimator = crate::session::AdapterEstimator::new(Arc::clone(&adapter))
-                .scaled(
-                    self.router
-                        .health()
-                        .estimate_scale(route.selected_deployment_id),
-                );
+                .scaled(router.health().estimate_scale(route.selected_deployment_id));
             let compiled = Compiler::new(&route_estimator)
                 .with_ids(self.writer.ids().as_ref())
                 .compile(
@@ -540,7 +540,7 @@ impl HostModel {
                 let estimated_input = adapter.estimate_input_tokens(&request).unwrap_or(0);
                 // The most the call may cost, recorded as it starts, as an
                 // agent's call's is.
-                let health = self.router.health();
+                let health = router.health();
                 let scale = health.estimate_scale(route.selected_deployment_id);
                 let results = to.as_ref().map_or(0, |to| {
                     to.results_tokens / u64::from(to.searching.most.max(1))
@@ -633,7 +633,7 @@ impl HostModel {
                 let pauses_left = pauses < MOST_PAUSES;
                 // Its place among the calls about to go to its deployment, as an
                 // agent's has one; its wait counts against the timeout too.
-                let place = self.router.health().pace(
+                let place = router.health().pace(
                     deployment_id,
                     oath_inference::allowance::Needs {
                         input_tokens: expected_input,
@@ -643,7 +643,8 @@ impl HostModel {
                 );
                 let answered = tokio::time::timeout(within, async {
                     let calling = async {
-                        if self.retry_timing.patience != Some(std::time::Duration::ZERO) {
+                        if self.held.now().retry_timing.patience != Some(std::time::Duration::ZERO)
+                        {
                             tokio::time::sleep(place.wait).await;
                         }
                         // A host workload's call takes one of the host's model slots,
@@ -671,7 +672,7 @@ impl HostModel {
                     ))
                 });
                 drop(place);
-                self.router.health().allowed(
+                router.health().allowed(
                     deployment_id,
                     match &answered {
                         Ok(result) => &result.allowances,
@@ -682,7 +683,7 @@ impl HostModel {
                 if let Ok(result) = &answered
                     && result.usage.provider_reported
                 {
-                    let health = self.router.health();
+                    let health = router.health();
                     let counted = result.usage.sent_input_tokens();
                     health.measure_estimate(deployment_id, counted, estimated_input);
                     health.charged(deployment_id, result.usage.price_percent);
@@ -696,7 +697,7 @@ impl HostModel {
                 crate::models::record_place(
                     &self.writer,
                     self.clock.now(),
-                    &self.router,
+                    router,
                     route.selected_deployment_id,
                     match &answered {
                         Ok(result) => result.reached,
@@ -718,7 +719,7 @@ impl HostModel {
                 match observed {
                     Some(observed) => {
                         let now = self.clock.now();
-                        self.router
+                        router
                             .health()
                             .record_then(route.selected_deployment_id, observed, now, |changed| {
                                 crate::models::record_health(&self.writer, now, changed, last)
@@ -726,10 +727,7 @@ impl HostModel {
                             .map_err(failed)?;
                     }
                     // An open circuit's trial it was is given back.
-                    None => self
-                        .router
-                        .health()
-                        .release_trial(route.selected_deployment_id),
+                    None => router.health().release_trial(route.selected_deployment_id),
                 }
                 match answered {
                     Ok(mut result) => {
@@ -846,7 +844,7 @@ impl HostModel {
             // evidence, nothing a checkpoint compacts, so the chain moves to a
             // larger route.
             if let Some(counted) = error.reported_input_tokens() {
-                self.router
+                router
                     .health()
                     .correct_estimate(deployment_id, counted, estimated_input);
             }
@@ -912,7 +910,7 @@ impl HostModel {
             // curation's reason, which never quotes a provider's words.
             *last_error = format!("{:?}", error.class);
             // A stalled stream is retried on its route once.
-            match chain.after_error(failed_route, &error, self.retry_timing) {
+            match chain.after_error(failed_route, &error, self.held.now().retry_timing) {
                 Next::Retry { wait } => {
                     // Dropping the call, as a cancelled pass does, ends the
                     // wait with it.

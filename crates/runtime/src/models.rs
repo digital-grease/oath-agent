@@ -344,6 +344,63 @@ pub(crate) struct Registries {
     pub(crate) transcribes: bool,
 }
 
+/// What a host routes to, whole, as one moment had it: its one router, for every agent's calls
+/// and its own.
+#[derive(Debug)]
+pub(crate) struct Routed {
+    /// The router.
+    pub(crate) router: oath_inference::Router,
+    /// Whether one of its deployments curates memory.
+    pub(crate) curates: bool,
+    /// Whether one of them writes down what is said in a recording.
+    pub(crate) transcribes: bool,
+}
+
+/// The one place a host's models are held. A turn routes to the end by what it began with, and a
+/// call of the host's own by what is held as it is made.
+#[derive(Debug, Clone)]
+pub(crate) struct Models(Arc<std::sync::RwLock<Arc<Routed>>>);
+
+impl Models {
+    /// A place that holds `loaded`.
+    pub(crate) fn new(loaded: Registries) -> Self {
+        let health = Arc::new(oath_inference::health::Health::new());
+        Self(Arc::new(std::sync::RwLock::new(Arc::new(Routed::new(
+            loaded, health,
+        )))))
+    }
+
+    /// What is held now.
+    pub(crate) fn now(&self) -> Arc<Routed> {
+        Arc::clone(
+            &self
+                .0
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+
+    /// Hold `loaded` in place of it, keeping what this host has observed of each deployment.
+    pub(crate) fn take(&self, loaded: Registries) {
+        let mut held = self
+            .0
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let health = Arc::clone(held.router.health());
+        *held = Arc::new(Routed::new(loaded, health));
+    }
+}
+
+impl Routed {
+    fn new(loaded: Registries, health: Arc<oath_inference::health::Health>) -> Self {
+        Self {
+            router: oath_inference::Router::new(loaded.registry).with_health(health),
+            curates: loaded.curates,
+            transcribes: loaded.transcribes,
+        }
+    }
+}
+
 /// What policy permits routing to do for one invocation in `context`: each
 /// setting evaluated under the restrictive merge, a `DENY` from any rule
 /// deciding. Fallback parsing is asked only when a schema is required, the one
@@ -404,6 +461,32 @@ struct Built {
     plan_account: Option<String>,
     /// Whether its credential is a cloud identity's, got again as it runs out.
     renewed_credential: bool,
+}
+
+/// Whether [`load`] would take what `config` names, as far as can be told without recording
+/// anything: what is read before anything is held.
+///
+/// # Errors
+///
+/// As [`load`], for declarations that do not hold together or a curator that cannot curate.
+pub(crate) fn judge(config: &RuntimeConfig) -> RuntimeResult<()> {
+    let declared = match &config.model {
+        ModelSource::Configured | ModelSource::Declared(_) => configured_declarations(config)?,
+        _ => read_declarations(&config.extension_directories)?,
+    };
+    let curator = config
+        .curator_deployment
+        .as_deref()
+        .filter(|_| config.curator.is_none());
+    if let Some(name) = curator {
+        let workloads = (declared.deployments.iter())
+            .find(|deployment| deployment.name == name)
+            .map(|deployment| deployment.workloads.as_slice());
+        if let Some(why) = curator_refusal(name, workloads) {
+            return Err(RuntimeError::Configuration(why));
+        }
+    }
+    Ok(())
 }
 
 /// Record what `config` declares and build the registry over it.

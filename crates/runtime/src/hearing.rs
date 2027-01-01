@@ -59,10 +59,15 @@ impl Transcriber {
         Self { model }
     }
 
+    /// Whether there is a deployment to ask.
+    pub(crate) fn is_there(&self) -> bool {
+        self.model.models.now().transcribes
+    }
+
     /// The most sound one call may be sent: the least any deployment named for it takes.
     pub(crate) fn most(&self) -> Most {
-        let each = self
-            .model
+        let routed = self.model.models.now();
+        let each = routed
             .router
             .registry()
             .deployments()

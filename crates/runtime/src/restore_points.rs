@@ -449,8 +449,9 @@ pub(crate) enum WhenUnscanned {
 }
 
 /// The host's restore points: the folders' scans, the restore store and the
-/// ledger, shared by every turn the host runs.
-#[derive(Debug)]
+/// ledger, shared by every turn the host runs; and the settings one of them began
+/// with, which it keeps to its end, a span being closed by what it was opened by.
+#[derive(Debug, Clone)]
 pub(crate) struct RestorePoints {
     db: Arc<Database>,
     writer: Arc<EventWriter>,
@@ -489,6 +490,26 @@ impl RestorePoints {
             paths,
             live: Arc::default(),
         })
+    }
+
+    /// The same, by `settings`: what whoever begins now is given, where what the
+    /// host holds has changed since these were made.
+    pub(crate) fn by(self: &Arc<Self>, settings: &UndoSettings) -> Arc<Self> {
+        if self.settings == *settings {
+            return Arc::clone(self);
+        }
+        match settings.paths() {
+            Ok(paths) => Arc::new(Self {
+                settings: settings.clone(),
+                paths,
+                ..Self::clone(self)
+            }),
+            // Judged as it was taken up, so none is a glob that is not one.
+            Err(error) => {
+                tracing::warn!(%error, "undo goes on by the settings it had");
+                Arc::clone(self)
+            }
+        }
     }
 
     /// Whether a root turn's spans take restore points (`[undo] enabled`).
@@ -1500,9 +1521,9 @@ pub(crate) struct Own {
 /// the host's, and the checkpoint before the turn, which the turn's first
 /// span names. A runner with none takes none: a child's, a lab's, an
 /// embedding's, or a host's with `[undo] enabled = false`.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct TurnPoints<'a> {
-    pub(crate) points: &'a Arc<RestorePoints>,
+#[derive(Debug, Clone)]
+pub(crate) struct TurnPoints {
+    pub(crate) points: Arc<RestorePoints>,
     pub(crate) checkpoint_id: Option<CheckpointId>,
 }
 

@@ -105,7 +105,7 @@ impl Lab {
             self.models(),
             format!(
                 "schema_version = 1\n[models.plain]\nfamily = \"scripted\"\nversion = \"1\"\n\
-                 context_limit = 128000\noutput_limit = 8192\n\
+                 context_limit = 128000\noutput_limit = 8192\ntools = true\n\
                  [deployments.here]\nmodel = \"plain\"\nprovider = \"scripted\"\n\
                  script = \"{script}\"\n"
             ),
@@ -325,7 +325,7 @@ fn a_daemon_oath_acp_starts_writes_its_later_warnings_to_its_log() {
     until("the change is logged", || {
         lab.logged()
             .lines()
-            .any(|l| l.contains(" WARN ") && l.contains("changed since the start"))
+            .any(|l| l.contains(" WARN ") && l.contains("changed since it was read"))
     });
     drop(input);
     assert!(adapter.wait().unwrap().success());
@@ -381,7 +381,7 @@ fn an_edit_under_a_serving_daemon_is_said_by_status_and_told_to_a_client_once() 
         status.contains(&format!("changed   models.toml {models}")),
         "{status}"
     );
-    assert!(status.contains("restart the daemon to apply it: `oath daemon restart`"));
+    assert!(status.contains(oath_daemon::RELOAD_TO_APPLY));
     let daemon_status = lab.succeed(&["daemon", "status"]);
     assert!(
         daemon_status.contains(&format!("changed   models.toml {models}")),
@@ -391,7 +391,7 @@ fn an_edit_under_a_serving_daemon_is_said_by_status_and_told_to_a_client_once() 
     assert!(
         shown
             .lines()
-            .any(|l| l.contains(&models) && l.contains("(changed since the daemon started)")),
+            .any(|l| l.contains(&models) && l.contains("(changed since the daemon read it)")),
         "{shown}"
     );
     let frames = told(&mut events, Duration::from_secs(3));
@@ -402,8 +402,8 @@ fn an_edit_under_a_serving_daemon_is_said_by_status_and_told_to_a_client_once() 
     assert_eq!(body.files.len(), 1);
     assert_eq!(body.files[0].path, models);
     assert!(body.files[0].changed);
-    assert!(!body.executable_replaced);
-    assert_eq!(body.restart, oath_daemon::RESTART_TO_APPLY);
+    assert!(!body.executable_replaced && !body.taken);
+    assert_eq!(body.restart, oath_daemon::RELOAD_TO_APPLY);
 
     // Another change, another notice.
     std::fs::write(
@@ -417,6 +417,155 @@ fn an_edit_under_a_serving_daemon_is_said_by_status_and_told_to_a_client_once() 
     let body: oath_protocol::dto::ConfigurationChanged =
         serde_json::from_value(frames[0].data.clone()).unwrap();
     assert_eq!(body.files.len(), 2, "both changes, since the start");
+    runtime.block_on(client.close());
+}
+
+// What a person's files say is taken up by a running daemon at their word: `oath config reload`
+// shows each value that is another than what it goes by, asks, and takes up nothing of a set with
+// a file that cannot be read; an answer to what was shown before is no answer to what is there
+// now; and once taken up it holds from the next turn, nothing says a change waits, and an attached
+// client is told.
+#[test]
+fn a_running_daemon_takes_up_what_its_persons_files_say_at_their_word_alone() {
+    let lab = Lab::new();
+    let first = lab.script("first.json", &vec![answer("first"); 6]);
+    let second = lab.script("second.json", &[answer("second"), answer("second")]);
+    lab.declare(&first);
+    let _daemon = lab.daemon_from(Path::new(env!("CARGO_BIN_EXE_oath")), None);
+    let session = lab.session();
+    let said = || lab.succeed(&["session", "prompt", &session, "who are you?"]);
+    assert_eq!(
+        lab.succeed(&["config", "reload"]).trim(),
+        "the daemon goes by what the files say"
+    );
+    assert!(said().contains("first"));
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let endpoint = oath_protocol::transport::Endpoint::UnixSocket(lab.socket());
+    let (client, mut events) = runtime
+        .block_on(oath_protocol::client::Client::connect(
+            &endpoint,
+            "a client",
+            Vec::new(),
+        ))
+        .unwrap();
+
+    lab.declare(&second);
+    let config = lab.path("config/oath/config.toml");
+    let settings = "schema_version = 1\n[turn]\nmax_tool_calls = 3\n";
+    std::fs::write(&config, settings).unwrap();
+    // Shown, and not taken up: there is no one here to say yes.
+    let shown = lab.oath(&["config", "reload"]);
+    let out = String::from_utf8_lossy(&shown.stdout).into_owned();
+    assert!(!shown.status.success());
+    for line in [
+        config.display().to_string(),
+        "  turn.max_tool_calls: not set, now 3".to_owned(),
+        lab.models().display().to_string(),
+        format!("  deployments.here.script: \"{first}\", now \"{second}\""),
+    ] {
+        assert!(out.lines().any(|l| l == line), "{line}\nin: {out}");
+    }
+    assert!(String::from_utf8_lossy(&shown.stderr).contains("`--yes`"));
+    assert!(said().contains("first"));
+
+    // A key put where its name belongs is not shown, and that its binding is left out is.
+    let credentials = lab.path("config/oath/credentials.toml");
+    let unshaped = "correct horse battery u6canary";
+    std::fs::write(
+        &credentials,
+        format!("schema_version = 1\n[credentials.mine]\nkey = \"{unshaped}\"\n"),
+    )
+    .unwrap();
+    let words = |output: &Output| {
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    };
+    let warned = words(&lab.oath(&["config", "reload"]));
+    assert!(!warned.contains("u6canary"), "{warned}");
+    assert!(
+        warned.contains("  credentials.mine.key: not set, now something (not shown"),
+        "{warned}"
+    );
+    assert!(
+        warned.contains("a binding never holds the material")
+            && warned.contains("nothing was taken up"),
+        "{warned}"
+    );
+    std::fs::remove_file(&credentials).unwrap();
+
+    // One file of them that cannot be read, and none is taken up: not one a start would go on
+    // without, either.
+    let shell = format!("{settings}[shell]\nhistory = \"u6canary\"\n");
+    for (file, text, line) in [
+        (
+            "policies/mine.toml",
+            "schema_version = 1\nrule = \"u6canary\"\n",
+            2,
+        ),
+        ("config.toml", &shell, 5),
+        ("profiles/mine.toml", "schema_version = \"u6canary\"\n", 1),
+    ] {
+        let path = lab.path("config/oath").join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, text).unwrap();
+        let refused = lab.oath(&["config", "reload", "--yes"]);
+        let (taken, said_so) = (refused.status.success(), words(&refused));
+        assert!(!taken, "{said_so}");
+        for said in ["nothing was taken up", &format!("{file}:{line}:")] {
+            assert!(said_so.contains(said), "{said}: {said_so}");
+        }
+        assert!(!said_so.contains("u6canary"), "{said_so}");
+        assert!(said().contains("first"));
+        std::fs::remove_file(&path).unwrap();
+    }
+    std::fs::write(&config, settings).unwrap();
+
+    // A yes is to what was shown, and to nothing written since.
+    let reload = |changes| {
+        runtime.block_on(client.call(oath_protocol::command::Request::ConfigReload(
+            oath_protocol::command::ConfigReloadParams { changes },
+        )))
+    };
+    let Ok(oath_protocol::command::Response::ConfigReload(before)) = reload(None) else {
+        panic!("it answers with what differs");
+    };
+    assert!(!before.taken && !before.differs.is_empty());
+    std::fs::write(&config, settings.replace('3', "300")).unwrap();
+    let stale = reload(Some(before.changes)).unwrap_err().to_string();
+    assert!(stale.contains("look again"), "{stale}");
+    std::fs::write(&config, settings).unwrap();
+
+    let taken = lab.succeed(&["config", "reload", "--yes"]);
+    assert!(taken.contains("taken up"), "{taken}");
+    assert!(said().contains("second"));
+    assert!(!lab.succeed(&["status"]).contains("changed "));
+    assert!(!lab.succeed(&["config", "show"]).contains("(changed since"));
+    assert_eq!(
+        lab.succeed(&["config", "reload"]).trim(),
+        "the daemon goes by what the files say"
+    );
+    let told: Vec<oath_protocol::dto::ConfigurationChanged> = runtime.block_on(async {
+        let mut told = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while let Ok(Some(frame)) = tokio::time::timeout_at(deadline, events.next()).await {
+            if frame.event == oath_protocol::event_name::PublicEvent::DaemonConfigurationChanged {
+                told.push(serde_json::from_value(frame.data).unwrap());
+            }
+        }
+        told
+    });
+    let last = told.last().expect("told");
+    assert!(last.taken && last.files.len() == 2, "{told:?}");
+    assert_eq!(told.iter().filter(|one| one.taken).count(), 1);
+    // What changes after is told as changed since then.
+    std::fs::write(&config, "schema_version = 1\n").unwrap();
+    let status = lab.succeed(&["status"]);
+    assert!(status.contains("changed   config.toml"), "{status}");
+    assert!(!status.contains("changed   models.toml"), "{status}");
     runtime.block_on(client.close());
 }
 

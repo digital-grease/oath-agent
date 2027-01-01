@@ -552,7 +552,7 @@ async fn a_session_kept_here_asks_no_provider_and_is_told_what_leaves() {
 async fn a_search_is_held_to_what_its_turn_may_cost() {
     let limited = |most: u64| {
         move |config: RuntimeConfig, _: &str| {
-            let mut limits = config.limits;
+            let mut limits = config.held.now().limits;
             limits.resources.max_cost_micros = Some(most);
             config.with_limits(limits)
         }

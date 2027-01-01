@@ -114,10 +114,11 @@ const fn outcome_words(outcome: oath_core::session::LoopOutcome) -> &'static str
     }
 }
 
-/// The person's notifier, as a daemon runs it.
+/// The person's notifier, as a daemon runs it: whichever the host holds as there is something to
+/// tell.
 #[derive(Debug, Clone)]
 pub struct Notifier {
-    command: Vec<String>,
+    held: crate::held::Held,
     environment: Vec<(OsString, OsString)>,
     db: Arc<oath_store::Database>,
     wait: std::time::Duration,
@@ -132,13 +133,27 @@ impl Notifier {
         environment: Vec<(OsString, OsString)>,
         db: Arc<oath_store::Database>,
     ) -> Option<Self> {
-        let command = settings.command.clone().filter(|c| !c.is_empty())?;
-        Some(Self {
-            command,
+        settings.command.as_ref().filter(|c| !c.is_empty())?;
+        let held = crate::held::Held::of(crate::held::Holding {
+            notify: settings.clone(),
+            ..Default::default()
+        });
+        Some(Self::following(held, environment, db))
+    }
+
+    /// The one `held` holds each time there is something to tell, or none while it holds none.
+    #[must_use]
+    pub const fn following(
+        held: crate::held::Held,
+        environment: Vec<(OsString, OsString)>,
+        db: Arc<oath_store::Database>,
+    ) -> Self {
+        Self {
+            held,
             environment,
             db,
             wait: NOTIFY_WAIT,
-        })
+        }
     }
 
     /// The notifier ended past `wait` rather than [`NOTIFY_WAIT`], for a
@@ -152,6 +167,9 @@ impl Notifier {
     /// Run the notifier for `event` if it calls for one, beside the
     /// caller's work.
     pub fn heard(&self, event: &EventEnvelope) {
+        if self.held.now().notify.command.is_none() {
+            return;
+        }
         let db = Arc::clone(&self.db);
         let Some(notice) = notice_of(event.session_id, &event.payload, |turn_id| {
             root_turn(&db, turn_id)
@@ -165,7 +183,9 @@ impl Notifier {
     /// Run the notifier for `notice` and wait for it, at most
     /// [`NOTIFY_WAIT`]; what became of it is logged, never retried.
     pub async fn run(&self, notice: &Notice) {
-        let Some((program, arguments)) = self.command.split_first() else {
+        let told = self.held.now();
+        let command = told.notify.command.as_deref().unwrap_or_default();
+        let Some((program, arguments)) = command.split_first() else {
             return;
         };
         let mut command = tokio::process::Command::new(program);

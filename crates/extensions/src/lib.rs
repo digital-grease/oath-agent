@@ -119,6 +119,7 @@ pub mod sync;
 
 pub use discovery::{
     Discovery, ExtensionDirectories, Found, FoundKind, ProjectRoot, discover, discover_credentials,
+    discover_own,
 };
 pub use refusal::Refusal;
 pub use sync::{SyncReport, sync};

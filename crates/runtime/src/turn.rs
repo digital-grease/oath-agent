@@ -362,7 +362,7 @@ pub(crate) struct TurnRunner<'a> {
     /// restore point at each span of the turn's work in its folder, and the
     /// gate no operation of a span passes before its point is taken. `None` for
     /// a child's turn, which works in its view, and for a host that takes none.
-    pub(crate) restore: Option<crate::restore_points::TurnPoints<'a>>,
+    pub(crate) restore: Option<crate::restore_points::TurnPoints>,
     /// The turn's commands, run beside the rest of its work.
     pub(crate) commands: crate::let_go::Commands<'a>,
 }
@@ -5132,7 +5132,7 @@ impl<'a> TurnRunner<'a> {
         crate::examples::give(&mut tools);
         if let Some(extensions) = self.catalog.extensions() {
             if !self.catalog.is_childs() {
-                tools.extend(crate::extensions::descriptors(extensions.tool_policy()));
+                tools.extend(crate::extensions::descriptors(&extensions.tool_policy()));
             } else if self.writer.database().reader().is_ok_and(|reader| {
                 oath_store::repository::extension::activations(&reader, agent, task)
                     .is_ok_and(|active| !active.is_empty())

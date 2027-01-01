@@ -155,7 +155,7 @@ impl InProcessSessionRuntime {
         // rows went with it: their files, once no row names them
         // (`DeletedSession::restore_blobs`). One left is a file no row names,
         // which the restore store's orphans' removal at a host's start takes.
-        if let Some(points) = &self.restore {
+        if let Some(points) = self.restore_points() {
             if let Err(error) = points.store().unlink_unnamed(&deleted.restore_blobs) {
                 tracing::warn!(%error, %session_id, "a deleted session's restore content was not unlinked");
             }

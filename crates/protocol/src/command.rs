@@ -254,6 +254,10 @@ pub enum Method {
     /// Read effective configuration with provenance.
     #[serde(rename = "config.inspect")]
     ConfigInspect,
+    /// What the configuration files say that the host does not hold, and, at a
+    /// person's yes to exactly these, take it up without a restart.
+    #[serde(rename = "config.reload")]
+    ConfigReload,
     /// Explain why a policy decision came out the way it did.
     #[serde(rename = "policy.explain")]
     PolicyExplain,
@@ -413,6 +417,7 @@ impl Method {
             Self::MemoryConsolidate => "memory.consolidate",
             Self::TraceInspect => "trace.inspect",
             Self::ConfigInspect => "config.inspect",
+            Self::ConfigReload => "config.reload",
             Self::PolicyExplain => "policy.explain",
             Self::PolicyRules => "policy.rules",
             Self::PolicyRuleRevoke => "policy.rule.revoke",
@@ -494,6 +499,7 @@ impl Method {
             Self::MemoryConsolidate,
             Self::TraceInspect,
             Self::ConfigInspect,
+            Self::ConfigReload,
             Self::PolicyExplain,
             Self::PolicyRules,
             Self::PolicyRuleRevoke,
@@ -569,6 +575,7 @@ impl Method {
                 | Self::SessionOfferServers
                 | Self::ModelList
                 | Self::ConfigInspect
+                | Self::ConfigReload
                 | Self::SessionClose
                 | Self::SessionPinRoute
                 | Self::SessionUnpinRoute
@@ -1878,6 +1885,41 @@ pub struct ConfigInspectResult {
     pub values: Vec<crate::dto::ConfigValueEntry>,
     /// The directories the host uses.
     pub directories: crate::dto::ConfigDirectories,
+}
+
+/// Parameters for [`Method::ConfigReload`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ConfigReloadParams {
+    /// The digest of the changes the person was shown and says yes to; without
+    /// it, nothing is taken up and what would be is answered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changes: Option<oath_core::artifact::ContentDigest>,
+}
+
+/// Result of [`Method::ConfigReload`]: what the files say that the host did
+/// not hold as it was asked, and whether it holds it now.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ConfigReloadResult {
+    /// Each value that differs, by file and key, the files in the order the
+    /// host reads them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub differs: Vec<crate::dto::ConfigDifference>,
+    /// Why the files would not be taken up as they are, each file's own words;
+    /// none where they would.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refused: Vec<String>,
+    /// What reading the changed files warns of, in each file's own words: what
+    /// would be left out of what is taken up.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warned: Vec<String>,
+    /// The digest of all of it, which taking it up names.
+    pub changes: oath_core::artifact::ContentDigest,
+    /// Whether the host holds it from now on.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub taken: bool,
+    /// What reading the files warned about as they were taken up.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notices: Vec<String>,
 }
 
 /// Parameters for [`Method::ModelList`]: none, so every client asks alike.
@@ -3267,6 +3309,9 @@ pub enum Request {
     /// See [`ConfigInspectParams`].
     #[serde(rename = "config.inspect")]
     ConfigInspect(ConfigInspectParams),
+    /// See [`ConfigReloadParams`].
+    #[serde(rename = "config.reload")]
+    ConfigReload(ConfigReloadParams),
     /// See [`SessionCloseParams`].
     #[serde(rename = "session.close")]
     SessionClose(SessionCloseParams),
@@ -3396,6 +3441,7 @@ impl Request {
             Self::SessionOfferServers(_) => Method::SessionOfferServers,
             Self::ModelList(_) => Method::ModelList,
             Self::ConfigInspect(_) => Method::ConfigInspect,
+            Self::ConfigReload(_) => Method::ConfigReload,
             Self::SessionClose(_) => Method::SessionClose,
             Self::SessionPinRoute(_) => Method::SessionPinRoute,
             Self::SessionUnpinRoute(_) => Method::SessionUnpinRoute,
@@ -3662,6 +3708,9 @@ pub enum Response {
     /// See [`ConfigInspectResult`].
     #[serde(rename = "config.inspect")]
     ConfigInspect(ConfigInspectResult),
+    /// See [`ConfigReloadResult`].
+    #[serde(rename = "config.reload")]
+    ConfigReload(ConfigReloadResult),
     /// See [`SessionCloseResult`].
     #[serde(rename = "session.close")]
     SessionClose(SessionCloseResult),
@@ -3789,6 +3838,7 @@ impl Response {
             Self::SessionOfferServers(_) => Method::SessionOfferServers,
             Self::ModelList(_) => Method::ModelList,
             Self::ConfigInspect(_) => Method::ConfigInspect,
+            Self::ConfigReload(_) => Method::ConfigReload,
             Self::ApprovalPresent => Method::ApprovalPresent,
             Self::OperationResolve(_) => Method::OperationResolve,
             Self::SessionClose(_) => Method::SessionClose,
@@ -3877,6 +3927,7 @@ mod tests {
             "memory.consolidate",
             "trace.inspect",
             "config.inspect",
+            "config.reload",
             "policy.explain",
             "workspace.trust",
             "workspace.untrust",

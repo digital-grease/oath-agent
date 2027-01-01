@@ -1575,7 +1575,7 @@ async fn an_embedded_configuration_takes_no_restore_point() {
     .granting(tool_capabilities())
     .unwrap()
     .with_state_dir(lab.state());
-    assert_eq!(config.undo, None);
+    assert_eq!(config.held.now().undo, None);
     let host = lab.build(config);
     let session_id = host.create_session("make").await.unwrap();
     within(host.prompt(session_id, "make", Cancellation::new()))

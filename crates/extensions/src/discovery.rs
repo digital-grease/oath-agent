@@ -185,6 +185,25 @@ pub struct Discovery {
 }
 
 impl Discovery {
+    /// This, found in `directories` with no project's, and a project's found now where
+    /// `project` is given and trusted.
+    #[must_use]
+    pub fn with_project(
+        mut self,
+        directories: &ExtensionDirectories,
+        project: Option<&ProjectRoot>,
+        supported: &BTreeSet<Capability>,
+    ) -> Self {
+        if directories.project
+            && let Some(root) = project
+            && root.trusted
+        {
+            read_project(root, supported, &mut self);
+        }
+        refuse_shared_names(&mut self);
+        self
+    }
+
     /// The found extension of `class` named `name`, if any.
     #[must_use]
     pub fn get(&self, class: ExtensionClass, name: &str) -> Option<&Found> {
@@ -204,6 +223,18 @@ impl Discovery {
 pub fn discover(
     directories: &ExtensionDirectories,
     project: Option<&ProjectRoot>,
+    supported: &BTreeSet<Capability>,
+) -> Discovery {
+    discover_own(directories, supported).with_project(directories, project, supported)
+}
+
+/// The system's and the person's own extensions and credential bindings, and no
+/// project's: what a host finds as it starts, and again when its person says to.
+///
+/// Never fails, as [`discover`] does not.
+#[must_use]
+pub fn discover_own(
+    directories: &ExtensionDirectories,
     supported: &BTreeSet<Capability>,
 ) -> Discovery {
     let mut discovery = Discovery::default();
@@ -229,14 +260,7 @@ pub fn discover(
         );
         user_credentials = read_credentials(dir, ExtensionSource::User, &mut discovery);
     }
-    if directories.project
-        && let Some(root) = project
-        && root.trusted
-    {
-        read_project(root, supported, &mut discovery);
-    }
     discovery.credentials = credentials::merge(system_credentials, user_credentials);
-    refuse_shared_names(&mut discovery);
     discovery
 }
 

@@ -239,6 +239,25 @@ struct Body<'a> {
     rationale: &'a str,
 }
 
+/// How a host recalls, of its harness policy.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Recalls {
+    /// How what is found is ranked.
+    pub(crate) ranking: oath_core::harness::RankingPolicy,
+    /// How similar a memory must be to a query to be a candidate on that
+    /// alone.
+    pub(crate) semantic_floor: oath_core::harness::Fraction,
+}
+
+impl Recalls {
+    pub(crate) const fn by(policy: &oath_core::harness::HarnessPolicy) -> Self {
+        Self {
+            ranking: policy.ranking,
+            semantic_floor: policy.recall.semantic_floor,
+        }
+    }
+}
+
 /// Native memory's host side, over one store.
 #[derive(Debug, Clone)]
 pub struct MemoryHost {
@@ -248,16 +267,13 @@ pub struct MemoryHost {
     clock: Arc<dyn Clock>,
     model_curator: bool,
     /// Where vectors come from, when an embedding source is configured.
-    embedder: Option<Arc<dyn oath_inference::embedding::Embedder>>,
+    embedder: oath_execution::held::Held<Option<Arc<dyn oath_inference::embedding::Embedder>>>,
     /// Its space, once found or begun.
     space: Arc<std::sync::Mutex<Option<oath_core::ids::EmbeddingSpaceId>>>,
     /// The model curator, when a deployment is configured for it.
     curator: Option<Arc<crate::curator::ModelCurator>>,
-    /// How recall ranks what it finds.
-    pub(crate) ranking: oath_core::harness::RankingPolicy,
-    /// How similar a memory must be to a query to be a candidate on that
-    /// alone.
-    pub(crate) semantic_floor: oath_core::harness::Fraction,
+    /// How recall works.
+    pub(crate) recalls: oath_execution::held::Held<Recalls>,
 }
 
 impl MemoryHost {
@@ -276,22 +292,20 @@ impl MemoryHost {
             artifacts,
             clock,
             model_curator: false,
-            embedder: None,
+            embedder: oath_execution::held::Held::default(),
             space: Arc::new(std::sync::Mutex::new(None)),
             curator: None,
-            ranking: oath_core::harness::HarnessPolicy::BUILTIN.ranking,
-            semantic_floor: oath_core::harness::HarnessPolicy::BUILTIN
-                .recall
-                .semantic_floor,
+            recalls: oath_execution::held::Held::new(Recalls::by(
+                &oath_core::harness::HarnessPolicy::BUILTIN,
+            )),
         }
     }
 
     /// The same host, recalling as `policy` says: its ranking, and its
     /// semantic floor.
     #[must_use]
-    pub const fn with_harness(mut self, policy: &oath_core::harness::HarnessPolicy) -> Self {
-        self.ranking = policy.ranking;
-        self.semantic_floor = policy.recall.semantic_floor;
+    pub fn with_harness(mut self, policy: &oath_core::harness::HarnessPolicy) -> Self {
+        self.recalls = oath_execution::held::Held::new(Recalls::by(policy));
         self
     }
 
@@ -303,6 +317,11 @@ impl MemoryHost {
         self.curator = Some(curator);
         self.model_curator = true;
         self
+    }
+
+    /// The model curator, while a deployment is held that curates.
+    fn curates(&self) -> Option<Arc<crate::curator::ModelCurator>> {
+        self.curator.clone().filter(|curator| curator.is_there())
     }
 
     /// Ask the model curator about each proposal of `session` the rules hand
@@ -321,7 +340,7 @@ impl MemoryHost {
     ) -> RuntimeResult<usize> {
         // Nothing an undone turn's evidence made is curated.
         self.reject_undone(session_id)?;
-        let Some(curator) = self.curator.clone() else {
+        let Some(curator) = self.curates() else {
             return Ok(0);
         };
         let origin = self.session_origin(session_id)?;
@@ -435,7 +454,7 @@ impl MemoryHost {
         session_id: SessionId,
         cancellation: &crate::Cancellation,
     ) -> RuntimeResult<usize> {
-        let Some(curator) = self.curator.clone() else {
+        let Some(curator) = self.curates() else {
             return Ok(0);
         };
         let reader = self.db.reader()?;
@@ -701,9 +720,23 @@ impl MemoryHost {
     /// The same host, embedding memory with `embedder`.
     #[must_use]
     pub fn with_embedder(mut self, embedder: Arc<dyn oath_inference::embedding::Embedder>) -> Self {
-        self.embedder = Some(embedder);
+        self.embedder = oath_execution::held::Held::new(Some(embedder));
         self.space = Arc::new(std::sync::Mutex::new(None));
         self
+    }
+
+    /// Embed memory with `embedder` from now on, or with nothing, in every clone of this host:
+    /// its space is found, or begun, the next time it is needed.
+    pub(crate) fn take_embedder(
+        &self,
+        embedder: Option<Arc<dyn oath_inference::embedding::Embedder>>,
+    ) {
+        let mut space = self
+            .space
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.embedder.take(embedder);
+        *space = None;
     }
 
     /// The configured embedding source and its space, the space found or
@@ -722,15 +755,16 @@ impl MemoryHost {
             oath_core::ids::EmbeddingSpaceId,
         )>,
     > {
-        let Some(embedder) = &self.embedder else {
-            return Ok(None);
-        };
         let mut cached = self
             .space
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Read under the space's lock, since the two change together.
+        let Some(embedder) = self.embedder.now() else {
+            return Ok(None);
+        };
         if let Some(space) = *cached {
-            return Ok(Some((Arc::clone(embedder), space)));
+            return Ok(Some((embedder, space)));
         }
         let identity = embedder.identity();
         let space = match memory_repo::find_space(
@@ -765,7 +799,7 @@ impl MemoryHost {
             }
         };
         *cached = Some(space);
-        Ok(Some((Arc::clone(embedder), space)))
+        Ok(Some((embedder, space)))
     }
 
     /// Embed memories into the configured space, as passages. Derived, so a
@@ -1050,7 +1084,8 @@ impl MemoryHost {
                 origin: &situation,
                 current: &current,
                 supersedes: old.as_ref(),
-                model_curator: self.model_curator,
+                model_curator: self.model_curator
+                    && (self.curator.is_none() || self.curates().is_some()),
             },
         );
         match verdict {

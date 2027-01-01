@@ -986,6 +986,18 @@ impl Default for ShellSettings {
 }
 
 impl DailySettings {
+    /// What a session is granted by default: what `[grants] default` lists, or every
+    /// capability the built-in tools use.
+    #[must_use]
+    pub fn granted(&self) -> Vec<String> {
+        self.grants.clone().unwrap_or_else(|| {
+            crate::config::tool_capabilities()
+                .into_iter()
+                .map(str::to_owned)
+                .collect()
+        })
+    }
+
     /// These settings with `memory`, `grants` and `shell`'s keys over them,
     /// key by key.
     #[must_use]

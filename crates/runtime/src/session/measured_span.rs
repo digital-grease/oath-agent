@@ -30,8 +30,7 @@ impl InProcessSessionRuntime {
         turn_id: TurnId,
     ) -> RuntimeResult<MeasuredSpan> {
         let points = self
-            .restore
-            .as_ref()
+            .restore_points()
             .ok_or_else(|| RuntimeError::Refused("this host keeps no restore points".to_owned()))?;
         let identity = self.identity(session_id)?;
         let reader = self.db.reader()?;
@@ -40,7 +39,7 @@ impl InProcessSessionRuntime {
             .ok_or_else(|| RuntimeError::NotFound(format!("turn {turn_id}")))?;
         drop(reader);
         MeasuredSpan::take(
-            points,
+            &points,
             session_id,
             identity.principal_id,
             identity.workspace_id,

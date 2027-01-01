@@ -479,7 +479,7 @@ impl List<'_> {
     async fn freeze(&mut self, which: BrowserPages) {
         let mut open = self.worker.open.lock().await;
         for (_, live) in open.at_sites().filter(|(of, _)| *of == which) {
-            if self.of.browsers.0.settings.loads {
+            if self.of.browsers.0.held.now().browser.loads {
                 live.gateway.loads(Loads::WhatItHad);
                 live.frozen = true;
             }

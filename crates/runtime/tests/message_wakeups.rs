@@ -71,7 +71,7 @@ impl Lab {
         turns: &[serde_json::Value],
         max_calls: Option<u64>,
     ) -> InProcessSessionRuntime {
-        let mut config = RuntimeConfig::new(
+        let config = RuntimeConfig::new(
             self.dir.path().join("workspace"),
             ModelSource::Scripted {
                 script: serde_json::json!({ "turns": turns, "structured_output": true })
@@ -83,7 +83,9 @@ impl Lab {
         .unwrap()
         .with_state_dir(self.dir.path().join("state"));
         if max_calls.is_some() {
-            config.limits.resources.max_calls = max_calls;
+            config
+                .held
+                .take(|held| held.limits.resources.max_calls = max_calls);
         }
         InProcessSessionRuntime::new(
             Arc::clone(&self.db),

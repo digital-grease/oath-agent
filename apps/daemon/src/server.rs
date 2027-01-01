@@ -157,9 +157,21 @@ const MAX_CLIENT_NAME_BYTES: usize = 128;
 pub const SHUTDOWN_EVENT: oath_protocol::event_name::PublicEvent =
     oath_protocol::event_name::PublicEvent::DaemonStopping;
 
-/// What applies a change to a daemon's configuration or its executable:
-/// nothing is reloaded in place.
+/// What applies another executable, and with it every file: a new daemon.
 pub const RESTART_TO_APPLY: &str = "restart the daemon to apply it: `oath daemon restart`";
+
+/// What applies a change to a daemon's configuration, which it takes up at its
+/// person's word alone.
+pub const RELOAD_TO_APPLY: &str = "to see what differs and take it up: `oath config reload`";
+
+/// The files of `latest` that changed since they were read, as a client is told of them.
+fn files_changed(
+    latest: &oath_runtime::effective::Inspection,
+) -> Vec<oath_protocol::dto::ConfigFileEntry> {
+    let mut files = crate::configuration::config_inspect_result(latest).files;
+    files.retain(|file| file.changed);
+    files
+}
 
 /// A daemon's watch of its configuration, how often it looks, and what its
 /// clients were told.
@@ -241,9 +253,6 @@ pub struct Daemon {
     /// `models.toml` declares: a session is created only while one is. `None`
     /// for a model its flags named, or a daemon built by a library's caller.
     declared_models: std::sync::Mutex<Option<oath_runtime::extensions::ExtensionDirectories>>,
-    /// How long a session goes without work before it is consolidated, if
-    /// ever. Set by the host after it is built.
-    idle_consolidation: std::sync::Mutex<Option<std::time::Duration>>,
     /// How often the stored grants are swept while serving, if at all. Set by
     /// the host after it is built.
     grant_sweep: std::sync::Mutex<Option<std::time::Duration>>,
@@ -390,13 +399,13 @@ impl Daemon {
             |alive_at| host_lock.keep_inherited(alive_at),
         )?
         // A restore a dead host left is settled within the host's `[undo]`.
-        .with_undo(config.runtime.undo.clone())
+        .with_undo(config.runtime.held.now().undo.clone())
         // And by what its policy files classify, a person's secret paths
         // among them.
         .with_policy_directories(config.runtime.policy_directories.clone())
         // And every workspace service it builds holds the checks a person
         // requires of a folder's pass, as the runtime's do.
-        .with_required_checks(config.runtime.required_checks.clone());
+        .with_required_checks(config.runtime.held.checks());
         recovery.before_runtime(&config.data_dir, &artifacts)?;
         // Its own socket is no session's folder, nor within one: a sandbox
         // given the folder that holds it could connect to it as the person.
@@ -470,13 +479,11 @@ impl Daemon {
         }
         // The person's notifier, with the daemon's fixed environment and
         // none of the variables it keeps for credential bindings.
-        if let Some(notifier) = oath_runtime::notify::Notifier::new(
-            &config.runtime.notify,
+        daemon.notify_with(oath_runtime::notify::Notifier::following(
+            config.runtime.held.clone(),
             crate::environment::fixed(std::env::vars_os(), &std::collections::BTreeSet::new()),
             Arc::clone(&daemon.db),
-        ) {
-            daemon.notify_with(notifier);
-        }
+        ));
         Ok(daemon)
     }
 
@@ -741,29 +748,127 @@ impl Daemon {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::clone(&latest);
         if notice {
-            self.tell_configuration_changed(&latest, replaced);
+            self.tell_configuration(
+                files_changed(&latest),
+                replaced,
+                if replaced {
+                    RESTART_TO_APPLY
+                } else {
+                    RELOAD_TO_APPLY
+                },
+                false,
+            );
         }
         latest
     }
 
-    /// Tell every attached client what changed since the start: a notice,
-    /// with no cursor, as `daemon.stopping` is.
-    fn tell_configuration_changed(
+    /// What the files say that this host does not hold; and where `params` names the digest of
+    /// exactly that, hold it from now on.
+    fn reload_configuration(
         &self,
-        latest: &oath_runtime::effective::Inspection,
-        replaced: bool,
-    ) {
-        let listed = crate::configuration::config_inspect_result(latest);
-        let body = oath_protocol::dto::ConfigurationChanged {
-            files: listed.files.into_iter().filter(|f| f.changed).collect(),
-            executable_replaced: replaced,
-            restart: RESTART_TO_APPLY.to_owned(),
+        params: &oath_protocol::command::ConfigReloadParams,
+    ) -> Result<oath_protocol::command::ConfigReloadResult, DaemonError> {
+        // Held to its end, so that no other look falls between what was shown and what is
+        // taken up.
+        let mut guard = self
+            .watch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(watching) = guard.as_mut() else {
+            return Err(DaemonError::Configuration(
+                "this host reads no configuration files".to_owned(),
+            ));
         };
-        tracing::warn!(
-            files = body.files.len(),
-            executable_replaced = replaced,
-            "the configuration or the executable changed since the start"
-        );
+        let changed = files_changed(watching.watch.look());
+        let (differs, changes) = watching.watch.differs();
+        // A start goes on without some files it cannot read. Taken up so, a file that was read
+        // would be as one that is not there.
+        let unread = |file: &oath_protocol::dto::ConfigFileEntry| {
+            use oath_protocol::dto::{ConfigFileKind, ConfigFileState};
+            file.refuses_start
+                || file.state == ConfigFileState::SetAside
+                || (file.kind == ConfigFileKind::Credentials && !file.reasons.is_empty())
+        };
+        let words = |refuses: bool| -> Vec<String> {
+            (changed.iter())
+                .filter(|file| unread(file) == refuses)
+                .flat_map(|file| file.reasons.iter().map(|reason| reason.shown.clone()))
+                .collect()
+        };
+        let mut result = oath_protocol::command::ConfigReloadResult {
+            differs: differs
+                .into_iter()
+                .map(|one| oath_protocol::dto::ConfigDifference {
+                    path: one.path.display().to_string(),
+                    key: one.key,
+                    held: one.held,
+                    now: one.now,
+                    overridden: one.overridden,
+                })
+                .collect(),
+            refused: words(true),
+            warned: words(false),
+            changes: changes.clone(),
+            taken: false,
+            notices: Vec::new(),
+        };
+        let Some(yes) = &params.changes else {
+            return Ok(result);
+        };
+        if *yes != changes {
+            return Err(DaemonError::Runtime(oath_runtime::RuntimeError::Refused(
+                "the files changed since you were shown what they say, so nothing was taken up: \
+                 look again"
+                    .to_owned(),
+            )));
+        }
+        if let Some(why) = result.refused.first() {
+            return Err(DaemonError::Runtime(
+                oath_runtime::RuntimeError::Configuration(why.clone()),
+            ));
+        }
+        result.notices = self.runtime.take_files().map_err(DaemonError::Runtime)?;
+        result.taken = true;
+        // Read while they were taken up, a file may have changed once more: it is then told as
+        // changed since, as any other is.
+        watching.watch.look();
+        if watching.watch.differs().1 == changes {
+            watching.watch.hold();
+            // Another oath on disk is still not the one running.
+            watching.told.files.clear();
+        }
+        let latest = Arc::new(watching.watch.look().clone());
+        let still = watching.told.replaced;
+        drop(guard);
+        self.configured(latest);
+        self.tell_configuration(changed, still, "the daemon goes by them from now on", true);
+        Ok(result)
+    }
+
+    /// Tell every attached client which `files` changed since they were read, or, `taken`, were
+    /// taken up: a notice, with no cursor, as `daemon.stopping` is.
+    fn tell_configuration(
+        &self,
+        files: Vec<oath_protocol::dto::ConfigFileEntry>,
+        replaced: bool,
+        applies: &str,
+        taken: bool,
+    ) {
+        let body = oath_protocol::dto::ConfigurationChanged {
+            files,
+            executable_replaced: replaced,
+            restart: applies.to_owned(),
+            taken,
+        };
+        if taken {
+            tracing::info!(files = body.files.len(), "the configuration was taken up");
+        } else {
+            tracing::warn!(
+                files = body.files.len(),
+                executable_replaced = replaced,
+                "the configuration or the executable changed since it was read"
+            );
+        }
         let notice = EventFrame {
             protocol: ProtocolVersion::CURRENT.major,
             cursor: None,
@@ -811,10 +916,9 @@ impl Daemon {
     /// Consolidate a session once it has gone `idle` without work, or never
     /// for `None`. Takes effect when serving begins.
     pub fn consolidate_when_idle(&self, idle: Option<std::time::Duration>) {
-        *self
-            .idle_consolidation
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = idle;
+        self.runtime
+            .held()
+            .take(|held| held.idle_consolidation = idle);
     }
 
     /// Assemble a daemon over parts a caller already holds.
@@ -868,7 +972,6 @@ impl Daemon {
             host_lock: std::sync::Mutex::new(None),
             stop_asked: AtomicBool::new(false),
             declared_models: std::sync::Mutex::new(None),
-            idle_consolidation: std::sync::Mutex::new(None),
             grant_sweep: std::sync::Mutex::new(None),
             mining: std::sync::Mutex::new(None),
             plugins: std::sync::Mutex::new(None),
@@ -1793,6 +1896,21 @@ impl Daemon {
                 ))
             }
 
+            // What the files say that this host does not hold, and, at the
+            // person's yes to exactly these, taken up. A turn at work goes on by
+            // what it began with.
+            Request::ConfigReload(params) => {
+                identified(connection.principal)?;
+                let looking = Arc::clone(self);
+                let result =
+                    tokio::task::spawn_blocking(move || looking.reload_configuration(&params))
+                        .await
+                        .map_err(|e| {
+                            DaemonError::Configuration(format!("reading the configuration: {e}"))
+                        })??;
+                Ok((Response::ConfigReload(result), None))
+            }
+
             Request::ModelList(oath_protocol::command::ModelListParams {}) => {
                 let models = oath_store::repository::catalog::list_models(&self.db.reader()?)?
                     .into_iter()
@@ -2693,30 +2811,29 @@ impl Daemon {
     /// work already consolidated does nothing. A session with a turn in hand is
     /// left for the next look.
     fn watch_for_idle_sessions(self: &Arc<Self>, shutdown: Shutdown) {
-        let Some(idle) = *self
-            .idle_consolidation
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-        else {
-            return;
-        };
         if self.runtime.memory().is_none() {
             return;
         }
-        // Looked for at a tenth of the interval, at most once a minute: a
-        // session is consolidated within a little over the interval, and an
-        // idle host does almost nothing.
-        let every = (idle / 10)
-            .min(std::time::Duration::from_secs(60))
-            .max(std::time::Duration::from_millis(10));
         let daemon = Arc::clone(self);
         tokio::spawn(async move {
             loop {
+                // Looked for at a tenth of the interval, at most once a minute: a
+                // session is consolidated within a little over the interval, and an
+                // idle host does almost nothing. As it is held at each look.
+                let idle = daemon.runtime.held().now().idle_consolidation;
+                let minute = std::time::Duration::from_secs(60);
+                let every = idle.map_or(minute, |idle| {
+                    (idle / 10)
+                        .min(minute)
+                        .max(std::time::Duration::from_millis(10))
+                });
                 tokio::select! {
                     () = shutdown.wait() => return,
                     () = tokio::time::sleep(every) => {}
                 }
-                daemon.consolidate_idle(idle).await;
+                if let Some(idle) = idle {
+                    daemon.consolidate_idle(idle).await;
+                }
             }
         });
     }
@@ -2725,12 +2842,13 @@ impl Daemon {
     /// idle bound, saved first, looking each minute; its session's next
     /// execution restores it. A host that runs no kernels never looks.
     fn end_idle_kernels_while_serving(self: &Arc<Self>, shutdown: Shutdown) {
-        let Some(every) = self.runtime.idle_kernel_look() else {
+        if self.runtime.idle_kernel_look().is_none() {
             return;
-        };
+        }
         let daemon = Arc::clone(self);
         tokio::spawn(async move {
-            loop {
+            // As often as the bound held at each look says.
+            while let Some(every) = daemon.runtime.idle_kernel_look() {
                 tokio::select! {
                     () = shutdown.wait() => return,
                     () = tokio::time::sleep(every) => {}

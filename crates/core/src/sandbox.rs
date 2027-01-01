@@ -548,6 +548,10 @@ pub enum ProtectedPathKind {
     /// when the person opens the folder. A fourth fixed kind, treated as a
     /// classified path is. Recorded by the walk that sets one aside.
     EditorConfiguration,
+    /// A file the person's or the system's oath configuration is a link to,
+    /// or a link on the way to it, wherever it is kept: no agent's to write,
+    /// whatever it is granted.
+    PersonConfiguration,
     /// A path a policy file's `protected_paths` names.
     Classified,
     /// A path a secret glob names, read only with a person's answer

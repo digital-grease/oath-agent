@@ -267,7 +267,7 @@ impl Lab {
         }
     }
 
-    fn points(&self) -> &Arc<RestorePoints> {
+    fn points(&self) -> Arc<RestorePoints> {
         self.runtime.restore_points().expect("the host keeps undo")
     }
 
@@ -367,7 +367,7 @@ async fn a_concurrent_write_during_a_restore_is_never_booked_to_it() {
         )
         .unwrap();
 
-    let points = Arc::clone(lab.points());
+    let points = lab.points();
     let taking = points.taking(
         undone,
         record.principal_id,
@@ -642,7 +642,7 @@ async fn a_redo_plans_the_restores_own_span_back_while_its_fork_is_untouched() {
         )
         .unwrap();
     // The undo's own span: it removes what the turn made.
-    let points = Arc::clone(lab.points());
+    let points = lab.points();
     let taking = points.taking(
         original,
         person,
@@ -805,7 +805,7 @@ async fn a_restores_own_point_is_always_named_by_its_journal() {
     };
     let first = journal(&ids);
     open(&first);
-    let points = Arc::clone(lab.points());
+    let points = lab.points();
     let taking = |restore_id| {
         points.taking(
             undone,
@@ -1210,7 +1210,7 @@ async fn an_expiry_pass_waits_for_a_scan_of_its_folder() {
         .unwrap()
         .remove(0)
         .workspace_id;
-    let points = Arc::clone(lab.points());
+    let points = lab.points();
     let held = points.workspaces.lock_folder(folder).unwrap();
     let (done, finished) = std::sync::mpsc::channel();
     let passing = Arc::clone(&points);
@@ -1389,7 +1389,7 @@ async fn a_plan_of_an_ended_turn_whose_span_this_host_closes_waits_for_the_close
     let (person, _) = person_and_folder(&lab, session);
     let turn = latest_turn(&lab, session);
     let span = ended_with_its_close_to_come(&lab, session, &turn).await;
-    let closer = close_later(lab.points(), span, None, HELD);
+    let closer = close_later(&lab.points(), span, None, HELD);
     let started = std::time::Instant::now();
     let plan = tokio::task::block_in_place(|| rt.plan_restore(person, session, &undo(turn.id)));
     let waited = started.elapsed();
@@ -1423,7 +1423,7 @@ async fn a_restore_of_an_ended_turn_whose_span_this_host_closes_waits_for_the_cl
         .unwrap()
         .digest;
     let span = ended_with_its_close_to_come(&lab, session, &turn).await;
-    let closer = close_later(lab.points(), span, None, HELD);
+    let closer = close_later(&lab.points(), span, None, HELD);
     let started = std::time::Instant::now();
     let made = rt.restore(person, session, &undo(turn.id), &digest).await;
     let waited = started.elapsed();
@@ -1458,7 +1458,7 @@ async fn a_turn_that_runs_or_waits_is_refused_at_once_however_its_span_stands() 
         .digest;
     let span = ended_with_its_close_to_come(&lab, session, &turn).await;
     let (early, now) = tokio::sync::oneshot::channel();
-    let closer = close_later(lab.points(), span, Some(now), Duration::from_secs(60));
+    let closer = close_later(&lab.points(), span, Some(now), Duration::from_secs(60));
 
     // Another principal's ask is not found, and waits for nothing.
     let started = std::time::Instant::now();
@@ -1568,14 +1568,14 @@ async fn a_span_a_stopped_host_left_open_is_refused_at_once() {
     let beside_span = ended_with_its_close_to_come(&lab, beside, &beside_turn).await;
     let (early, now) = tokio::sync::oneshot::channel();
     let closer = close_later(
-        lab.points(),
+        &lab.points(),
         beside_span,
         Some(now),
         Duration::from_secs(60),
     );
     // Taken as a runner takes one, by a host that then stopped: open in
     // the store, live in no host.
-    let points = Arc::clone(lab.points());
+    let points = lab.points();
     let taking = points.taking(
         session,
         person,
@@ -1625,7 +1625,7 @@ async fn a_plan_waits_for_a_close_no_longer_than_its_bound() {
     let span = ended_with_its_close_to_come(&lab, session, &turn).await;
     // Closed only well past the bound, or as the test is done.
     let (early, now) = tokio::sync::oneshot::channel();
-    let closer = close_later(lab.points(), span, Some(now), AT_ONCE);
+    let closer = close_later(&lab.points(), span, Some(now), AT_ONCE);
     let started = std::time::Instant::now();
     let refused = tokio::task::block_in_place(|| rt.plan_restore(person, session, &undo(turn.id)));
     let waited = started.elapsed();

@@ -64,6 +64,7 @@ use oath_store::repository::kernel as kernel_repo;
 use oath_store::{Database, DeferredCause, EventWriter, StateMutation};
 
 use crate::error::{RuntimeError, RuntimeResult};
+use crate::held::{Held, Places, Taken};
 
 /// The most a saved namespace may hold.
 ///
@@ -186,66 +187,6 @@ fn minute() -> Duration {
     Duration::from_secs(60)
 }
 
-/// The host's places for live kernels: a kernel holds one from before its start
-/// is recorded until it is let go after its end is, so the ledger never shows
-/// more running than the bound.
-#[derive(Debug)]
-struct LivePlaces {
-    max: usize,
-    taken: std::sync::Mutex<usize>,
-    /// Told when a place is given back or an execution leaves its kernel,
-    /// either of which may let an execution waiting for a kernel have one.
-    changed: tokio::sync::Notify,
-}
-
-impl LivePlaces {
-    fn new(max: usize) -> Arc<Self> {
-        Arc::new(Self {
-            max,
-            taken: std::sync::Mutex::new(0),
-            changed: tokio::sync::Notify::new(),
-        })
-    }
-
-    /// A place, if one is free.
-    fn take(self: &Arc<Self>) -> Option<LivePlace> {
-        let mut taken = self
-            .taken
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if *taken >= self.max {
-            return None;
-        }
-        *taken += 1;
-        Some(LivePlace(Arc::clone(self)))
-    }
-
-    /// How many are taken.
-    fn taken(&self) -> usize {
-        *self
-            .taken
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-}
-
-/// One of the host's places for a live kernel, given back when dropped.
-#[derive(Debug)]
-struct LivePlace(Arc<LivePlaces>);
-
-impl Drop for LivePlace {
-    fn drop(&mut self) {
-        let mut taken = self
-            .0
-            .taken
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *taken = taken.saturating_sub(1);
-        drop(taken);
-        self.0.changed.notify_waiters();
-    }
-}
-
 /// Whose kernel, and against what.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct KernelOwner {
@@ -293,7 +234,7 @@ pub(crate) struct SessionKernel {
     /// let go: every end is recorded by whoever took it from its slot before
     /// they let it go, so a place is given back only after its kernel's end is
     /// in the ledger.
-    _place: LivePlace,
+    _place: Taken,
     /// When an execution last left it, or it started: what its idleness is
     /// counted from, by the host's clock.
     last_used: std::sync::Mutex<Timestamp>,
@@ -301,7 +242,7 @@ pub(crate) struct SessionKernel {
     /// runs: what says a session waits on its person.
     person: std::sync::Mutex<Option<tokio::sync::watch::Receiver<PersonWaits>>>,
     /// The host's places, told when an execution leaves this kernel.
-    places: Arc<LivePlaces>,
+    places: Arc<Places>,
     /// The host's clock.
     clock: Arc<dyn Clock>,
 }
@@ -506,7 +447,7 @@ impl Drop for InUse {
             kernel_use.answered = answered;
         });
         // An execution waiting for a kernel may now end this one.
-        self.session.places.changed.notify_waiters();
+        self.session.places.changed().notify_waiters();
     }
 }
 
@@ -586,10 +527,12 @@ pub(crate) struct PythonHost {
     roots: crate::roots::RootDirectories,
     data_dir: Option<PathBuf>,
     kernels: std::sync::Mutex<HashMap<SessionId, Slot>>,
-    /// Its bounds.
-    bounds: KernelBounds,
-    /// Its places for live kernels, `bounds.max_live` of them.
-    places: Arc<LivePlaces>,
+    /// What the host holds, its bounds on its kernels among it.
+    held: Held,
+    /// Its places for live kernels, as many as its bounds say: a kernel holds one from before its
+    /// start is recorded until it is let go after its end is, so the ledger never shows more
+    /// running than the bound.
+    places: Arc<Places>,
 }
 
 impl PythonHost {
@@ -602,7 +545,7 @@ impl PythonHost {
         supervisor: Arc<ProcessSupervisor>,
         roots: crate::roots::RootDirectories,
         data_dir: Option<PathBuf>,
-        bounds: KernelBounds,
+        held: Held,
         loopbacks: Arc<crate::loopbacks::Loopbacks>,
     ) -> Self {
         Self {
@@ -615,14 +558,14 @@ impl PythonHost {
             roots,
             data_dir,
             kernels: std::sync::Mutex::new(HashMap::new()),
-            bounds,
-            places: LivePlaces::new(bounds.max_live),
+            places: Places::new(held.clone(), |held| held.kernels.max_live),
+            held,
         }
     }
 
     /// Its bounds.
-    pub(crate) const fn bounds(&self) -> KernelBounds {
-        self.bounds
+    pub(crate) fn bounds(&self) -> KernelBounds {
+        self.held.now().kernels
     }
 
     /// Every session's slot, with its session, as they are now.
@@ -815,7 +758,7 @@ impl PythonHost {
         access: WorkspaceAccess,
         caused_by: EventId,
         wanted: &WantedEnvironment,
-        place: LivePlace,
+        place: Taken,
     ) -> RuntimeResult<SessionKernel> {
         let runtime = self.runtime(&owner).await?;
         let own;
@@ -1122,12 +1065,12 @@ impl PythonHost {
         match saved_by.end_reason? {
             KernelEndReason::Idle => Some(format!(
                 "the kernel was ended after {} minutes idle; ",
-                self.bounds.idle_minutes
+                self.bounds().idle_minutes
             )),
             KernelEndReason::Evicted => Some(format!(
                 "the kernel was ended to make room for another session's, this host running at \
                  most {} at once; ",
-                self.bounds.max_live
+                self.bounds().max_live
             )),
             _ => None,
         }
@@ -1322,14 +1265,14 @@ impl PythonHost {
         &self,
         timeout: Duration,
         mut cancel: Option<tokio::sync::watch::Receiver<bool>>,
-    ) -> RuntimeResult<LivePlace> {
+    ) -> RuntimeResult<Taken> {
         let deadline = tokio::time::Instant::now()
             .checked_add(timeout)
             .unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(365 * 24 * 3600));
         loop {
             // Asked to be told before looking, so a change between the
             // look and the wait is not missed.
-            let changed = self.places.changed.notified();
+            let changed = self.places.changed().notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
             if let Some(place) = self.places.take() {
@@ -1361,7 +1304,7 @@ impl PythonHost {
                          them for sessions waiting on their people's answers; this execution \
                          waited {} s, its timeout, for one to be released",
                         self.places.taken(),
-                        self.bounds.max_live,
+                        self.bounds().max_live,
                         self.waiting_on_people(),
                         timeout.as_secs()
                     )));
@@ -1433,7 +1376,7 @@ impl PythonHost {
             };
             let now = self.clock.now();
             if !kernel.could_end()
-                || now.saturating_duration_since(kernel.last_used()) < self.bounds.idle
+                || now.saturating_duration_since(kernel.last_used()) < self.bounds().idle
             {
                 continue;
             }
@@ -2064,12 +2007,18 @@ mod tests {
     // start that failed after taking it.
     #[tokio::test]
     async fn a_place_given_back_is_free_again_and_wakes_who_waits() {
-        let places = LivePlaces::new(2);
+        let places = Places::new(
+            Held::of(crate::held::Holding {
+                kernels: KernelBounds::new(30, 2),
+                ..Default::default()
+            }),
+            |held| held.kernels.max_live,
+        );
         let first = places.take().expect("one free");
         let second = places.take().expect("two free");
         assert!(places.take().is_none(), "never past the bound");
         assert_eq!(places.taken(), 2);
-        let waiting = places.changed.notified();
+        let waiting = places.changed().notified();
         tokio::pin!(waiting);
         waiting.as_mut().enable();
         drop(first);

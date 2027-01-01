@@ -35,6 +35,7 @@ use oath_core::ids::WorkspaceId;
 use oath_core::time::Clock;
 use oath_core::workspace::Workspace;
 use oath_execution::WorkspaceRoot;
+use oath_execution::held::Held;
 use oath_execution::isolation::Attribution;
 use oath_execution::protected::ClassifiedPaths;
 use oath_execution::reserved::ReservedDirectories;
@@ -66,6 +67,7 @@ struct Unopened {
     db: Arc<Database>,
     clock: Arc<dyn Clock>,
     policy: PolicyDirectories,
+    reserved: Held<ReservedDirectories>,
 }
 
 impl std::fmt::Debug for Unopened {
@@ -79,37 +81,56 @@ impl std::fmt::Debug for Unopened {
 impl Unopened {
     /// What `workspace_id`'s root's policy files classify, a view's root the
     /// root it was made from, and that root's as `opened` holds it where
-    /// this host has opened it. None where the host reads no policy files,
-    /// as opening the root would read none.
+    /// this host has opened it: nothing but its files the person's
+    /// configuration is a link to where the host reads no policy files, as
+    /// opening the root would read none.
     fn read(
         &self,
         workspace_id: WorkspaceId,
         opened: &dyn Fn(WorkspaceId) -> Option<ClassifiedPaths>,
     ) -> Result<ClassifiedPaths, String> {
-        if self.policy == PolicyDirectories::none() {
+        let found = self.root_of(workspace_id);
+        if self.policy == PolicyDirectories::none() && found.is_err() {
             return Ok(ClassifiedPaths::none());
         }
-        let unreadable = |error: RuntimeError| {
-            tracing::warn!(%error, workspace = %workspace_id,
-                "a folder's policy files cannot be read for what they classify");
-            "a policy file of the folder cannot be read or is wrong; the host's log names it"
-                .to_owned()
-        };
-        let reader = self.db.reader().map_err(|error| unreadable(error.into()))?;
+        let root = found?;
+        if let Some(classified) = opened(root.id) {
+            classified.look_again();
+            return Ok(classified);
+        }
+        let classified = crate::policy_files::classified_paths(
+            &self.db,
+            self.clock.as_ref(),
+            &root,
+            &self.policy,
+        )
+        .map_err(|error| Self::unreadable(workspace_id, &error))?;
+        Ok(match root.host_path.as_deref() {
+            Some(dir) => classified.keeping_configuration(Path::new(dir), self.reserved.clone()),
+            None => classified,
+        })
+    }
+
+    fn unreadable(workspace_id: WorkspaceId, error: &RuntimeError) -> String {
+        tracing::warn!(%error, workspace = %workspace_id,
+            "a folder's policy files cannot be read for what they classify");
+        "a policy file of the folder cannot be read or is wrong; the host's log names it".to_owned()
+    }
+
+    /// The root `workspace_id` is, or is a view of.
+    fn root_of(&self, workspace_id: WorkspaceId) -> Result<Workspace, String> {
+        let unreadable =
+            |error: oath_store::StoreError| Self::unreadable(workspace_id, &error.into());
+        let reader = self.db.reader().map_err(unreadable)?;
         let mut root = oath_store::repository::workspace::get(&reader, workspace_id)
-            .map_err(|error| unreadable(error.into()))?
+            .map_err(unreadable)?
             .ok_or_else(|| "the folder is not recorded".to_owned())?;
         while let Some(parent) = root.parent_workspace_id {
             root = oath_store::repository::workspace::get(&reader, parent)
-                .map_err(|error| unreadable(error.into()))?
+                .map_err(unreadable)?
                 .ok_or_else(|| "the folder's root is not recorded".to_owned())?;
         }
-        drop(reader);
-        if let Some(classified) = opened(root.id) {
-            return Ok(classified);
-        }
-        crate::policy_files::classified_paths(&self.db, self.clock.as_ref(), &root, &self.policy)
-            .map_err(unreadable)
+        Ok(root)
     }
 }
 
@@ -120,10 +141,16 @@ impl RootDirectories {
         db: Arc<Database>,
         clock: Arc<dyn Clock>,
         policy: PolicyDirectories,
+        reserved: Held<ReservedDirectories>,
     ) -> Self {
         Self {
             paths: Arc::default(),
-            unopened: Some(Arc::new(Unopened { db, clock, policy })),
+            unopened: Some(Arc::new(Unopened {
+                db,
+                clock,
+                policy,
+                reserved,
+            })),
         }
     }
 
@@ -177,6 +204,7 @@ impl RootDirectories {
                 .map(|(_, classified)| classified.clone())
         };
         if let Some(classified) = opened(workspace_id) {
+            classified.look_again();
             return Ok(classified);
         }
         match &self.unopened {
@@ -255,7 +283,7 @@ pub fn reserved_for(config: &crate::config::RuntimeConfig) -> ReservedDirectorie
                 .map(|home| PathBuf::from(home).join(".config"))
         });
     add(
-        config_home.map(|dir| dir.join("oath")),
+        config_home.clone().map(|dir| dir.join("oath")),
         "the person's configuration directory",
     );
     add(
@@ -269,16 +297,33 @@ pub fn reserved_for(config: &crate::config::RuntimeConfig) -> ReservedDirectorie
         crate::config::ModelSource::Declared(declared) => &declared.directories,
         _ => &config.extension_directories,
     };
-    let mut reserved =
-        crate::cloud_identity::reserving_sources(ReservedDirectories::new(host), declared);
+    // Where the configuration is read from: what a link in it leads to is kept with it.
+    let parent =
+        |file: &Option<PathBuf>| file.as_deref().and_then(Path::parent).map(Path::to_owned);
+    let folders = [
+        Some(PathBuf::from("/etc/oath")),
+        config_home.map(|dir| dir.join("oath")),
+        config.extension_directories.system.clone(),
+        config.extension_directories.user.clone(),
+        config.policy_directories.system.clone(),
+        config.policy_directories.user.clone(),
+        config.profile_directories.system.clone(),
+        config.profile_directories.user.clone(),
+        config.config_files.as_ref().and_then(|f| parent(&f.system)),
+        config.config_files.as_ref().and_then(|f| parent(&f.user)),
+    ];
+    let mut reserved = crate::cloud_identity::reserving_sources(
+        ReservedDirectories::new(host).configured_in(folders.into_iter().flatten()),
+        declared,
+    );
     let mut run = |command: &[String], what: &str| {
         let held = std::mem::take(&mut reserved);
         reserved = crate::cloud_identity::reserving_command(held, command, what);
     };
-    if let Some(command) = &config.notify.command {
+    if let Some(command) = &config.held.now().notify.command {
         run(command, "what the host runs for `[notify] command`");
     }
-    if let Some(executable) = &config.browser.executable {
+    if let Some(executable) = &config.held.now().browser.executable {
         run(
             &[executable.to_string_lossy().into_owned()],
             "what the host runs for `[browser] executable`",
@@ -369,7 +414,7 @@ pub struct WorkspaceRoots {
     extensions: Option<ExtensionHost>,
     /// The home and the host's own directories, which no root may be or
     /// hold, and no root may lie within but the home.
-    reserved: ReservedDirectories,
+    reserved: Held<ReservedDirectories>,
     /// The host's own root.
     default: PathBuf,
     opened: Mutex<HashMap<WorkspaceId, Arc<OpenedRoot>>>,
@@ -381,6 +426,23 @@ pub struct WorkspaceRoots {
     /// Each opened root's profiles in effect, read again when its trust
     /// changes.
     profiles: Mutex<HashMap<WorkspaceId, Arc<crate::profiles::Profiles>>>,
+    /// The person's own rules and profiles, and the system's, as this host holds them:
+    /// read with the first root it opens, and never because another is.
+    own: Mutex<Option<Arc<Own>>>,
+}
+
+/// What a host held of its person's own before it took up what their files say now.
+#[derive(Debug, Default)]
+pub(crate) struct HeldBefore {
+    own: Option<Arc<Own>>,
+    extensions: Option<Arc<oath_extensions::Discovery>>,
+}
+
+/// What a host holds of its person's own files that say what an agent may do and be.
+#[derive(Debug)]
+struct Own {
+    policies: crate::policy_files::OwnPolicies,
+    profiles: crate::profiles::Profiles,
 }
 
 impl WorkspaceRoots {
@@ -397,8 +459,13 @@ impl WorkspaceRoots {
         reserved: ReservedDirectories,
     ) -> Self {
         // A root this host has not opened is read by the same files.
-        let directories =
-            RootDirectories::reading(Arc::clone(&db), Arc::clone(&clock), policy.clone());
+        let reserved = Held::new(reserved);
+        let directories = RootDirectories::reading(
+            Arc::clone(&db),
+            Arc::clone(&clock),
+            policy.clone(),
+            reserved.clone(),
+        );
         Self {
             db,
             writer,
@@ -412,7 +479,74 @@ impl WorkspaceRoots {
             profile_directories: crate::profiles::ProfileDirectories::none(),
             profile_overrides: Vec::new(),
             profiles: Mutex::new(HashMap::new()),
+            own: Mutex::new(None),
         }
+    }
+
+    /// The person's own files as this host holds them, read now where it has not yet.
+    fn own(&self) -> RuntimeResult<Arc<Own>> {
+        let mut own = self
+            .own
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(own) = own.as_ref() {
+            return Ok(Arc::clone(own));
+        }
+        let read = Arc::new(self.read_own()?);
+        *own = Some(Arc::clone(&read));
+        Ok(read)
+    }
+
+    fn read_own(&self) -> RuntimeResult<Own> {
+        Ok(Own {
+            policies: crate::policy_files::OwnPolicies::read(&self.policy)?,
+            profiles: crate::profiles::Profiles::own(&self.profile_directories),
+        })
+    }
+
+    /// Read the person's own rules, profiles and extensions again, and hold them in every root
+    /// this host has opened: at the person's word alone. What reading them warned about, and what
+    /// was held before, for [`Self::hold`] to put back.
+    ///
+    /// # Errors
+    ///
+    /// For a file that is not read, all of them then held as they were; and as
+    /// [`WorkspaceRoots::reload`].
+    pub(crate) fn take_own(&self) -> RuntimeResult<(Notices, HeldBefore)> {
+        let next = HeldBefore {
+            own: Some(Arc::new(self.read_own()?)),
+            extensions: None,
+        };
+        self.hold(next)
+    }
+
+    /// Hold `these` in every root this host has opened.
+    pub(crate) fn hold(&self, these: HeldBefore) -> RuntimeResult<(Notices, HeldBefore)> {
+        let before = HeldBefore {
+            extensions: (self.extensions.as_ref())
+                .and_then(|extensions| extensions.hold_own(these.extensions)),
+            own: std::mem::replace(
+                &mut *self
+                    .own
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+                these.own,
+            ),
+        };
+        let opened: Vec<Arc<OpenedRoot>> = self
+            .opened
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .cloned()
+            .collect();
+        let mut all = Notices::default();
+        for root in opened {
+            let notices = self.read(&root.workspace, root.extensions.as_ref(), &root.classified)?;
+            all.policy.extend(notices.policy);
+            all.extensions.extend(notices.extensions);
+        }
+        Ok((all, before))
     }
 
     /// The same roots, each with the profiles `directories` declare in
@@ -471,12 +605,10 @@ impl WorkspaceRoots {
             }
             _ => None,
         };
-        let profiles =
-            crate::profiles::Profiles::load(&self.profile_directories, project.as_deref())
-                .with_overrides(&self.profile_overrides)
-                .map_err(|why| {
-                    RuntimeError::Configuration(format!("a variant's profile: {why}"))
-                })?;
+        let profiles = crate::profiles::Profiles::clone(&self.own()?.profiles)
+            .with_project(&self.profile_directories, project.as_deref())
+            .with_overrides(&self.profile_overrides)
+            .map_err(|why| RuntimeError::Configuration(format!("a variant's profile: {why}")))?;
         for notice in profiles.notices() {
             tracing::warn!(%notice, "a profile file was not read");
         }
@@ -502,8 +634,13 @@ impl WorkspaceRoots {
     /// The home and the host's own directories, which no root may be or
     /// hold.
     #[must_use]
-    pub fn reserved(&self) -> &ReservedDirectories {
-        &self.reserved
+    pub fn reserved(&self) -> ReservedDirectories {
+        self.reserved.now()
+    }
+
+    /// Keep every root opened from now on out of `reserved`.
+    pub(crate) fn reserve(&self, reserved: ReservedDirectories) {
+        self.reserved.take(reserved);
     }
 
     /// Why no session may work in `dir`, for its place, if none may: what a
@@ -513,14 +650,18 @@ impl WorkspaceRoots {
     #[must_use]
     pub fn refusal(&self, dir: &Path) -> Option<String> {
         let canonical = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-        self.reserved.check_root(&canonical).err().map(|refused| {
-            format!(
-                "a session cannot work in this folder: {refused}. No session works in the home \
+        self.reserved
+            .now()
+            .check_root(&canonical)
+            .err()
+            .map(|refused| {
+                format!(
+                    "a session cannot work in this folder: {refused}. No session works in the home \
                  folder or a folder that holds it, nor in, above or within a directory the host \
                  keeps. Start one in a project's folder instead: run oath there, name the folder \
                  with --workspace, or open it in an editor"
-            )
-        })
+                )
+            })
     }
 
     /// Open the root at `dir`, recording it if no session has, finding its
@@ -645,7 +786,8 @@ impl WorkspaceRoots {
             .extensions
             .as_ref()
             .map(|host| host.for_root(workspace.id));
-        let classified = ClassifiedPaths::none();
+        let classified =
+            ClassifiedPaths::none().keeping_configuration(root.path(), self.reserved.clone());
         let notices = self.read(&workspace, extensions.as_ref(), &classified)?;
         Ok((
             OpenedRoot {
@@ -674,12 +816,13 @@ impl WorkspaceRoots {
             notices.extensions = extensions.reload(project.as_ref())?;
         }
         if self.policy != PolicyDirectories::none() {
-            let report = crate::policy_files::load(
+            let report = crate::policy_files::load_with(
                 &self.db,
                 &self.writer,
                 self.clock.as_ref(),
                 workspace,
                 &self.policy,
+                Some(&self.own()?.policies),
                 extensions,
             )?;
             notices.policy = report.warnings;

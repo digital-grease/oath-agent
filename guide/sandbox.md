@@ -65,7 +65,7 @@ cache = true
   `oath sandbox cache clear` empties it, and `oath doctor` says how large
   it is.
 
-A change applies at `oath daemon restart`. `oath doctor --run cargo`
+A running daemon takes a change up at `oath config reload`. `oath doctor --run cargo`
 runs `cargo --version` in a sandbox with your toolchain laid over it and
 says whether it ran.
 

@@ -279,6 +279,11 @@
       "const": "config.inspect"
     },
     {
+      "description": "What the configuration files say that the host does not hold, and, at a\nperson's yes to exactly these, take it up without a restart.",
+      "type": "string",
+      "const": "config.reload"
+    },
+    {
       "description": "Explain why a policy decision came out the way it did.",
       "type": "string",
       "const": "policy.explain"

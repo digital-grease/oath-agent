@@ -169,7 +169,7 @@ impl ViewRequest {
 pub(crate) struct Files {
     reader: Arc<dyn ReadsFiles>,
     /// What writes down what is said in a recording, for a model that hears none.
-    transcriber: Option<crate::hearing::Transcriber>,
+    transcriber: crate::hearing::Transcriber,
     /// By a file's content, what it was found to be, and its words where it has any: read
     /// once, however many of its pages are looked at.
     known: Mutex<HashMap<[u8; 32], Known>>,
@@ -192,7 +192,7 @@ impl Files {
     /// Read by `reader`.
     pub(crate) fn new(
         reader: Arc<dyn ReadsFiles>,
-        transcriber: Option<crate::hearing::Transcriber>,
+        transcriber: crate::hearing::Transcriber,
     ) -> Self {
         Self {
             reader,
@@ -202,8 +202,13 @@ impl Files {
     }
 
     /// Whether what is said in a recording is written down for a model that hears none.
-    pub(crate) const fn writes_down(&self) -> bool {
-        self.transcriber.is_some()
+    pub(crate) fn writes_down(&self) -> bool {
+        self.transcriber.is_there()
+    }
+
+    /// What writes it down, while a deployment is held that does.
+    fn hears(&self) -> Option<&crate::hearing::Transcriber> {
+        Some(&self.transcriber).filter(|transcriber| transcriber.is_there())
     }
 
     pub(crate) fn reader(&self) -> &dyn ReadsFiles {
@@ -864,7 +869,7 @@ async fn read(
             heard = None;
             words = None;
         }
-        match &files.transcriber {
+        match files.hears() {
             Some(transcriber) if heard.is_none() && from < until => {
                 let written = written_down(
                     files,

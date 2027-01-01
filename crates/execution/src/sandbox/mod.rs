@@ -719,6 +719,21 @@ pub fn with_protected(
     mut spec: SandboxSpec,
     launch: &crate::protected::ProtectedLaunch,
 ) -> SandboxSpec {
+    // Asked for writable, and not to be, the person's configuration lying in
+    // the root itself: as one asked for read-only, where no place is made for
+    // a `.git` or a `.oath` that is not there.
+    if let Some(git) = launch.narrowed() {
+        spec.mounts.retain_mut(|mount| {
+            if mount.source == MountSource::Workspace {
+                mount.access = MountAccess::ReadOnly;
+            }
+            match mount.source {
+                MountSource::GitMetadata => git,
+                MountSource::PolicyConfiguration => false,
+                _ => true,
+            }
+        });
+    }
     let after = spec
         .mounts
         .iter()

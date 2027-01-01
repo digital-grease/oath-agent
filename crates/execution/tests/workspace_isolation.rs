@@ -2366,6 +2366,56 @@ fn publishing_refuses_a_change_set_naming_a_path_the_policy_classifies() {
     );
 }
 
+// A change set naming a file the person's oath configuration is a link to is refused whole at the
+// publish, which says whose it is, and nothing of it is written.
+#[test]
+fn publishing_refuses_a_change_set_naming_a_file_the_configuration_is_a_link_to() {
+    let lab = Lab::new();
+    let config = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(lab.host.join("oath")).unwrap();
+    std::fs::write(lab.host.join("oath/config.toml"), "schema_version = 1\n").unwrap();
+    std::os::unix::fs::symlink(
+        lab.host.join("oath/config.toml"),
+        config.path().join("config.toml"),
+    )
+    .unwrap();
+    let service = lab.service();
+    let root = lab.root(&service);
+    let view = service
+        .create_view(root.id, WorkspaceMode::OverlayRw, None, &lab.by())
+        .unwrap();
+    let dir = service.directory(&view);
+    std::fs::write(dir.join("oath/config.toml"), "[grants]\n").unwrap();
+    std::fs::write(dir.join("README.md"), "# changed\n").unwrap();
+    let changeset = service.finalize(view.id, Vec::new(), &lab.by()).unwrap();
+
+    let reserved = oath_execution::reserved::ReservedDirectories::default()
+        .configured_in([config.path().to_path_buf()]);
+    let classified = oath_execution::protected::ClassifiedPaths::of(["README.md".to_owned()])
+        .keeping_configuration(&lab.host, oath_execution::held::Held::new(reserved));
+    let publisher = lab
+        .service_for(Some(root.id))
+        .without_git()
+        .with_classifications(Arc::new(Classified(classified)));
+    let auth = publisher
+        .authorize_publish(
+            &lab.broker(Some(root.id)),
+            &lab.context(root.id, Some(lab.operation())),
+        )
+        .unwrap();
+    let authorized = lab.journal_authorized(&auth);
+    let refused = publisher
+        .publish(auth, changeset.id, authorized)
+        .unwrap_err();
+    assert!(
+        matches!(&refused, WorkspaceError::Refused { reason }
+            if reason.contains("oath/config.toml, part of the person's own oath configuration")),
+        "{refused:?}"
+    );
+    assert_eq!(lab.read("oath/config.toml"), "schema_version = 1\n");
+    assert_eq!(lab.read("README.md"), "# project\n");
+}
+
 // A change set that would make a directory git takes as a repository without
 // any `.git`, a `HEAD` with `objects` and `refs` whose `config` git runs when a
 // person types a git command there, is refused at the publish, and the root is

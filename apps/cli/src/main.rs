@@ -186,7 +186,6 @@ use oath_runtime::live::{AnthropicDeployment, CredentialBinding};
 use oath_runtime::session::Said;
 use oath_runtime::{
     Cancellation, InProcessSessionRuntime, ModelSource, RuntimeConfig, SessionRuntime,
-    tool_capabilities,
 };
 use oath_store::artifact::LocalCasArtifactStore;
 use oath_store::{
@@ -4235,6 +4234,8 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             if let Some(embedding) = embedding_config(&run.embedding, &data_dir)? {
                 runtime = runtime.with_embedding(embedding);
             }
+            runtime.flagged.embedding = run.embedding.named();
+            runtime.flagged.idle_consolidation = idle_consolidation_minutes.is_some();
             if let Some(curator) = curator_source(run)? {
                 runtime = runtime.with_curator(curator);
             }
@@ -4917,26 +4918,18 @@ fn write_cursor(
 fn runtime_config(
     workspace: &std::path::Path,
     model: ModelSource,
-    allow: &[String],
+    allow_flagged: &[String],
 ) -> Result<RuntimeConfig, CliError> {
     // The flags' set, else `[grants] default`, else the set the built-in
-    // tools use. It is a default the *host* applies, not one the runtime
-    // assumes: `RuntimeConfig` grants nothing until something asks. A person's
-    // `default = []` grants nothing, and a file naming `[grants]` that cannot
-    // be read refuses the host rather than widening what it grants.
+    // tools use, which following the files grants. A person's `default = []`
+    // grants nothing, and a file naming `[grants]` that cannot be read refuses
+    // the host rather than widening what it grants.
     let files = config_in_effect();
     if let Some(refusal) = &files.refusal {
         return Err(CliError::Runtime(
             oath_runtime::RuntimeError::Configuration(refusal.to_string()),
         ));
     }
-    let allow: Vec<String> = if !allow.is_empty() {
-        allow.to_vec()
-    } else if let Some(default) = &files.settings.grants {
-        default.clone()
-    } else {
-        tool_capabilities().into_iter().map(str::to_owned).collect()
-    };
     // A host that serves a person reads the policy files a person or an
     // administrator wrote, the skills and integrations they installed, the
     // profiles they adopted, and the harness policy they promoted. And the
@@ -4946,12 +4939,19 @@ fn runtime_config(
         .with_policy_directories(oath_runtime::policy_files::PolicyDirectories::host())
         .with_extension_directories(oath_runtime::extensions::ExtensionDirectories::host())
         .with_profile_directories(oath_runtime::profiles::ProfileDirectories::host())
-        .with_harness(harness_in_effect())
+        .with_harness_files(
+            oath_runtime::harness::HarnessDirectories::host(),
+            harness_in_effect(),
+        )
         .with_plan_issuer(accounts::plan_issuer())
         // The person's toolchain in the sandbox, `[sandbox]`.
         .with_toolchain(toolchain_in_effect());
     // And what the system's and the person's `config.toml` give.
-    let mut config = with_config_files(config, files);
+    let mut config = config;
+    config.flagged.grants = !allow_flagged.is_empty();
+    let mut config = config
+        .with_config_files(oath_runtime::instructions::ConfigFiles::host(), files)
+        .map_err(CliError::Runtime)?;
     // The accounts a plan is used through are the host's, and no session
     // works where they are kept. The egress gateway's authority is kept there
     // too, for a process holding a stand-in.
@@ -5011,48 +5011,7 @@ fn runtime_config(
             config = config.with_sites(sites);
         }
     }
-    config.granting(allow).map_err(CliError::Runtime)
-}
-
-/// `config` with what the system's and the person's `config.toml`, as
-/// `files` read them, give a host: every host this process builds, in
-/// process or the daemon, takes them here ([`runtime_config`]).
-fn with_config_files(
-    config: RuntimeConfig,
-    files: &oath_runtime::instructions::Loaded,
-) -> RuntimeConfig {
-    let mut config = config
-        .with_instruction_names(files.names.clone())
-        .with_undo(files.undo.clone());
-    // The one deployment that curates, `[memory] curator`, unless a
-    // curator's flag names one of its own.
-    if let Some(curator) = &files.settings.memory.curator {
-        config = config.with_curator_deployment(curator.clone());
-    }
-    // The host's kernels' bounds, `[python]`.
-    config = config.with_kernel_bounds(files.settings.python.bounds());
-    // The bounds each turn runs within, `[turn]`: no call limit unless it
-    // names one; and those of a turn no person is known to watch,
-    // `[turn.unattended]` within `[turn]`.
-    config = config
-        .with_turn_settings(files.settings.turn.limits())
-        .with_unattended_turn_settings(files.settings.turn.unattended_limits())
-        .with_longest_wait(files.settings.turn.longest_wait())
-        // The level a session's turns prefer where it sets none.
-        .with_reasoning(files.settings.turn.reasoning);
-    // The person's notifier, `[notify]`, which a daemon runs.
-    config = config.with_notify(files.settings.notify.clone());
-    // Who searches the web for its agents, `[search]`.
-    config = config.with_search(files.settings.search.clone());
-    // The browsers its agents have, `[browser]`.
-    config = config.with_browser(files.settings.browser.clone());
-    if let Some(open) = &files.settings.shell.open {
-        config = config.reserving_command(open.clone(), "what the shell runs for `[shell] open`");
-    }
-    // The checks a pass must have run, by folder, before a standing answer
-    // publishes it, `[verify]`: every broker, workspace service and publish
-    // question the host builds holds them.
-    config.with_required_checks(files.settings.verify.clone())
+    config.granting(allow_flagged).map_err(CliError::Runtime)
 }
 
 /// Where a host keeps the private copies of its own executable, under its
@@ -5202,10 +5161,10 @@ fn embedding_config(
     let Some(url) = &args.embedding_endpoint else {
         // No flag: `[memory] embedding`, read by the function every host
         // reads its settings through.
-        return embedding_setting(
-            config_in_effect().settings.memory.embedding.as_ref(),
-            data_dir,
-        );
+        return (config_in_effect().settings.memory.embedding.as_ref())
+            .map(|setting| oath_runtime::EmbeddingConfig::named(setting, data_dir))
+            .transpose()
+            .map_err(CliError::Runtime);
     };
     Ok(Some(oath_runtime::EmbeddingConfig::Endpoint {
         local_network: args.embedding_local_network,
@@ -5223,42 +5182,10 @@ fn embedding_config(
     }))
 }
 
-/// The embedding source `[memory] embedding` names, if any: as its flags would
-/// name it.
-fn embedding_setting(
-    setting: Option<&oath_runtime::settings::EmbeddingKey>,
-    data_dir: &std::path::Path,
-) -> Result<Option<oath_runtime::EmbeddingConfig>, CliError> {
-    use oath_runtime::settings::EmbeddingKey;
-    match setting {
-        None => Ok(None),
-        Some(EmbeddingKey::Local { .. }) => embedding_config(
-            &EmbeddingArgs {
-                local_embedder: true,
-                ..EmbeddingArgs::default()
-            },
-            data_dir,
-        ),
-        Some(EmbeddingKey::Endpoint {
-            endpoint,
-            model,
-            dimensions,
-            credential,
-            local_network,
-        }) => Ok(Some(oath_runtime::EmbeddingConfig::Endpoint {
-            local_network: *local_network,
-            url: endpoint.clone(),
-            model: model.clone(),
-            dimensions: *dimensions,
-            credential: credential.as_ref().map(|name| {
-                CredentialBinding::for_provider(
-                    CredentialBindingId::generate(),
-                    name.clone(),
-                    "embeddings",
-                    None,
-                )
-            }),
-        })),
+impl EmbeddingArgs {
+    /// Whether the flags name a source, over whatever the files do.
+    const fn named(&self) -> bool {
+        self.local_embedder || self.embedding_endpoint.is_some()
     }
 }
 
@@ -5508,6 +5435,7 @@ fn build_host(
     if let Some(embedding) = embedding_config(&run.embedding, &data_dir)? {
         config = config.with_embedding(embedding);
     }
+    config.flagged.embedding = run.embedding.named();
     if let Some(curator) = curator_source(run)? {
         config = config.with_curator(curator);
     }
@@ -5530,13 +5458,13 @@ fn build_host(
     )
     .map_err(CliError::Runtime)?
     // A restore a dead host left is settled within the host's `[undo]`.
-    .with_undo(config.undo.clone())
+    .with_undo(config.held.now().undo.clone())
     // And by what its policy files classify, a person's secret paths among
     // them.
     .with_policy_directories(config.policy_directories.clone())
     // And every workspace service it builds holds the checks a person
     // requires of a folder's pass, as the daemon's recovery's do.
-    .with_required_checks(config.required_checks.clone());
+    .with_required_checks(config.held.now().required_checks.clone());
     recovery
         .before_runtime(&data_dir, &artifacts)
         .map_err(CliError::Runtime)?;
@@ -7958,17 +7886,18 @@ mod tests {
             user: Some(file),
         });
         assert!(files.refusal.is_none(), "{:?}", files.refusal);
-        let config = with_config_files(
-            RuntimeConfig::new(
-                &folder,
-                ModelSource::Scripted {
-                    script: "{\"turns\": []}".to_owned(),
-                },
-            ),
-            &files,
-        );
+        let config = RuntimeConfig::new(
+            &folder,
+            ModelSource::Scripted {
+                script: "{\"turns\": []}".to_owned(),
+            },
+        )
+        .with_config_files(oath_runtime::instructions::ConfigFiles::none(), &files)
+        .unwrap();
         assert_eq!(
             config
+                .held
+                .now()
                 .required_checks
                 .for_folder(&std::fs::canonicalize(&folder).unwrap()),
             ["make check"]

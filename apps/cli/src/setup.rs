@@ -946,7 +946,7 @@ pub(crate) fn add(args: &AddArgs) -> Result<(), CliError> {
     settle(&mut files, &plan, &args.answers, false)?;
     if write(&mut files, Some(&plan), &args.answers)? {
         println!(
-            "Probe it with `oath model probe {}`; a running daemon reads it when it next starts.",
+            "Probe it with `oath model probe {}`; a running daemon takes it up at `oath config reload`.",
             plan.deployment
         );
     }
@@ -956,7 +956,7 @@ pub(crate) fn add(args: &AddArgs) -> Result<(), CliError> {
 /// When settings just written take effect.
 fn taking_effect(cli: &crate::Cli) -> &'static str {
     if crate::refuse_if_a_daemon_is_serving(cli).is_err() {
-        "The running daemon has the settings it started with: `oath daemon restart` applies these."
+        "The running daemon goes by the settings it holds: `oath config reload` has it take these up."
     } else {
         "They are in effect from the next `oath`."
     }

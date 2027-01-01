@@ -179,7 +179,7 @@ impl Lab {
     /// A runtime that prefers another route past a tenth of a second, and
     /// waits `patience` in all where there is none.
     fn runtime(&self, patience: Duration, limit: Option<Duration>) -> Arc<InProcessSessionRuntime> {
-        let mut config = RuntimeConfig::new(self.dir.path().join("work"), ModelSource::Configured)
+        let config = RuntimeConfig::new(self.dir.path().join("work"), ModelSource::Configured)
             .with_disk_floor(oath_runtime::disk::DiskFloor::ample_for_tests())
             .granting(tool_capabilities())
             .unwrap()
@@ -193,8 +193,10 @@ impl Lab {
                 longest_wait: Duration::from_millis(100),
                 patience: Some(patience),
             });
-        config.limits.resources.max_wall_time_ms =
-            limit.map(|limit| u64::try_from(limit.as_millis()).unwrap());
+        config.held.take(|held| {
+            held.limits.resources.max_wall_time_ms =
+                limit.map(|limit| u64::try_from(limit.as_millis()).unwrap());
+        });
         Arc::new(
             InProcessSessionRuntime::new(
                 Arc::clone(&self.db),

@@ -106,7 +106,7 @@ impl InProcessSessionRuntime {
                         &self.db,
                         &self.writer,
                         &self.clock,
-                        &self.config.required_checks,
+                        &self.config.held.checks(),
                     ),
                 )),
             );
@@ -1516,7 +1516,7 @@ impl InProcessSessionRuntime {
                 &self.db,
                 &self.writer,
                 &self.clock,
-                &self.config.required_checks,
+                &self.config.held.checks(),
             )))
             .authorize_program_search(context, given.integration_id)
             .is_ok(),

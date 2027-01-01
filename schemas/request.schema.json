@@ -803,6 +803,23 @@
       ]
     },
     {
+      "description": "See [`ConfigReloadParams`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "config.reload"
+        },
+        "params": {
+          "$ref": "#/$defs/ConfigReloadParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ]
+    },
+    {
       "description": "See [`SessionCloseParams`].",
       "type": "object",
       "properties": {
@@ -3061,6 +3078,28 @@
     "ConfigInspectParams": {
       "description": "Parameters for [`Method::ConfigInspect`]: none, so every client asks\nalike.",
       "type": "object"
+    },
+    "ConfigReloadParams": {
+      "description": "Parameters for [`Method::ConfigReload`].",
+      "type": "object",
+      "properties": {
+        "changes": {
+          "description": "The digest of the changes the person was shown and says yes to; without\nit, nothing is taken up and what would be is answered.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ContentDigest"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "ContentDigest": {
+      "description": "Content digest as `<algorithm>:<lowercase hex>`.",
+      "type": "string",
+      "pattern": "^[a-z0-9]+:[0-9a-f]+$"
     },
     "SessionCloseParams": {
       "description": "Parameters for [`Method::SessionClose`].",

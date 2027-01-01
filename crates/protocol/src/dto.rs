@@ -6879,27 +6879,53 @@ pub struct ConfigFileEntry {
     /// Its digest, of its bytes, where they could be read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub digest: Option<String>,
-    /// Whether it changed, appeared or disappeared since the host started:
-    /// restarting the daemon applies it.
+    /// Whether it changed, appeared or disappeared since the host read it:
+    /// `config.reload` takes it up.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub changed: bool,
 }
 
+/// One thing a configuration file says that the host does not hold: what
+/// `config.reload` would take up.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ConfigDifference {
+    /// The file.
+    pub path: String,
+    /// The key, `turn.max_cost`; empty where it is of the file whole.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub key: String,
+    /// What the host holds of it; absent where it holds nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<String>,
+    /// What the file says now; absent where it says nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub now: Option<String>,
+    /// Whether a flag the host was started with decides it, whatever the file
+    /// says.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub overridden: bool,
+}
+
 /// `daemon.configuration_changed`'s body: the configuration files a serving
-/// daemon read at its start that changed, appeared or disappeared since, each
+/// daemon holds that changed, appeared or disappeared since, each
 /// as `config.inspect` lists it, and whether its own executable on disk was
 /// replaced. A transient notice, as `daemon.stopping` is, sent to every
 /// attached client once per change.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ConfigurationChanged {
-    /// Each file changed since the start.
+    /// Each file changed since it was read.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<ConfigFileEntry>,
     /// Whether the oath on disk is no longer the one running.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub executable_replaced: bool,
-    /// What applies it: `oath daemon restart`.
+    /// What applies it: `oath config reload`, or `oath daemon restart` for
+    /// another oath.
     pub restart: String,
+    /// Whether the files named were taken up since: the host holds what they
+    /// say, and nothing of them waits.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub taken: bool,
 }
 
 /// Where a value came from, order: a wire vocabulary of the protocol's own.

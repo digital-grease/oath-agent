@@ -71,8 +71,11 @@
 //! each file changed, appeared or disappeared since, and tells every attached
 //! client of each change once, `daemon.configuration_changed`, a notice as
 //! `daemon.stopping` is, naming the files and whether the oath on disk is the
-//! one running ([`HostRecord::executable_replaced`]); nothing is reloaded,
-//! [`RESTART_TO_APPLY`]. Its log, at [`config::log_path`], is `oath daemon
+//! one running ([`HostRecord::executable_replaced`]). Nothing of it is taken
+//! up by itself: a client's `config.reload` answers with each value that is
+//! another than what the daemon holds, and, naming the digest of exactly
+//! those, has it hold them ([`RELOAD_TO_APPLY`]), every attached client told;
+//! another oath needs another daemon, [`RESTART_TO_APPLY`]. Its log, at [`config::log_path`], is `oath daemon
 //! run`'s, opened before anything else it does.
 //!
 //! It runs the person's notifier, `[notify] command`,
@@ -146,8 +149,8 @@ pub use host_lock::{
 };
 pub use registry::{SessionRegistry, SessionWorker, WorkerStatus};
 pub use server::{
-    Daemon, MiningSchedule, RESTART_TO_APPLY, SHUTDOWN_EVENT, STOP_GRACE, Shutdown,
-    answer_authority_request, answer_extension_fetch, answer_extension_request,
+    Daemon, MiningSchedule, RELOAD_TO_APPLY, RESTART_TO_APPLY, SHUTDOWN_EVENT, STOP_GRACE,
+    Shutdown, answer_authority_request, answer_extension_fetch, answer_extension_request,
     answer_memory_request, check_endpoint, restart_result,
 };
 

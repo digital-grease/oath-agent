@@ -27,6 +27,12 @@
 //! ([`ReservedDirectories::reserving_secret`]). Each is reserved with every
 //! link on the way to it, since whoever writes a link chooses what it names.
 //!
+//! A file of the configuration may be a link to one kept elsewhere, among a person's dotfiles. The
+//! folder it is kept in may be worked in as any other, and the file itself, with every link on the
+//! way to it, is no agent's to write ([`ReservedDirectories::linked_within`]); a directory of the
+//! configuration kept elsewhere, or the whole of it, may lie in a folder that is worked in too, all in it kept
+//! the same way, and is itself one no session's folder is, or lies within.
+//!
 //! Each is canonicalized, so a link to one is the directory it names. A
 //! directory that does not exist yet is judged by where it would be: the
 //! deepest part of it that exists, canonicalized, with the rest after it.
@@ -57,7 +63,26 @@ pub struct ReservedDirectories {
     homes: Vec<PathBuf>,
     /// The host's own.
     host: Vec<Reserved>,
+    /// The folders of the configuration, what in them is a link looked for as it is asked.
+    configuration: Vec<PathBuf>,
 }
+
+/// How deep in a folder of the configuration a link is looked for. **Provisional**: a plugin's
+/// file is two directories down, `plugins/<name>/plugin.toml`, and nothing is deeper.
+const CONFIGURATION_DEPTH: usize = 3;
+
+/// What of the configuration is kept in a folder, a link leading to it.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct KeptHere {
+    /// Where, relative to the folder.
+    pub relative: String,
+    /// Whether it is a directory of the configuration, all in it kept with it.
+    pub directory: bool,
+}
+
+/// The most entries of the configuration looked at for a link. **Provisional**: past what anybody
+/// keeps there, so that a link to a directory of thousands is not walked whole.
+const MAX_CONFIGURATION_ENTRIES: usize = 4096;
 
 impl Default for ReservedDirectories {
     /// The home alone: what every check refuses, whoever built it.
@@ -151,6 +176,7 @@ impl ReservedDirectories {
         Self {
             homes: canonical_homes,
             host: reserved,
+            configuration: Vec::new(),
         }
     }
 
@@ -203,6 +229,7 @@ impl ReservedDirectories {
     pub fn for_reading(&self) -> Self {
         Self {
             homes: self.homes.clone(),
+            configuration: self.configuration.clone(),
             host: self
                 .host
                 .iter()
@@ -219,6 +246,7 @@ impl ReservedDirectories {
         let path = canonical(path).unwrap_or_else(|| path.to_path_buf());
         Self {
             homes: self.homes.clone(),
+            configuration: self.configuration.clone(),
             host: self
                 .host
                 .iter()
@@ -226,6 +254,112 @@ impl ReservedDirectories {
                 .cloned()
                 .collect(),
         }
+    }
+
+    /// The same, what the files of the configuration in `folders` are links to reserved too.
+    #[must_use]
+    pub fn configured_in(mut self, folders: impl IntoIterator<Item = PathBuf>) -> Self {
+        self.configuration.extend(folders);
+        self.configuration.sort();
+        self.configuration.dedup();
+        self
+    }
+
+    /// What of the configuration is kept outside its own folders, now: what each link in them
+    /// names, and every link on the way to it, and whether it is a directory.
+    fn linked(&self) -> Vec<(PathBuf, bool)> {
+        let mut out: Vec<(PathBuf, bool)> = Vec::new();
+        let mut left = MAX_CONFIGURATION_ENTRIES;
+        for folder in &self.configuration {
+            let Some(base) = canonical(folder) else {
+                continue;
+            };
+            // The whole of it kept elsewhere: a link on the way to the folder itself.
+            let way = way_to(folder);
+            if way.len() > 1 {
+                for path in way {
+                    let directory = path == base;
+                    if !out.iter().any(|(had, _)| *had == path) {
+                        out.push((path, directory));
+                    }
+                }
+            }
+            let mut pending = vec![(base.clone(), 0)];
+            while let Some((dir, depth)) = pending.pop() {
+                let Ok(entries) = std::fs::read_dir(&dir) else {
+                    continue;
+                };
+                for entry in entries.flatten() {
+                    if left == 0 {
+                        tracing::warn!(folder = %folder.display(),
+                            "too much is kept among the configuration to look at all of it for links");
+                        return out;
+                    }
+                    left -= 1;
+                    let Ok(kind) = entry.file_type() else {
+                        continue;
+                    };
+                    let mut within = kind.is_dir().then(|| entry.path());
+                    if kind.is_symlink() {
+                        for path in way_to(&entry.path()) {
+                            let directory = path.is_dir() && !path.is_symlink();
+                            if directory {
+                                within = Some(path.clone());
+                            }
+                            if !path.starts_with(&base) && !out.iter().any(|(had, _)| *had == path)
+                            {
+                                out.push((path, directory));
+                            }
+                        }
+                    }
+                    if let Some(within) = within.filter(|_| depth < CONFIGURATION_DEPTH) {
+                        pending.push((within, depth + 1));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// The files and directories within `folder` that a file of the configuration is a link to,
+    /// or is reached by, as they are now, each relative to it: no agent's to write, whatever it
+    /// is granted.
+    #[must_use]
+    pub fn linked_within(&self, folder: &Path) -> Vec<KeptHere> {
+        if self.configuration.is_empty() {
+            return Vec::new();
+        }
+        let folder = canonical(folder).unwrap_or_else(|| folder.to_path_buf());
+        let mut within: Vec<KeptHere> = self
+            .linked()
+            .into_iter()
+            .filter_map(|(path, directory)| {
+                let relative = path.strip_prefix(&folder).ok()?.to_str()?.to_owned();
+                (!relative.is_empty()).then_some(KeptHere {
+                    relative,
+                    directory,
+                })
+            })
+            .collect();
+        within.sort();
+        within
+    }
+
+    /// Whether what is reserved at `path` may lie in a folder that is worked in: a directory of
+    /// the configuration that a link leads to, or a program the host runs that is kept in one,
+    /// since all in it is kept from every agent there ([`Self::linked_within`]). One of the host's
+    /// that no link leads to may not, nor a file that holds a secret, which may not be read.
+    fn may_be_held(&self, reserved: &Reserved) -> bool {
+        let configuration = || {
+            self.configuration
+                .iter()
+                .any(|folder| canonical(folder).as_ref() == Some(&reserved.path))
+        };
+        (reserved.readable || configuration())
+            && self
+                .linked()
+                .iter()
+                .any(|(path, directory)| *directory && reserved.path.starts_with(path))
     }
 
     /// The home's names, canonicalized.
@@ -279,11 +413,22 @@ impl ReservedDirectories {
             if folder == reserved.path {
                 return Err(refusal(&reserved.path, &reserved.what, Relation::Is));
             }
-            if reserved.path.starts_with(&folder) {
+            if reserved.path.starts_with(&folder) && !self.may_be_held(reserved) {
                 return Err(refusal(&reserved.path, &reserved.what, Relation::Holds));
             }
             if within && folder.starts_with(&reserved.path) {
                 return Err(refusal(&reserved.path, &reserved.what, Relation::Within));
+            }
+        }
+        if within {
+            const WHAT: &str = "a folder oath's configuration is linked to";
+            for (path, _) in self.linked().iter().filter(|(_, directory)| *directory) {
+                if folder == *path {
+                    return Err(refusal(path, WHAT, Relation::Is));
+                }
+                if folder.starts_with(path) {
+                    return Err(refusal(path, WHAT, Relation::Within));
+                }
             }
         }
         Ok(())
@@ -446,6 +591,122 @@ mod tests {
         std::os::unix::fs::symlink("loop", other.join("loop")).unwrap();
         let looped = none().reserving_program(&other.join("loop"), "a program");
         assert!(looped.check_root(&other).is_err());
+    }
+
+    // What the configuration is a link to is found wherever it is kept, each link on the way to it
+    // too, through a directory of it that is a link; a folder holding any may be worked in, and
+    // one that is a directory of it, or lies within one, may not.
+    #[test]
+    fn what_the_configuration_is_a_link_to_is_found_wherever_it_is_kept() {
+        let top = tempfile::tempdir().unwrap();
+        let top = std::fs::canonicalize(top.path()).unwrap();
+        for dir in [
+            "config/plugins/one",
+            "dots/oath/policies/more",
+            "dots/way",
+            "far",
+        ] {
+            std::fs::create_dir_all(top.join(dir)).unwrap();
+        }
+        for file in [
+            "config/own.toml",
+            "dots/oath/config.toml",
+            "dots/oath/notes.md",
+            "far/plugin.toml",
+            "far/rule.toml",
+        ] {
+            std::fs::write(top.join(file), "").unwrap();
+        }
+        let link = |to: &str, at: &str| {
+            std::os::unix::fs::symlink(top.join(to), top.join(at)).unwrap();
+        };
+        link("dots/oath/config.toml", "dots/way/config.toml");
+        link("dots/way/config.toml", "config/config.toml");
+        link("dots/oath/policies", "config/policies");
+        link("far/rule.toml", "dots/oath/policies/rule.toml");
+        link("far/plugin.toml", "config/plugins/one/plugin.toml");
+        link("dots/oath/gone.toml", "config/gone.toml");
+        link("config/own.toml", "config/again.toml");
+        let here = |relative: &str, directory| KeptHere {
+            relative: relative.to_owned(),
+            directory,
+        };
+        let none = ReservedDirectories::with_homes([], std::iter::empty::<(PathBuf, &str)>());
+        assert!(none.linked_within(&top).is_empty(), "nothing is configured");
+        let dirs = none.configured_in([top.join("config")]);
+        assert_eq!(
+            dirs.linked_within(&top.join("dots")),
+            [
+                here("oath/config.toml", false),
+                here("oath/gone.toml", false),
+                here("oath/policies", true),
+                here("oath/policies/rule.toml", false),
+                here("way/config.toml", false)
+            ]
+        );
+        assert_eq!(
+            dirs.linked_within(&top.join("far")),
+            [here("plugin.toml", false), here("rule.toml", false)]
+        );
+        for folder in ["dots", "dots/oath", "far"] {
+            dirs.check_root(&top.join(folder)).unwrap();
+        }
+        let refused = |folder: &str| dirs.check_root(&top.join(folder)).unwrap_err();
+        assert_eq!(refused("dots/oath/policies").relation, Relation::Is);
+        let within = refused("dots/oath/policies/more");
+        assert_eq!(within.relation, Relation::Within);
+        assert!(within.to_string().contains("configuration"), "{within}");
+    }
+
+    // The whole configuration a link to a folder kept elsewhere: the folder that holds it may be
+    // worked in, and it, all in it and every program the host runs from it are kept there; it is
+    // itself no session's folder, nor is one within it; and one no link leads to, or a secret kept
+    // in it, still refuses the folder that holds it.
+    #[test]
+    fn a_configuration_wholly_kept_elsewhere_may_be_held_and_not_worked_in() {
+        let top = tempfile::tempdir().unwrap();
+        let top = std::fs::canonicalize(top.path()).unwrap();
+        std::fs::create_dir_all(top.join("dots/oath/policies")).unwrap();
+        std::fs::create_dir_all(top.join("home")).unwrap();
+        std::fs::write(top.join("dots/oath/ring"), "").unwrap();
+        std::os::unix::fs::symlink(top.join("dots/oath"), top.join("home/oath")).unwrap();
+        let config = top.join("home/oath");
+        let dirs = |folder: &Path| {
+            reserved(
+                &[],
+                &[
+                    (folder, "the configuration"),
+                    (&folder.join("policies"), "policies"),
+                ],
+            )
+            .configured_in([folder.to_path_buf(), folder.join("policies")])
+            .reserving_program(&folder.join("ring"), "a program")
+        };
+        let linked = dirs(&config);
+        for held in [
+            linked.check_root(&top.join("dots")),
+            linked.check_binding(&top.join("dots")),
+        ] {
+            held.unwrap();
+        }
+        let kept = linked.linked_within(&top.join("dots"));
+        assert!(
+            kept.contains(&KeptHere {
+                relative: "oath".to_owned(),
+                directory: true
+            }),
+            "{kept:?}"
+        );
+        for folder in ["dots/oath", "dots/oath/policies", "home"] {
+            assert!(linked.check_root(&top.join(folder)).is_err(), "{folder}");
+        }
+        let plain = dirs(&top.join("dots/oath"));
+        assert_eq!(
+            plain.check_root(&top.join("dots")).unwrap_err().relation,
+            Relation::Holds
+        );
+        let secret = linked.reserving_secret(&config.join("token"), "a token");
+        assert!(secret.check_root(&top.join("dots")).is_err());
     }
 
     fn reserved(homes: &[&Path], host: &[(&Path, &str)]) -> ReservedDirectories {

@@ -612,21 +612,24 @@ pub const WATCH_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// What a file or a directory looked like on its last `stat`: its device,
 /// inode, size, and modification and change times, or nothing where it
-/// was not there.
-type Stamp = Option<(u64, u64, u64, i64, i64, i64, i64)>;
+/// was not there: of a link, its own and of what it names, which is written
+/// with nothing of the link's changing.
+type Stamp = [Option<(u64, u64, u64, i64, i64, i64, i64)>; 2];
 
 fn stamp(path: &Path) -> Stamp {
     use std::os::unix::fs::MetadataExt as _;
-    std::fs::symlink_metadata(path).ok().map(|m| {
-        (
-            m.dev(),
-            m.ino(),
-            m.size(),
-            m.mtime(),
-            m.mtime_nsec(),
-            m.ctime(),
-            m.ctime_nsec(),
-        )
+    [std::fs::symlink_metadata(path), std::fs::metadata(path)].map(|found| {
+        found.ok().map(|m| {
+            (
+                m.dev(),
+                m.ino(),
+                m.size(),
+                m.mtime(),
+                m.mtime_nsec(),
+                m.ctime(),
+                m.ctime_nsec(),
+            )
+        })
     })
 }
 
@@ -645,6 +648,105 @@ pub struct Watch {
     /// read again; `None` for a path no `stat` before that read saw, which
     /// the next look reads again too.
     stamps: Vec<(PathBuf, Option<Stamp>)>,
+    /// What each file said as it was taken up, by its path, where it could be read.
+    held: std::collections::BTreeMap<PathBuf, String>,
+}
+
+/// One thing a file says that is another than what is held of it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Differs {
+    /// The file.
+    pub path: PathBuf,
+    /// The key, `turn.max_cost` or `rule[2].effect`; empty where the file is not one of keys, or
+    /// is not read.
+    pub key: String,
+    /// What is held of it, as the file wrote it; `None` where nothing is.
+    pub held: Option<String>,
+    /// What the file says now.
+    pub now: Option<String>,
+    /// Whether the host's command line decides it, whatever the file says.
+    pub overridden: bool,
+}
+
+impl Differs {
+    /// Of the file at `path` whole, no key of it named.
+    fn whole(path: &Path, held: Option<&str>, now: Option<&str>) -> Self {
+        Self {
+            path: path.to_owned(),
+            key: String::new(),
+            held: held.map(str::to_owned),
+            now: now.map(str::to_owned),
+            overridden: false,
+        }
+    }
+}
+
+/// Each value `text` gives, by its key; `None` for one that is not TOML.
+fn flat(text: &str) -> Option<std::collections::BTreeMap<String, String>> {
+    fn put(at: &str, value: &toml::Value, out: &mut std::collections::BTreeMap<String, String>) {
+        match value {
+            toml::Value::Table(entries) if !entries.is_empty() => {
+                for (name, value) in entries {
+                    let key = if at.is_empty() {
+                        name.clone()
+                    } else {
+                        format!("{at}.{name}")
+                    };
+                    put(&key, value, out);
+                }
+            }
+            // A list of tables, a policy's rules, by the place of each.
+            toml::Value::Array(items) if items.iter().any(toml::Value::is_table) => {
+                for (index, item) in items.iter().enumerate() {
+                    put(&format!("{at}[{}]", index + 1), item, out);
+                }
+            }
+            value => {
+                out.insert(at.to_owned(), value.to_string());
+            }
+        }
+    }
+    let table: toml::Table = toml::from_str(text).ok()?;
+    let mut out = std::collections::BTreeMap::new();
+    put("", &toml::Value::Table(table), &mut out);
+    out.remove("");
+    Some(out)
+}
+
+/// What `now` says of the file at `path` that is another than `held` does, each value with what
+/// has the shape of a key in it taken out; `None` where either is not TOML.
+fn differences(path: &Path, held: Option<&str>, now: Option<&str>) -> Option<Vec<Differs>> {
+    let read = |text: Option<&str>| text.map_or_else(|| Some(Default::default()), flat);
+    let (was, is) = (read(held)?, read(now)?);
+    let shown =
+        |value: Option<&String>| value.map(|value| oath_core::secret::redact(value).into_owned());
+    let keys: std::collections::BTreeSet<&String> = was.keys().chain(is.keys()).collect();
+    Some(
+        keys.into_iter()
+            .filter(|key| was.get(*key) != is.get(*key))
+            .map(|key| Differs {
+                path: path.to_owned(),
+                key: key.clone(),
+                held: shown(was.get(key)),
+                now: shown(is.get(key)),
+                overridden: false,
+            })
+            .collect(),
+    )
+}
+
+/// The most of a file read to say what of it differs. **Provisional**: past every file's own
+/// bound.
+const MAX_COMPARED_BYTES: u64 = 1024 * 1024;
+
+fn text_of(path: &Path) -> Option<String> {
+    use std::io::Read as _;
+    let mut text = String::new();
+    let file = std::fs::File::open(path).ok()?;
+    file.take(MAX_COMPARED_BYTES)
+        .read_to_string(&mut text)
+        .ok()?;
+    Some(text)
 }
 
 impl Watch {
@@ -662,7 +764,9 @@ impl Watch {
             latest: started.clone(),
             started,
             stamps: Vec::new(),
+            held: std::collections::BTreeMap::new(),
         };
+        watch.held = watch.texts();
         // The start's read is what lists the files, so no `stat` of them
         // came before it: each is read again at the first look, and a file
         // changed while the start read it is noticed there.
@@ -790,6 +894,104 @@ impl Watch {
             })
             .collect();
         &self.latest
+    }
+
+    /// What each file of the latest look says, where it is there and can be read.
+    fn texts(&self) -> std::collections::BTreeMap<PathBuf, String> {
+        self.latest
+            .files
+            .iter()
+            .filter(|file| file.digest.is_some())
+            .filter_map(|file| Some((file.path.clone(), text_of(&file.path)?)))
+            .collect()
+    }
+
+    /// What the files say, as of the latest look, that is another than what is held, by file and
+    /// key; and a digest of all of them as they are, by which a person's yes is to these and no
+    /// others.
+    #[must_use]
+    pub fn differs(&self) -> (Vec<Differs>, oath_core::artifact::ContentDigest) {
+        let now = self.texts();
+        let changed = self.changed();
+        let mut whole = String::new();
+        let mut out = Vec::new();
+        for file in changed {
+            whole.push_str(&format!(
+                "{} {}\n",
+                file.path.display(),
+                file.digest
+                    .as_ref()
+                    .map_or_else(String::new, ToString::to_string)
+            ));
+            let (was, is) = (self.held.get(&file.path), now.get(&file.path));
+            // A file that is not read says why itself, and nothing of what it holds is shown: a
+            // key put where only its name belongs is one such.
+            if file.refuses_start || file.status == FileStatus::SetAside {
+                out.push(Differs::whole(
+                    &file.path,
+                    was.map(|_| "what it said when it was read"),
+                    Some("not read as it is"),
+                ));
+                continue;
+            }
+            let Some(found) =
+                differences(&file.path, was.map(String::as_str), is.map(String::as_str))
+            else {
+                out.push(Differs::whole(
+                    &file.path,
+                    was.map(|_| "as it was"),
+                    is.map(|_| "as it is now"),
+                ));
+                continue;
+            };
+            // One whose words or order changed and whose values did not.
+            if found.is_empty() {
+                out.push(Differs::whole(
+                    &file.path,
+                    Some("the same settings"),
+                    Some("the same settings, written otherwise"),
+                ));
+            }
+            // Something in it is no key oath reads, or no value it takes, so what is written there
+            // may be anything, a key put where only its name belongs among it: only what is named
+            // is shown.
+            let unsure = !file.reasons.is_empty();
+            let shown = |value: Option<String>| {
+                value.map(|value| {
+                    if unsure {
+                        "something (not shown, since the file is not read whole)".to_owned()
+                    } else {
+                        value
+                    }
+                })
+            };
+            out.extend(found.into_iter().map(|one| Differs {
+                overridden:
+                    file.kind == FileKind::Config
+                        && self.overrides.0.iter().any(|(key, _)| {
+                            one.key == *key || one.key.starts_with(&format!("{key}."))
+                        }),
+                held: shown(one.held),
+                now: shown(one.now),
+                path: one.path,
+                key: one.key,
+            }));
+        }
+        let digest = oath_store::artifact::content_digest(whole.as_bytes());
+        (out, digest)
+    }
+
+    /// Hold what the latest look read: the host has taken it up, and what changes from now on is
+    /// told as changed since.
+    pub fn hold(&mut self) {
+        for file in &mut self.latest.files {
+            file.changed = false;
+        }
+        self.latest
+            .files
+            .retain(|file| file.digest.is_some() || file.status != FileStatus::Found);
+        self.started = self.latest.clone();
+        self.held = self.texts();
     }
 
     /// The latest look's files that changed since the start.
@@ -988,6 +1190,104 @@ mod tests {
         });
         assert!(changed(&mut watch).is_empty(), "read before the write");
         assert_eq!(changed(&mut watch), [models], "the write, noticed");
+    }
+
+    // What differs is said by file and key: a value changed, set or no longer set, one of a list of
+    // tables by its place, one a flag of the host's decides as such, a file whose words alone
+    // changed as that; nothing of a value where a file is not read whole. Once held, nothing
+    // differs. A file that is a link is looked at as what it names.
+    #[test]
+    fn what_differs_from_what_is_held_is_said_by_file_and_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.toml");
+        std::fs::write(
+            elsewhere.path().join("mine.toml"),
+            "schema_version = 1\n[turn]\nmax_tool_calls = 3\n[notify]\nbell = true\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(elsewhere.path().join("mine.toml"), &config).unwrap();
+        let mut watch = Watch::start(
+            sources(dir.path()),
+            Overrides(vec![(
+                "memory.idle_consolidation_minutes".to_owned(),
+                5.into(),
+            )]),
+            HostDirectories::default(),
+        );
+        watch.look();
+        let (nothing, before) = watch.differs();
+        assert!(nothing.is_empty(), "{nothing:?}");
+        std::fs::write(
+            elsewhere.path().join("mine.toml"),
+            "schema_version = 1\n[turn]\nmax_tool_calls = 30\n\
+             [memory]\nidle_consolidation_minutes = 0\n\
+             [[verify.required]]\nfolder = \"/f\"\nchecks = [\"make check\"]\n",
+        )
+        .unwrap();
+        let said = |watch: &mut Watch| -> Vec<(String, Option<String>, Option<String>, bool)> {
+            watch.look();
+            (watch.differs().0.into_iter())
+                .map(|one| (one.key, one.held, one.now, one.overridden))
+                .collect()
+        };
+        let text = |value: &str| Some(value.to_owned());
+        assert_eq!(
+            said(&mut watch),
+            [
+                (
+                    "memory.idle_consolidation_minutes".to_owned(),
+                    None,
+                    text("0"),
+                    true
+                ),
+                ("notify.bell".to_owned(), text("true"), None, false),
+                (
+                    "turn.max_tool_calls".to_owned(),
+                    text("3"),
+                    text("30"),
+                    false
+                ),
+                (
+                    "verify.required[1].checks".to_owned(),
+                    None,
+                    text("[\"make check\"]"),
+                    false
+                ),
+                (
+                    "verify.required[1].folder".to_owned(),
+                    None,
+                    text("\"/f\""),
+                    false
+                ),
+            ]
+        );
+        assert_ne!(watch.differs().1, before);
+        watch.hold();
+        assert!(said(&mut watch).is_empty() && watch.changed().is_empty());
+        assert_eq!(watch.differs().1, before, "nothing waits");
+
+        let kept = std::fs::read_to_string(&config).unwrap();
+        std::fs::write(&config, format!("# why\n{kept}")).unwrap();
+        let words = said(&mut watch);
+        assert_eq!(words.len(), 1);
+        assert!(words[0].0.is_empty() && words[0].2.as_ref().unwrap().contains("otherwise"));
+        // A key oath does not know may be anything, and so may what is written at it.
+        std::fs::write(&config, format!("{kept}[shell]\ntokne = \"a-secret\"\n")).unwrap();
+        let unsure = format!("{:?}", said(&mut watch));
+        assert!(
+            unsure.contains("shell.tokne") && !unsure.contains("a-secret"),
+            "{unsure}"
+        );
+        // Nor is any of a file that is not read.
+        std::fs::write(&config, "[turn]\nmax_tool_calls = \"a-secret\"\n").unwrap();
+        let broken = format!("{:?}", said(&mut watch));
+        assert!(
+            broken.contains("not read as it is") && !broken.contains("a-secret"),
+            "{broken}"
+        );
+        std::fs::remove_file(&config).unwrap();
+        assert!(said(&mut watch).iter().all(|one| one.2.is_none()));
     }
 
     // A file a look lists for the first time, written while that look reads it,

@@ -66,7 +66,7 @@ impl Lab {
         turns: &[serde_json::Value],
         limit: impl FnOnce(&mut oath_runtime::budget::TurnLimits),
     ) -> InProcessSessionRuntime {
-        let mut config = RuntimeConfig::new(
+        let config = RuntimeConfig::new(
             self.dir.path().join("workspace"),
             ModelSource::Scripted {
                 script: serde_json::json!({ "turns": turns, "structured_output": true })
@@ -77,7 +77,7 @@ impl Lab {
         .granting(tool_capabilities())
         .unwrap()
         .with_state_dir(self.dir.path().join("state"));
-        limit(&mut config.limits);
+        config.held.take(|held| limit(&mut held.limits));
         InProcessSessionRuntime::new(
             Arc::clone(&self.db),
             Arc::clone(&self.writer),

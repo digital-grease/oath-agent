@@ -1925,8 +1925,8 @@ async fn a_server_whose_own_grant_is_revoked_is_started_again_at_its_next_call_a
     rt.shutdown().await;
 }
 
-// A change to the person's own server's declaration takes effect at
-// its next launch: the server running under the old declaration is not reached
+// A change to the person's own server's declaration takes effect once they have their files read
+// again, and at its next launch: the server running under the old declaration is not reached
 // under it again; the next call stops it and starts it under the new one, which
 // is asked for. The person's own file needs no enable, so nothing is disabled.
 #[tokio::test(flavor = "multi_thread")]
@@ -1967,7 +1967,17 @@ async fn a_running_server_whose_declaration_changes_is_started_again_under_the_n
     let project =
         oath_runtime::extensions::project_root(&lab.db, lab.clock.as_ref(), &root).unwrap();
     let host = rt.extensions().unwrap().clone();
+    let declared = || {
+        let reader = lab.db.reader().unwrap();
+        let net = oath_store::repository::extension::find_integration(&reader, "net").unwrap();
+        format!("{:?}", net.unwrap().config)
+    };
+    // Looking at a folder again finds the folder's own, and none of theirs.
     host.reload(project.as_ref()).unwrap();
+    assert!(!declared().contains(&changed.to_string()), "{}", declared());
+    host.find_own_again();
+    host.reload(project.as_ref()).unwrap();
+    assert!(declared().contains(&changed.to_string()), "{}", declared());
 
     let second = lab
         .drive(&rt, session_id, answering(ApprovalResolution::AllowedOnce))

@@ -323,7 +323,7 @@ impl MemoryHost {
                     let semantic = similarity.get(&memory.id).copied();
                     if !exact
                         && lexical.is_none()
-                        && semantic.is_none_or(|s| s < self.semantic_floor.get())
+                        && semantic.is_none_or(|s| s < self.recalls.now().semantic_floor.get())
                     {
                         continue;
                     }
@@ -370,7 +370,7 @@ impl MemoryHost {
                         (exact, lexical),
                         origin,
                         now,
-                        &self.ranking,
+                        &self.recalls.now().ranking,
                     );
                     candidates.push(Recalled::Shadow {
                         proposal: Box::new(proposal),
@@ -517,7 +517,7 @@ impl MemoryHost {
             },
             request.path,
             now,
-            &self.ranking,
+            &self.recalls.now().ranking,
         )
     }
 }

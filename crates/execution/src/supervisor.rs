@@ -328,6 +328,10 @@ pub struct Supervised {
     /// bind, and why, which its result tells the agent, since a program
     /// from it is then not found, or found without its files.
     pub toolchain_left_out: Vec<(String, String)>,
+    /// The folders of its workspace read-only to it since the person's
+    /// configuration lies in them, `.` for the whole of it: told where it
+    /// failed, since its own error says only that a file could not be written.
+    pub read_only: Vec<String>,
 }
 
 /// A process registered with its sandbox prepared, before it runs.
@@ -339,6 +343,8 @@ struct Registered {
     egress: Option<crate::egress::EgressGateway>,
     /// Each declared toolchain folder its sandbox does not bind, and why.
     toolchain_left_out: Vec<(String, String)>,
+    /// The folders the person's configuration lies in.
+    read_only: Vec<String>,
 }
 
 /// A process the supervisor started and keeps
@@ -370,7 +376,7 @@ pub struct ProcessSupervisor {
     layout: SystemLayout,
     held: Arc<HeldProcesses>,
     /// The directories no workspace binding may be or hold.
-    reserved: crate::reserved::ReservedDirectories,
+    reserved: crate::held::Held<crate::reserved::ReservedDirectories>,
     /// Where protected paths a process created are moved.
     quarantine: crate::protected::Quarantine,
     /// The writable workspaces' protected paths of the processes still
@@ -390,10 +396,10 @@ pub struct ProcessSupervisor {
     /// nothing, whose specs name no `landlock?`, as a spec recorded before
     /// specs could name one does not.
     landlock: Option<crate::sandbox::landlock::Landlock>,
-    /// The person's toolchain, judged at the host's start, bound into each
+    /// The person's toolchain, judged as it was taken up, bound into each
     /// sandbox that runs a command or a kernel: `None` for a supervisor told of
     /// none, whose sandboxes bind no toolchain.
-    toolchain: Option<Arc<crate::sandbox::toolchain::Toolchain>>,
+    toolchain: crate::held::Held<Option<Arc<crate::sandbox::toolchain::Toolchain>>>,
 }
 
 impl ProcessSupervisor {
@@ -412,13 +418,13 @@ impl ProcessSupervisor {
             artifacts,
             layout: SystemLayout::discover(),
             held: Arc::new(HeldProcesses::default()),
-            reserved: crate::reserved::ReservedDirectories::default(),
+            reserved: crate::held::Held::default(),
             quarantine: crate::protected::Quarantine::none(),
             watches: std::sync::Mutex::default(),
             egress: None,
             masks: None,
             landlock: None,
-            toolchain: None,
+            toolchain: crate::held::Held::default(),
         }
     }
 
@@ -427,8 +433,20 @@ impl ProcessSupervisor {
     /// a kernel.
     #[must_use]
     pub fn with_toolchain(mut self, toolchain: Arc<crate::sandbox::toolchain::Toolchain>) -> Self {
-        self.toolchain = Some(toolchain);
+        self.toolchain = crate::held::Held::new(Some(toolchain));
         self
+    }
+
+    /// Bind `toolchain` into each sandbox made from now on, and hold every one of
+    /// them to `reserved`: what a person's settings taken up while the host runs
+    /// come to.
+    pub fn take(
+        &self,
+        toolchain: Option<Arc<crate::sandbox::toolchain::Toolchain>>,
+        reserved: crate::reserved::ReservedDirectories,
+    ) {
+        self.toolchain.take(toolchain);
+        self.reserved.take(reserved);
     }
 
     /// What one launch binds of the person's toolchain, its folders walked
@@ -440,12 +458,12 @@ impl ProcessSupervisor {
         &self,
         protection: &crate::protected::Protection,
     ) -> Option<crate::sandbox::toolchain::Placed> {
-        let toolchain = Arc::clone(self.toolchain.as_ref()?);
+        let toolchain = self.toolchain.now()?;
         if toolchain.is_empty() && toolchain.refused().is_empty() {
             return None;
         }
         let secrets = protection.classification().secrets().rules();
-        let reserved = self.reserved.clone();
+        let reserved = self.reserved.now();
         tokio::task::spawn_blocking(move || toolchain.place(&secrets, &reserved))
             .await
             .ok()
@@ -514,7 +532,7 @@ impl ProcessSupervisor {
     /// of `reserved`. The home is refused whatever is given.
     #[must_use]
     pub fn with_reserved(mut self, reserved: crate::reserved::ReservedDirectories) -> Self {
-        self.reserved = reserved;
+        self.reserved = crate::held::Held::new(reserved);
         self
     }
 
@@ -647,6 +665,7 @@ impl ProcessSupervisor {
             protected,
             egress,
             toolchain_left_out,
+            read_only,
         } = Box::pin(self.register(
             context,
             launch.access,
@@ -698,6 +717,7 @@ impl ProcessSupervisor {
         self.release(process_id);
         supervised.map(|supervised| Supervised {
             toolchain_left_out,
+            read_only,
             ..supervised
         })
     }
@@ -746,6 +766,7 @@ impl ProcessSupervisor {
             protected,
             egress,
             toolchain_left_out,
+            read_only: _,
         } = Box::pin(self.register(
             context,
             launch.access,
@@ -861,6 +882,7 @@ impl ProcessSupervisor {
             // host's log does, and `oath doctor` reports each folder a
             // launch would leave out.
             toolchain_left_out: _,
+            read_only: _,
         } = Box::pin(self.register(
             context,
             launch.access,
@@ -964,7 +986,7 @@ impl ProcessSupervisor {
             layout: self.layout.clone(),
             python_runtime: launch.python_runtime.clone(),
             extensions: crate::sandbox::extension_bindings(&extensions),
-            reserved: self.reserved.clone(),
+            reserved: self.reserved.now(),
             egress: None,
             masks: None,
             landlock: self.landlock_step(),
@@ -1456,7 +1478,7 @@ impl ProcessSupervisor {
             layout: self.layout.clone(),
             python_runtime: python_runtime.map(Path::to_path_buf),
             extensions: crate::sandbox::extension_bindings(extensions),
-            reserved: self.reserved.clone(),
+            reserved: self.reserved.now(),
             egress: gateway
                 .as_ref()
                 .zip(self.egress.as_deref())
@@ -1558,6 +1580,7 @@ impl ProcessSupervisor {
         )?;
         // Only a writable mount's protected paths are watched: a read-only
         // one's process can make none.
+        let read_only = (launch.as_ref()).map_or_else(Vec::new, |launch| launch.kept());
         let protected = launch.filter(|l| l.writable()).map(|launch| {
             let watch = Arc::new(crate::protected::ProtectedWatch::new(
                 process_id,
@@ -1578,6 +1601,7 @@ impl ProcessSupervisor {
             protected,
             egress: gateway,
             toolchain_left_out: placed.map(|placed| placed.left_out).unwrap_or_default(),
+            read_only,
         })
     }
 
@@ -1775,6 +1799,7 @@ impl ProcessSupervisor {
             protected_paths,
             limit_reached,
             toolchain_left_out: Vec::new(),
+            read_only: Vec::new(),
         })
     }
 

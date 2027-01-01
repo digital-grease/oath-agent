@@ -140,6 +140,11 @@ impl ModelCurator {
         Self { model, events }
     }
 
+    /// Whether there is a deployment to ask.
+    pub(crate) fn is_there(&self) -> bool {
+        self.model.models.now().curates
+    }
+
     /// The events a cited event is, as the curator reads it.
     pub(crate) fn describe(&self, event: EventId) -> Option<(String, String)> {
         let envelope = self.events.read_one(event).ok().flatten()?;

@@ -124,6 +124,7 @@ mod standing_answers;
 mod startup_recovery;
 mod stopped_output;
 mod structured_output;
+mod taking_files;
 mod tool_definitions;
 mod toolchain_settings;
 mod turn_usage;

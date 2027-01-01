@@ -122,6 +122,18 @@ pub enum CapabilityError {
         path: String,
     },
 
+    /// The path is a file the person's own oath configuration is a link to, or
+    /// a link on the way to it: no grant would have helped, and it is theirs
+    /// to change.
+    #[error(
+        "{path}: part of this person's own oath configuration, which no agent writes; tell them \
+         what to change in it, and why"
+    )]
+    PersonConfiguration {
+        /// The workspace-relative path.
+        path: String,
+    },
+
     /// The file changed since the caller last read it.
     ///
     /// Carries both hashes so the caller can recover without guessing.
@@ -308,6 +320,7 @@ impl CapabilityError {
             | Self::NotAuthorized { .. }
             | Self::PathOutsideWorkspace { .. }
             | Self::ProtectedPath { .. }
+            | Self::PersonConfiguration { .. }
             | Self::SandboxDenied { .. } => "denied",
             Self::ApprovalRequired { .. } => "approval_required",
             // A call that needs its person to sign in and cannot wait for

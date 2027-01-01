@@ -1388,3 +1388,207 @@ fn a_sandboxed_shell_cannot_write_an_editors_settings_and_one_it_makes_is_set_as
     assert!(stdout(&outcome).contains("WROTE"), "{}", outcome.summary);
     assert!(outcome.protected_paths.is_empty());
 }
+
+// A file the person's oath configuration is a link to is no agent's to write, by its file tools
+// or by a command, whatever it is granted and however lately it was linked: the folder it is kept
+// in is worked in as any other.
+#[test]
+fn a_file_the_persons_configuration_is_a_link_to_is_no_agents_to_write() {
+    use oath_execution::capability::filesystem::PatchOperation;
+    let mut lab = Lab::new();
+    let config = lab.world.dir.path().join("config");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::create_dir_all(lab.workspace.join("oath/policies")).unwrap();
+    let kept = lab.workspace.join("oath/config.toml");
+    std::fs::write(&kept, "schema_version = 1\n").unwrap();
+    let link = |to: &str, at: &str| {
+        std::os::unix::fs::symlink(lab.workspace.join(to), config.join(at)).unwrap();
+    };
+    link("oath/config.toml", "config.toml");
+    link("oath/policies", "policies");
+    lab.classified = ClassifiedPaths::none().keeping_configuration(
+        &lab.workspace,
+        oath_execution::held::Held::new(
+            ReservedDirectories::default().configured_in([config.clone()]),
+        ),
+    );
+    let refused = |path: &str, operations: Vec<PatchOperation>| {
+        let error = lab.patch(path, operations).unwrap_err();
+        assert!(
+            matches!(&error, CapabilityError::PersonConfiguration { path: said } if said == path),
+            "{path}: {error:?}"
+        );
+        assert_eq!(error.sdk_kind(), "denied");
+    };
+    // A standing yes to protected paths does not reach it.
+    lab.approve_protected_write("oath");
+    refused("oath/config.toml", vec![PatchOperation::DeleteFile]);
+    refused("oath/policies/mine.toml", create("schema_version = 1\n"));
+    lab.patch("oath/notes.md", create("why it is so\n"))
+        .unwrap();
+    std::fs::create_dir_all(lab.workspace.join("late")).unwrap();
+    std::fs::write(lab.workspace.join("late/harness.toml"), "x\n").unwrap();
+    link("late/harness.toml", "harness.toml");
+    refused("late/harness.toml", vec![PatchOperation::DeleteFile]);
+
+    // A command: the folder it is kept in is read-only whole, and the rest is not.
+    let outcome = lab
+        .exec(
+            "cd /workspace; cat oath/config.toml; \
+             echo '[grants]' >> oath/config.toml && echo WROTE; \
+             echo x > src/new && mv src/new oath/config.toml 2>/dev/null && echo REPLACED; \
+             echo x > oath/policies/mine.toml && echo RULED; \
+             echo ok > src/other.md && echo WORKED",
+        )
+        .unwrap();
+    let out = stdout(&outcome);
+    for refused in ["WROTE", "REPLACED", "RULED"] {
+        assert!(!out.contains(refused), "{refused}: {out}");
+    }
+    assert!(
+        out.contains("schema_version") && out.contains("WORKED"),
+        "{out}"
+    );
+    assert_eq!(read(&kept), "schema_version = 1\n");
+    assert!(outcome.protected_paths.is_empty(), "{outcome:?}");
+
+    // One that failed is told why; the folder itself is not to be moved.
+    let told = "late/, oath/ are read-only to a command";
+    assert!(!outcome.summary.contains(told), "{}", outcome.summary);
+    let outcome = lab.exec("mv /workspace/oath /workspace/away").unwrap();
+    assert!(outcome.summary.contains(told), "{}", outcome.summary);
+    assert!(kept.exists());
+
+    // Another put in its place by moving away a folder it lies deeper in is set aside, and told.
+    std::fs::create_dir_all(lab.workspace.join("dots/deep")).unwrap();
+    let deep = lab.workspace.join("dots/deep/eval.toml");
+    std::fs::write(&deep, "x\n").unwrap();
+    link("dots/deep/eval.toml", "eval.toml");
+    let outcome = lab
+        .exec("cd /workspace; mv dots away && mkdir -p dots/deep && echo y > dots/deep/eval.toml")
+        .unwrap();
+    let [found] = &outcome.protected_paths[..] else {
+        panic!("{outcome:?}");
+    };
+    assert_eq!(found.path, "dots/deep/eval.toml");
+    assert_eq!(found.kind, ProtectedPathKind::PersonConfiguration);
+    assert!(!deep.exists());
+    assert_eq!(read(&lab.workspace.join("away/deep/eval.toml")), "x\n");
+    assert!(
+        outcome.summary.contains("oath configuration"),
+        "{}",
+        outcome.summary
+    );
+}
+
+// The whole of a person's configuration a link to a folder kept among their dotfiles: the folder
+// that holds it is worked in, beside it too, and nothing in it is written, by the file tools or a
+// command, one that puts another folder in its place included.
+#[test]
+fn a_configuration_wholly_linked_into_the_folder_is_no_agents_to_write() {
+    let mut lab = Lab::new();
+    std::fs::create_dir_all(lab.workspace.join("oath/policies")).unwrap();
+    std::fs::write(lab.workspace.join("oath/config.toml"), "one\n").unwrap();
+    let config = lab.world.dir.path().join("config");
+    std::os::unix::fs::symlink(lab.workspace.join("oath"), &config).unwrap();
+    lab.reserved = ReservedDirectories::new([(config.clone(), "the person's configuration")])
+        .configured_in([config]);
+    lab.reserved.check_root(&lab.workspace).unwrap();
+    lab.classified = ClassifiedPaths::none().keeping_configuration(
+        &lab.workspace,
+        oath_execution::held::Held::new(lab.reserved.clone()),
+    );
+    for path in ["oath/config.toml", "oath/policies/new.toml", "oath/any"] {
+        let error = lab.patch(path, create("x\n")).unwrap_err();
+        assert!(
+            matches!(&error, CapabilityError::PersonConfiguration { .. }),
+            "{path}: {error:?}"
+        );
+    }
+    lab.patch("vimrc", create("set nu\n")).unwrap();
+    let outcome = lab
+        .exec(
+            "cd /workspace; cat oath/config.toml; echo x >> oath/config.toml && echo WROTE; \
+             echo x > oath/policies/new.toml && echo WROTE; mv oath away && echo WROTE; \
+             echo ok > gitconfig && echo WORKED",
+        )
+        .unwrap();
+    let out = stdout(&outcome);
+    assert!(
+        out.contains("one") && out.contains("WORKED") && !out.contains("WROTE"),
+        "{out}"
+    );
+    assert!(outcome.protected_paths.is_empty(), "{outcome:?}");
+}
+
+// The person saves their configuration while a command runs, as an editor does, another file put
+// in the old one's place: the command can write neither, and theirs is what is there afterwards.
+// So where the file lies in the folder's own root, where the whole of it is read-only to a
+// command, and where a link on the way to the file lies in the folder.
+#[test]
+fn a_command_cannot_write_a_configuration_saved_while_it_runs() {
+    for (kept, way) in [
+        ("oath/config.toml", None),
+        ("config.toml", None),
+        ("oath/config.toml", Some("way/config.toml")),
+    ] {
+        let mut lab = Lab::new();
+        let config = lab.world.dir.path().join("config");
+        std::fs::create_dir_all(&config).unwrap();
+        for dir in ["oath", "way"] {
+            std::fs::create_dir_all(lab.workspace.join(dir)).unwrap();
+        }
+        let file = lab.workspace.join(kept);
+        std::fs::write(&file, "one\n").unwrap();
+        let first = way.map_or_else(
+            || file.clone(),
+            |way| {
+                std::os::unix::fs::symlink(&file, lab.workspace.join(way)).unwrap();
+                lab.workspace.join(way)
+            },
+        );
+        std::os::unix::fs::symlink(first, config.join("config.toml")).unwrap();
+        lab.classified = ClassifiedPaths::none().keeping_configuration(
+            &lab.workspace,
+            oath_execution::held::Held::new(
+                ReservedDirectories::default().configured_in([config.clone()]),
+            ),
+        );
+        // It says when it runs and is told when to go on by the file alone, since it may be able
+        // to write nothing else.
+        let saving = std::thread::spawn({
+            let (file, new) = (file.clone(), lab.workspace.join("oath/.new"));
+            move || {
+                std::thread::sleep(std::time::Duration::from_millis(1500));
+                std::fs::write(&new, "two\n").unwrap();
+                std::fs::rename(&new, &file).unwrap();
+            }
+        });
+        let outcome = lab
+            .exec(&format!(
+                "cd /workspace; (echo EARLY >> {kept}) && echo WROTE; \
+                 n=0; until grep -q two {kept} || [ $n -gt 200 ]; do sleep 0.05; n=$((n+1)); done; \
+                 grep -q two {kept} && echo SAVED; \
+                 (echo LATE >> {kept}) && echo WROTE; \
+                 echo x > /tmp/x; mv /tmp/x {kept} && echo WROTE; \
+                 rm -f {kept} && echo WROTE; \
+                 {}; echo x > src/new && echo WORKED",
+                way.map_or_else(
+                    || "true".to_owned(),
+                    |way| format!("ln -sf /tmp/x {way} && echo WROTE")
+                )
+            ))
+            .unwrap();
+        saving.join().unwrap();
+        let out = stdout(&outcome);
+        assert!(
+            out.contains("SAVED") && !out.contains("WROTE"),
+            "{kept}: {out}"
+        );
+        assert_eq!(out.contains("WORKED"), kept.contains('/'), "{kept}: {out}");
+        assert_eq!(read(&file), "two\n", "{kept}");
+        assert!(outcome.protected_paths.is_empty(), "{outcome:?}");
+        // The file tools write beside it, wherever it lies.
+        lab.patch("beside.md", create("notes\n")).unwrap();
+    }
+}

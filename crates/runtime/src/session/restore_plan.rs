@@ -179,7 +179,7 @@ impl InProcessSessionRuntime {
         session_id: SessionId,
         ask: &RestoreAsk,
     ) -> RuntimeResult<RestorePlan> {
-        if let Some(points) = &self.restore
+        if let Some(points) = self.restore_points()
             && let Some(turn) = self.ended_root_turn(by, session_id)
         {
             // At once where this host holds no span of it live, as for one
@@ -230,7 +230,7 @@ impl InProcessSessionRuntime {
         ask: &RestoreAsk,
         held: Option<&FolderLocks>,
     ) -> RuntimeResult<RestorePlan> {
-        let points = self.restore.as_ref().ok_or_else(|| {
+        let points = self.restore_points().ok_or_else(|| {
             RuntimeError::Refused(
                 "this host keeps no restore points, so nothing can be undone".to_owned(),
             )
@@ -323,7 +323,7 @@ impl InProcessSessionRuntime {
                 check_spans(std::slice::from_ref(&point), session_id, &statuses, &spans)?;
                 return self.finish_plan(
                     &self.db,
-                    points,
+                    &points,
                     held,
                     PlanParts {
                         session_id,
@@ -341,7 +341,7 @@ impl InProcessSessionRuntime {
         check_spans(&set, session_id, &statuses, &spans)?;
         self.finish_plan(
             &self.db,
-            points,
+            &points,
             held,
             PlanParts {
                 session_id,
@@ -415,6 +415,8 @@ impl InProcessSessionRuntime {
                 names: ask.names.clone(),
                 instruction_names: self
                     .config
+                    .held
+                    .now()
                     .instruction_names
                     .names()
                     .map(str::to_owned)
@@ -633,7 +635,7 @@ impl InProcessSessionRuntime {
         stored: &RestorePlan,
         locks: &FolderLocks,
     ) -> RuntimeResult<RestorePlan> {
-        let points = self.restore.as_ref().ok_or_else(|| {
+        let points = self.restore_points().ok_or_else(|| {
             RuntimeError::Refused(
                 "this host keeps no restore points, so nothing can be undone".to_owned(),
             )
@@ -655,7 +657,7 @@ impl InProcessSessionRuntime {
         };
         self.finish_plan(
             &self.db,
-            points,
+            &points,
             Some(locks),
             PlanParts {
                 session_id: stored.session_id,

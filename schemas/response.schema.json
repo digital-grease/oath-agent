@@ -779,6 +779,23 @@
       ]
     },
     {
+      "description": "See [`ConfigReloadResult`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "config.reload"
+        },
+        "result": {
+          "$ref": "#/$defs/ConfigReloadResult"
+        }
+      },
+      "required": [
+        "method",
+        "result"
+      ]
+    },
+    {
       "description": "See [`SessionCloseResult`].",
       "type": "object",
       "properties": {
@@ -7434,7 +7451,7 @@
           ]
         },
         "changed": {
-          "description": "Whether it changed, appeared or disappeared since the host started:\nrestarting the daemon applies it.",
+          "description": "Whether it changed, appeared or disappeared since the host read it:\n`config.reload` takes it up.",
           "type": "boolean"
         }
       },
@@ -7763,6 +7780,91 @@
           ]
         }
       }
+    },
+    "ConfigReloadResult": {
+      "description": "Result of [`Method::ConfigReload`]: what the files say that the host did\nnot hold as it was asked, and whether it holds it now.",
+      "type": "object",
+      "properties": {
+        "differs": {
+          "description": "Each value that differs, by file and key, the files in the order the\nhost reads them.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ConfigDifference"
+          }
+        },
+        "refused": {
+          "description": "Why the files would not be taken up as they are, each file's own words;\nnone where they would.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "warned": {
+          "description": "What reading the changed files warns of, in each file's own words: what\nwould be left out of what is taken up.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "changes": {
+          "description": "The digest of all of it, which taking it up names.",
+          "$ref": "#/$defs/ContentDigest"
+        },
+        "taken": {
+          "description": "Whether the host holds it from now on.",
+          "type": "boolean"
+        },
+        "notices": {
+          "description": "What reading the files warned about as they were taken up.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "changes"
+      ]
+    },
+    "ConfigDifference": {
+      "description": "One thing a configuration file says that the host does not hold: what\n`config.reload` would take up.",
+      "type": "object",
+      "properties": {
+        "path": {
+          "description": "The file.",
+          "type": "string"
+        },
+        "key": {
+          "description": "The key, `turn.max_cost`; empty where it is of the file whole.",
+          "type": "string"
+        },
+        "held": {
+          "description": "What the host holds of it; absent where it holds nothing.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "now": {
+          "description": "What the file says now; absent where it says nothing.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "overridden": {
+          "description": "Whether a flag the host was started with decides it, whatever the file\nsays.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "path"
+      ]
+    },
+    "ContentDigest": {
+      "description": "Content digest as `<algorithm>:<lowercase hex>`.",
+      "type": "string",
+      "pattern": "^[a-z0-9]+:[0-9a-f]+$"
     },
     "SessionCloseResult": {
       "description": "Result of [`Method::SessionClose`].",

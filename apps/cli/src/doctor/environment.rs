@@ -288,10 +288,9 @@ pub(super) fn configuration_changed(
             FindingKind::ConfigurationChanged,
             file.path.clone(),
             format!(
-                "it {what} since the serving daemon read it at its start, which goes on with \
-                 what it read then"
+                "it {what} since the serving daemon read it, which goes on by what it read then"
             ),
-            Some("restart the daemon to apply it: `oath daemon restart`".to_owned()),
+            Some(oath_daemon::RELOAD_TO_APPLY.to_owned()),
         ));
     }
     found
@@ -572,7 +571,7 @@ mod tests {
                 .fix
                 .as_deref()
                 .unwrap()
-                .contains("oath daemon restart")
+                .contains("oath config reload")
         );
     }
 

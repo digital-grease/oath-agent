@@ -615,22 +615,29 @@ impl WorkspaceService {
     }
 
     /// The paths `changeset` names that its target's root classifies as
-    /// protected. A view's root is the root it was made from.
-    fn classified_paths(&self, changeset: &WorkspaceChangeSet) -> WorkspaceResult<Vec<String>> {
+    /// protected, and whether the first is one the person's configuration is a
+    /// link to. A view's root is the root it was made from.
+    fn classified_paths(
+        &self,
+        changeset: &WorkspaceChangeSet,
+    ) -> WorkspaceResult<(Vec<String>, bool)> {
         let Some(classifications) = &self.classifications else {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), false));
         };
         let mut root = self.get(changeset.target_workspace_id)?;
         while let Some(parent) = root.parent_workspace_id {
             root = self.get(parent)?;
         }
         let classified = classifications.classified(root.id);
-        Ok(changeset
+        let mut paths: Vec<String> = changeset
             .file_changes
             .iter()
             .filter(|change| classified.classifies(&change.path))
             .map(|change| change.path.clone())
-            .collect())
+            .collect();
+        paths.sort_by_key(|path| !classified.is_configuration(path));
+        let configuration = (paths.first()).is_some_and(|path| classified.is_configuration(path));
+        Ok((paths, configuration))
     }
 
     /// The same service without host Git, so every view is a copy.
@@ -1797,7 +1804,15 @@ impl WorkspaceService {
                 }
             )));
         }
-        let classified = self.classified_paths(&changeset)?;
+        let (classified, configuration) = self.classified_paths(&changeset)?;
+        if let Some(first) = classified.first()
+            && configuration
+        {
+            return Err(refused(&format!(
+                "the change set changes {first}, part of the person's own oath configuration, \
+                 which no agent writes and no change set carries; they change it themselves"
+            )));
+        }
         if let Some(first) = classified.first() {
             return Err(refused(&format!(
                 "the change set changes {first}{}, which the workspace's policy classifies as \

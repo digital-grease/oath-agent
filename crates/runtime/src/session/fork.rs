@@ -406,7 +406,7 @@ impl InProcessSessionRuntime {
             id: ids.next(),
             owner: oath_core::budget::BudgetOwner::Agent(agent_id),
             parent_budget_id: None,
-            limits: self.config.limits.root_budget(),
+            limits: self.config.held.now().limits.root_budget(),
             max_no_progress_iterations: None,
             created_at: now,
         };

@@ -561,6 +561,7 @@ pub mod guide;
 pub mod handed;
 pub mod harness;
 mod hearing;
+pub mod held;
 pub mod history_tools;
 pub mod host_commands;
 pub mod inspect;

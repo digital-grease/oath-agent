@@ -174,6 +174,47 @@ impl Source {
     }
 }
 
+/// The system's and the person's own policy files as a host holds them: read once, as it
+/// starts, and again when its person says to (`crate::roots::WorkspaceRoots::take_own`), so
+/// that a rule edited beside a running host takes effect when they say and not when an agent is
+/// next set to work in another folder.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OwnPolicies {
+    files: Vec<OwnFile>,
+}
+
+/// One of them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OwnFile {
+    layer: PolicyLayer,
+    path: PathBuf,
+    text: String,
+    provenance: String,
+}
+
+impl OwnPolicies {
+    /// Those in `directories`, as they are now.
+    ///
+    /// # Errors
+    ///
+    /// As [`load`], for one that cannot be read.
+    pub fn read(directories: &PolicyDirectories) -> RuntimeResult<Self> {
+        let mut files = Vec::new();
+        for source in own_sources(directories) {
+            for path in policy_files(&source)? {
+                let (text, provenance) = read_policy_file(&path, &source)?;
+                files.push(OwnFile {
+                    layer: source.layer,
+                    path,
+                    text,
+                    provenance,
+                });
+            }
+        }
+        Ok(Self { files })
+    }
+}
+
 /// Read the policy files `directories` names for `root`, and bring the stored
 /// file rules into line with them.
 ///
@@ -188,6 +229,21 @@ pub fn load(
     clock: &dyn Clock,
     root: &Workspace,
     directories: &PolicyDirectories,
+    extensions: Option<&crate::extensions::ExtensionHost>,
+) -> RuntimeResult<PolicyLoadReport> {
+    load_with(db, writer, clock, root, directories, None, extensions)
+}
+
+/// As [`load`], the system's and the person's as `own` has them, where a host holds them, and
+/// the project's as they are.
+#[allow(clippy::too_many_arguments)] // The store's three, the root's and the files'.
+pub(crate) fn load_with(
+    db: &Database,
+    writer: &EventWriter,
+    clock: &dyn Clock,
+    root: &Workspace,
+    directories: &PolicyDirectories,
+    own: Option<&OwnPolicies>,
     extensions: Option<&crate::extensions::ExtensionHost>,
 ) -> RuntimeResult<PolicyLoadReport> {
     let sources = sources(db, clock, root, directories)?;
@@ -228,14 +284,32 @@ pub fn load(
     };
     let mut warnings = Vec::new();
     for source in &sources {
-        for file in policy_files(source)? {
+        let held = own.filter(|_| source.project.is_none());
+        let files: Vec<(PathBuf, Option<(String, String)>)> = match held {
+            Some(own) => (own.files.iter())
+                .filter(|file| file.layer == source.layer)
+                .map(|file| {
+                    let read = (file.text.clone(), file.provenance.clone());
+                    (file.path.clone(), Some(read))
+                })
+                .collect(),
+            None => (policy_files(source)?.into_iter())
+                .map(|path| (path, None))
+                .collect(),
+        };
+        for (file, read) in files {
             let next_id = || writer.ids().next();
             let minting = Minting {
                 next_id: &next_id,
                 now: clock.now(),
             };
+            let read = match read {
+                Some(read) => read,
+                None => read_policy_file(&file, source)?,
+            };
             loaded.extend(parse_file(
                 &file,
+                read,
                 source,
                 &minting,
                 &integration,
@@ -292,6 +366,26 @@ pub fn load(
     Ok(report)
 }
 
+/// The system's and the person's of `directories`.
+fn own_sources(directories: &PolicyDirectories) -> Vec<Source> {
+    [
+        (&directories.system, PolicyLayer::System),
+        (&directories.user, PolicyLayer::User),
+    ]
+    .into_iter()
+    .filter_map(|(dir, layer)| {
+        Some(Source {
+            dir: dir.clone()?,
+            layer,
+            scope: PolicyScope::Global,
+            trusted: true,
+            regular_only: false,
+            project: None,
+        })
+    })
+    .collect()
+}
+
 /// The directories `directories` names for `root`, in layer order, each with
 /// its authority: the system's, the person's, and the project's, trusted
 /// only while the person trusts the root's directory.
@@ -301,27 +395,7 @@ fn sources(
     root: &Workspace,
     directories: &PolicyDirectories,
 ) -> RuntimeResult<Vec<Source>> {
-    let mut sources = Vec::new();
-    if let Some(dir) = &directories.system {
-        sources.push(Source {
-            dir: dir.clone(),
-            layer: PolicyLayer::System,
-            scope: PolicyScope::Global,
-            trusted: true,
-            regular_only: false,
-            project: None,
-        });
-    }
-    if let Some(dir) = &directories.user {
-        sources.push(Source {
-            dir: dir.clone(),
-            layer: PolicyLayer::User,
-            scope: PolicyScope::Global,
-            trusted: true,
-            regular_only: false,
-            project: None,
-        });
-    }
+    let mut sources = own_sources(directories);
     if directories.project
         && let Some(host_path) = &root.host_path
     {
@@ -835,11 +909,12 @@ struct Minting<'a> {
     now: oath_core::Timestamp,
 }
 
-/// The rules in one file, and the paths it classifies as protected, added to
-/// `protected`.
+/// The rules in one file, which says `text`, its rules recorded as from
+/// `provenance`; and the paths it classifies as protected, added to `protected`.
 #[allow(clippy::too_many_arguments)]
 fn parse_file(
     path: &Path,
+    (text, provenance): (String, String),
     source: &Source,
     minting: &Minting<'_>,
     integration: &dyn Fn(
@@ -850,7 +925,6 @@ fn parse_file(
     protected: &mut Vec<String>,
     (secret, exempt): (&mut Vec<String>, &mut Vec<String>),
 ) -> Result<Vec<PolicyRule>, Failure> {
-    let (text, provenance) = read_policy_file(path, source)?;
     let file = Parsed {
         path,
         layer: config_layer(source.layer),
@@ -1247,15 +1321,19 @@ pub fn check(directories: &PolicyDirectories, folder: Option<&Path>) -> Vec<Chec
         for path in files {
             let mut warnings = Vec::new();
             let (mut protected, mut secret, mut exempt) = (Vec::new(), Vec::new(), Vec::new());
-            let refusal = match parse_file(
-                &path,
-                source,
-                &minting,
-                &recorded,
-                &mut warnings,
-                &mut protected,
-                (&mut secret, &mut exempt),
-            ) {
+            let parsed = read_policy_file(&path, source).and_then(|read| {
+                parse_file(
+                    &path,
+                    read,
+                    source,
+                    &minting,
+                    &recorded,
+                    &mut warnings,
+                    &mut protected,
+                    (&mut secret, &mut exempt),
+                )
+            });
+            let refusal = match parsed {
                 Ok(_) => None,
                 Err(Failure::File(error)) => Some(*error),
                 Err(Failure::Runtime(error)) => Some(ConfigError::of_file(

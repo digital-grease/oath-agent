@@ -190,22 +190,39 @@ impl Profiles {
     /// and the layer above it stays in effect.
     #[must_use]
     pub fn load(directories: &ProfileDirectories, project: Option<&Path>) -> Self {
+        Self::own(directories).with_project(directories, project)
+    }
+
+    /// The built-in ones, the system's and the person's own: what a host holds,
+    /// read as it starts and again when its person says to.
+    #[must_use]
+    pub fn own(directories: &ProfileDirectories) -> Self {
         let mut profiles = Self::builtins();
         for (dir, layer) in [
-            (directories.system.clone(), ProfileLayer::System),
-            (directories.user.clone(), ProfileLayer::User),
-            (
-                project
-                    .filter(|_| directories.project)
-                    .map(ProfileDirectories::project_dir),
-                ProfileLayer::Project,
-            ),
+            (&directories.system, ProfileLayer::System),
+            (&directories.user, ProfileLayer::User),
         ] {
             if let Some(dir) = dir {
-                profiles.read_layer(&dir, layer);
+                profiles.read_layer(dir, layer);
             }
         }
         profiles
+    }
+
+    /// The same, with the project's in `project` over them.
+    #[must_use]
+    pub fn with_project(
+        mut self,
+        directories: &ProfileDirectories,
+        project: Option<&Path>,
+    ) -> Self {
+        if let Some(root) = project.filter(|_| directories.project) {
+            self.read_layer(
+                &ProfileDirectories::project_dir(root),
+                ProfileLayer::Project,
+            );
+        }
+        self
     }
 
     fn read_layer(&mut self, dir: &Path, layer: ProfileLayer) {

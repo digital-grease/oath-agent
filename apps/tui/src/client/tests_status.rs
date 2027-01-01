@@ -611,6 +611,30 @@ fn a_change_the_daemon_reports_says_restart_to_apply_until_restarted() {
     );
 }
 
+// A changed file asks for a reload and no restart, until the daemon says it was taken up.
+#[test]
+fn a_changed_file_says_reload_to_apply_until_it_is_taken_up() {
+    let mut state = client((100, 24), false);
+    let mut told = |taken: bool| {
+        said(
+            &mut state,
+            PublicEvent::DaemonConfigurationChanged,
+            serde_json::json!({ "files": [{ "path": "/home/pat/.config/oath/config.toml" }],
+                                "restart": "how", "taken": taken }),
+        );
+        (status_line(&state), screen(&state).join("\n"))
+    };
+    let (line, shown) = told(false);
+    assert!(line.ends_with("reload to apply"), "{line}");
+    assert!(
+        shown.contains("changed since the daemon read it"),
+        "{shown}"
+    );
+    let (line, shown) = told(true);
+    assert!(!line.contains("to apply"), "{line}");
+    assert!(shown.contains("settings taken up: /home/pat"), "{shown}");
+}
+
 // A call that failed is drawn as failed, with its class, never as a completion;
 // a call that answered is said by its answer; a failed turn's end is an error
 // block, on one line with what it used; no raw dotted name is drawn.

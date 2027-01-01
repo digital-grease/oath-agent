@@ -74,6 +74,10 @@ pub struct ExtensionHost {
     pub(crate) clock: Arc<dyn Clock>,
     pub(crate) directories: ExtensionDirectories,
     pub(crate) found: Arc<RwLock<Found>>,
+    /// The system's and the person's own as this host holds them, shared by every clone:
+    /// found with the first root it opens, and again when its person says to, never because
+    /// another folder is opened.
+    own: Arc<RwLock<Option<Arc<oath_extensions::Discovery>>>>,
     /// What each session's editor offered.
     pub(crate) offered: Arc<RwLock<Offered>>,
     /// The root whose findings this handle reads.
@@ -91,7 +95,7 @@ pub struct ExtensionHost {
     /// any.
     pub(crate) remote: Option<crate::remote_agents::RemoteReach>,
     /// How selected and searched tools are presented.
-    pub(crate) tools: oath_core::harness::ToolPolicy,
+    pub(crate) tools: oath_execution::held::Held<oath_core::harness::ToolPolicy>,
     /// The person's MCP sessions, which its integrations whose binding is
     /// `OAUTH` sign in to and are listed.
     pub(crate) sessions: crate::mcp_sign_in::SessionsSlot,
@@ -611,13 +615,16 @@ impl ExtensionHost {
             clock,
             directories,
             found: Arc::default(),
+            own: Arc::default(),
             offered: Arc::default(),
             root: None,
             session: None,
             gateway: None,
             skills: Arc::default(),
             remote: None,
-            tools: oath_core::harness::HarnessPolicy::BUILTIN.tools,
+            tools: oath_execution::held::Held::new(
+                oath_core::harness::HarnessPolicy::BUILTIN.tools,
+            ),
             sessions: crate::mcp_sign_in::slot(None),
             links: Arc::default(),
             required: crate::required_checks::VerifySettings::none(),
@@ -653,15 +660,20 @@ impl ExtensionHost {
 
     /// The same host, presenting tools as `policy` says.
     #[must_use]
-    pub const fn with_tool_policy(mut self, policy: oath_core::harness::ToolPolicy) -> Self {
-        self.tools = policy;
+    pub fn with_tool_policy(mut self, policy: oath_core::harness::ToolPolicy) -> Self {
+        self.tools = oath_execution::held::Held::new(policy);
         self
+    }
+
+    /// Present tools as `policy` says from now on, in every clone of this host.
+    pub(crate) fn take_tool_policy(&self, policy: oath_core::harness::ToolPolicy) {
+        self.tools.take(policy);
     }
 
     /// How it presents tools.
     #[must_use]
-    pub const fn tool_policy(&self) -> &oath_core::harness::ToolPolicy {
-        &self.tools
+    pub fn tool_policy(&self) -> oath_core::harness::ToolPolicy {
+        self.tools.now()
     }
 
     /// The processes of `session`'s local servers still running, which
@@ -861,8 +873,30 @@ impl ExtensionHost {
         self
     }
 
+    /// Find the system's and the person's own again at the next [`Self::reload`], rather than go
+    /// on by those this host holds: at the person's word.
+    pub fn find_own_again(&self) {
+        self.hold_own(None);
+    }
+
+    /// Hold `own` as the system's and the person's own, or find them again at the next
+    /// [`Self::reload`] for `None`: at the person's word. What was held is given back.
+    pub(crate) fn hold_own(
+        &self,
+        own: Option<Arc<oath_extensions::Discovery>>,
+    ) -> Option<Arc<oath_extensions::Discovery>> {
+        std::mem::replace(
+            &mut *self
+                .own
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            own,
+        )
+    }
+
     /// Find and record again, as when a root's trust changes, for `project`'s
-    /// root, or for no root's when it is `None`.
+    /// root, or for no root's when it is `None`: a project's as they are now, and the
+    /// person's own as this host holds them.
     ///
     /// # Errors
     ///
@@ -873,7 +907,20 @@ impl ExtensionHost {
                 .capabilities()
                 .cloned()
                 .collect();
-        let discovery = oath_extensions::discover(&self.directories, project, &supported);
+        let own = {
+            let mut held = self
+                .own
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            Arc::clone(held.get_or_insert_with(|| {
+                Arc::new(oath_extensions::discover_own(&self.directories, &supported))
+            }))
+        };
+        let discovery = oath_extensions::Discovery::clone(&own).with_project(
+            &self.directories,
+            project,
+            &supported,
+        );
         let report = oath_extensions::sync(
             &self.db,
             &self.writer,
@@ -1262,7 +1309,7 @@ impl ExtensionHost {
             ExtensionToolRequest::Search { query, limit } => {
                 require_catalog_read(authorization)?;
                 let signed_out = self.connect_all(authorization.context()).await;
-                let most = self.tools.search_results as usize;
+                let most = self.tools.now().search_results as usize;
                 self.search(query, limit.unwrap_or(most).clamp(1, most), &signed_out)
                     .map(plain)
             }
@@ -1458,7 +1505,7 @@ impl ExtensionHost {
         let mut state = Vec::new();
         let already = held.iter().find(|s| s.local_name == local_name);
         let mut dropped = None;
-        if already.is_none() && held.len() >= self.tools.max_selected_tools as usize {
+        if already.is_none() && held.len() >= self.tools.now().max_selected_tools as usize {
             let least = &held[0];
             dropped = Some(least.local_name.clone());
             state.push(StateMutation::DropIntegrationSelection {
@@ -1521,12 +1568,14 @@ impl ExtensionHost {
         let mut out = Vec::new();
         // Held least recently used first; presented in the policy's order.
         let mut presented: Vec<_> = held.iter().rev().collect();
-        if self.tools.selected_order == oath_core::harness::SelectedToolOrder::FirstSelectedFirst {
+        if self.tools.now().selected_order
+            == oath_core::harness::SelectedToolOrder::FirstSelectedFirst
+        {
             presented.sort_by_key(|s| s.selected_at);
         }
         for selection in presented
             .into_iter()
-            .take(self.tools.max_selected_tools as usize)
+            .take(self.tools.now().max_selected_tools as usize)
         {
             if selection.local_name.starts_with("skill.") {
                 let export = installed

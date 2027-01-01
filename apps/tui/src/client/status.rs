@@ -114,8 +114,9 @@ pub struct Status {
     pub held: Option<String>,
     /// The model the session's route holds, as the snapshot named it.
     pub route: Option<String>,
-    /// The daemon said its configuration or executable changed.
-    pub changed: bool,
+    /// What the daemon's word of a change to its configuration or its
+    /// executable asks for, until it is done.
+    pub changed: Option<&'static str>,
     /// The snapshot's position: a call at or before it is in its usage.
     pub since: Option<u64>,
     /// The session's usage so far.
@@ -137,7 +138,7 @@ impl Status {
             paused: false,
             held: None,
             route: None,
-            changed: false,
+            changed: None,
             since: None,
             tally: Tally {
                 input_tokens: 0,
@@ -241,7 +242,16 @@ impl Status {
                     .ok()
                     .map(|held| crate::render::held_reason(&held));
             }
-            "daemon.configuration_changed" => self.changed = true,
+            "daemon.configuration_changed" => {
+                let said = |name: &str| {
+                    frame.data.get(name).and_then(serde_json::Value::as_bool) == Some(true)
+                };
+                self.changed = if said("executable_replaced") {
+                    Some("restart to apply")
+                } else {
+                    (!said("taken")).then_some("reload to apply")
+                };
+            }
             _ => {}
         }
     }
@@ -399,14 +409,11 @@ impl Status {
     }
 
     /// What the bar's right says when nothing else is shown: a change's
+    /// "reload to apply", until it is taken up, or, for another oath,
     /// "restart to apply", until the client is restarted.
     #[must_use]
     pub const fn restart_words(&self) -> Option<&'static str> {
-        if self.changed {
-            Some("restart to apply")
-        } else {
-            None
-        }
+        self.changed
     }
 }
 

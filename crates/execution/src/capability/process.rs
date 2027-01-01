@@ -1492,6 +1492,14 @@ impl ProcessCapability for LocalProcess {
             summary.push('\n');
             summary.push_str(&notice);
         }
+        // Why it could not write where it is read-only, which its own error
+        // does not say.
+        if supervised.exit_code != Some(0)
+            && let Some(notice) = crate::protected::read_only_notice(&supervised.read_only)
+        {
+            summary.push('\n');
+            summary.push_str(&notice);
+        }
         // A declared toolchain folder its sandbox left out, and why: the
         // program's own error would not say.
         let toolchain_left_out =

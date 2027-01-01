@@ -56,7 +56,7 @@ every folder's path a short digest, the home `~`, and no credential.
 | `deployment_unreachable` | a deployment whose provider did not list its model, with `--deployments` | `oath model probe <deployment>`; `oath model discover <deployment>` |
 | `program_agent_unready` | giving an agent program a task: it is not installed where its file says, lacks something of the system, or nobody is signed in to it | what the finding names: install it, `oath agents sign-in <name>`, or its file |
 | `executable_replaced` | nothing yet: the oath on disk is not the one the daemon runs | `oath daemon restart` |
-| `configuration_changed` | nothing yet: a file changed since the daemon started | `oath daemon restart`, after `oath config validate` |
+| `configuration_changed` | nothing yet: a file changed since the daemon read it | `oath config reload` |
 | `build_cache_size` | nothing: how much the build cache holds | `oath sandbox cache clear` |
 | `toolchain_folder_unbound` | a build that needs a toolchain folder you declared: no sandbox binds it, for the reason given | change it in `[sandbox] toolchains` as the reason says, or declare the folders within it a build needs |
 
