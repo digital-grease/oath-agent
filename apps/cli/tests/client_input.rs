@@ -151,6 +151,38 @@ fn a_prompt_composed_in_the_editor_is_sent_once_and_an_empty_one_sends_nothing()
     );
 }
 
+// What a person types while their editor closes, their window resized
+// meanwhile, is taken as the client takes the terminal back, not at the next
+// key after it.
+#[test]
+fn keys_typed_before_the_client_has_the_terminal_back_are_taken_at_once() {
+    let lab = Lab::new();
+    let _daemon = lab.daemon();
+    let (begun, end) = (lab.path("typed.begun"), lab.path("typed.end"));
+    // The terminal as an editor holds it, so that Enter is the byte it is.
+    let script = editor(
+        &lab,
+        "typed",
+        &format!(
+            "had=$(stty -g); stty raw -echo; : > '{}'; while [ ! -e '{}' ]; do sleep 0.02; done; \
+             : > \"$1\"; stty \"$had\"",
+            begun.display(),
+            end.display()
+        ),
+    );
+    let mut command = lab.command(&[], true);
+    command.env("VISUAL", &script);
+    let mut terminal = opened(&lab, command, 24);
+    terminal.type_in(b"a draft\x18\x05");
+    wait_until("the editor never ran", &terminal, || begun.exists());
+    terminal.type_in(b":quit\r");
+    terminal.resize(100, 30);
+    std::fs::write(&end, "").unwrap();
+    let (status, after) = terminal.wait();
+    assert!(status.success(), "{status}\n{}", terminal.text());
+    terminal.given_back(&after, true);
+}
+
 // The history survives the client, kept in
 // `$XDG_STATE_HOME/oath/shell_history`, `0600` in a directory `0700`; the next
 // client's Up walks it; `[shell] history = 0` keeps none.

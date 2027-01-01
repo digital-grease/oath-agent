@@ -647,6 +647,12 @@ async fn away<T: Send + 'static>(
     held.events = None;
     held.screen = None;
     let ran = tokio::task::spawn_blocking(run).await;
+    // The events let go above, and a window resized since, leave word where
+    // the terminal's events are waited for, and what reads them forgets a key
+    // it is told of beside either until the next one comes. So that word is
+    // taken first; raw mode, set again below, then has the kernel tell of
+    // whatever was typed meanwhile.
+    let _ = crossterm::event::poll(Duration::ZERO);
     held.screen = Some(screen::Screen::enter(settings.mouse)?);
     // Drawn whole on a cleared screen: a new drawing knows nothing of what
     // the program left, and asks the terminal nothing (a clear of the old
