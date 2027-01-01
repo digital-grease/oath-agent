@@ -93,6 +93,10 @@ impl InProcessSessionRuntime {
         cancellation: &Cancellation,
     ) -> RuntimeResult<Deleted> {
         let session = self.persons_session(by, session_id, "delete")?;
+        if confirmed {
+            // A call of its curator's is no effect in flight to refuse it for.
+            self.passes.end(session_id).await;
+        }
         // The session's local servers are ended first, as an archive ends
         // them, so they are no refusal, as its kernel is not (as built after
         // the sweep): no person-facing act stops one.

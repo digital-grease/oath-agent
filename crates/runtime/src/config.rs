@@ -224,6 +224,9 @@ pub struct RuntimeConfig {
     /// Every file of its person's configuration as it holds them, and what has become of each
     /// since, for its agent to be told of. `None` for a runtime given none.
     pub own_files: Option<crate::effective::Shared>,
+    /// Whether the host lives on after a turn, as a daemon does: its memory curator then works beside what its sessions
+    /// do next. A command that runs by itself waits for it.
+    pub lives_on: bool,
     /// How the client's themes are read, for one that is proposed; `None` where nobody said.
     pub themes: Option<crate::other_files::ThemeReader>,
     /// The person's and the system's `harness.toml`, the same way.
@@ -479,6 +482,7 @@ impl RuntimeConfig {
             held: crate::held::Held::default(),
             config_files: None,
             own_files: None,
+            lives_on: false,
             themes: None,
             harness_files: None,
             flagged: crate::held::Flagged::default(),

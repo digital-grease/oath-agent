@@ -1368,6 +1368,8 @@ pub struct InProcessSessionRuntime {
     python: Option<Arc<crate::kernels::PythonHost>>,
     /// Native memory's host side.
     memory: crate::memory::MemoryHost,
+    /// Its curator's passes, where the host lives on.
+    passes: Arc<crate::passes::Passes>,
     /// Where a child's snapshot view is made, when the host makes views.
     workspaces: Option<Arc<oath_execution::isolation::WorkspaceService>>,
     /// The host's restore points, where it keeps undo: a configuration
@@ -4777,6 +4779,7 @@ impl InProcessSessionRuntime {
             supervisor,
             python: None,
             memory,
+            passes: Arc::default(),
             workspaces,
             undo: restore,
             config: Arc::new(config),
@@ -4839,8 +4842,9 @@ impl InProcessSessionRuntime {
     }
 
     /// After a turn, let the model curator decide what the turn proposed,
-    /// where one is configured. A failure is logged, not the turn's: the
-    /// proposals wait for the next pass, or a consolidation.
+    /// where one is configured: beside what the session does next where the
+    /// host lives on, and else before this returns. A failure is logged, not
+    /// the turn's: the proposals wait for the next pass, or a consolidation.
     async fn curate_after_turn(&self, session_id: SessionId, cancellation: &Cancellation) {
         if self.memory_in_effect().is_none() {
             return;
@@ -4854,6 +4858,13 @@ impl InProcessSessionRuntime {
             .session_status(session_id)
             .is_ok_and(|status| status == SessionStatus::Paused)
         {
+            return;
+        }
+        if self.config.lives_on {
+            // Not after a turn that was stopped, its host's stop among what stops one.
+            if !cancellation.is_cancelled() {
+                self.passes.begin(session_id, &self.memory);
+            }
             return;
         }
         if let Err(error) = self
@@ -4958,6 +4969,7 @@ impl InProcessSessionRuntime {
             session_id,
             Some(closed),
         )?;
+        self.read_after(session_id);
         Ok(consolidation)
     }
 
@@ -6718,6 +6730,7 @@ impl SessionRuntime for InProcessSessionRuntime {
                     .to_owned(),
             ));
         }
+        self.passes.end(session_id).await;
         self.memory
             .extract_with_model(session_id, &cancellation)
             .await?;
@@ -6753,6 +6766,8 @@ impl SessionRuntime for InProcessSessionRuntime {
     }
 
     async fn shutdown(&self) {
+        // What was being decided to remember waits for the next pass.
+        self.passes.end_all().await;
         // The agent programs at work first, each asked to stop and its task
         // paused where it is, while everything it may still call is here.
         self.programs

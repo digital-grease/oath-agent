@@ -235,6 +235,8 @@ impl InProcessSessionRuntime {
         session_repo::get(&self.db.reader()?, session_id)?
             .filter(|session| session.principal_id == by)
             .ok_or(RuntimeError::SessionNotFound(session_id))?;
+        // Nothing is made a memory of what is about to be taken back.
+        self.passes.end(session_id).await;
         // Asked just after a root turn ended, the turn's span closed by this
         // host first, as a plan waits for it, and before any lock is taken,
         // since the close's scan takes the folder's (`super::restore_plan`,

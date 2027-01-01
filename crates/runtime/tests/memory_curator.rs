@@ -496,3 +496,298 @@ async fn a_cancelled_curation_pass_stops_and_leaves_the_proposal_waiting() {
         1
     );
 }
+
+#[derive(Debug)]
+struct Key;
+
+impl oath_inference::credential::CredentialResolver for Key {
+    fn resolve(
+        &self,
+        _: &str,
+        _: &[oath_inference::credential::CredentialSource],
+    ) -> Result<oath_inference::credential::Secret, oath_inference::credential::CredentialError>
+    {
+        Ok(oath_inference::credential::Secret::new(
+            "sk-curator".to_owned(),
+        ))
+    }
+}
+
+/// A curator's model that answers every call with `decision`, and none before it is let: how many it was asked, and what
+/// lets it.
+async fn slow_curator(
+    decision: &'static str,
+) -> (
+    ModelSource,
+    tokio::sync::watch::Receiver<u32>,
+    tokio::sync::watch::Sender<bool>,
+) {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/v1/messages", listener.local_addr().unwrap());
+    let (asks, asked) = tokio::sync::watch::channel(0);
+    let (lets, answers) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            asks.send_modify(|n| *n += 1);
+            let mut answers = answers.clone();
+            tokio::spawn(async move {
+                let mut read = vec![0; 1 << 20];
+                let _ = socket.read(&mut read).await;
+                let _ = answers.wait_for(|answers| *answers).await;
+                let body = crate::prompt_prefix::Wire::Messages
+                    .text(decision)
+                    .to_string();
+                let answer = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+                     connection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(answer.as_bytes()).await;
+            });
+        }
+    });
+    let deployment = oath_inference::anthropic::AnthropicDeployment {
+        model: "claude-curates".to_owned(),
+        endpoint,
+        constraints: oath_core::inference::ModelConstraints {
+            context_limit: 200_000,
+            output_limit: 4_096,
+            supported_modalities: vec![oath_core::inference::Modality::Text],
+            supported_reasoning: vec![oath_core::inference::ReasoningIntensity::Medium],
+            supports_tools: true,
+            supports_structured_output: true,
+            image_long_edge: None,
+        },
+        binding: oath_inference::credential::CredentialBinding::for_provider(
+            oath_core::ids::CredentialBindingId::generate(),
+            "anthropic",
+            "anthropic",
+            Some("ANTHROPIC_API_KEY".into()),
+        ),
+        timeout: std::time::Duration::from_secs(60),
+    };
+    (ModelSource::Anthropic(deployment), asked, lets)
+}
+
+impl Lab {
+    /// A host that lives on, as a daemon does, curating with `curator`.
+    fn living_on(
+        &self,
+        agent: Vec<serde_json::Value>,
+        curator: ModelSource,
+    ) -> InProcessSessionRuntime {
+        let mut config = RuntimeConfig::new(self.dir.path().join("work"), script(agent))
+            .with_disk_floor(oath_runtime::disk::DiskFloor::ample_for_tests())
+            .granting(tool_capabilities())
+            .unwrap()
+            .with_curator(curator);
+        config.lives_on = true;
+        InProcessSessionRuntime::with_credential_resolver(
+            Arc::clone(&self.db),
+            Arc::clone(&self.writer),
+            Arc::clone(&self.artifacts),
+            self.clock.clone(),
+            config,
+            Arc::new(Key),
+        )
+        .unwrap()
+    }
+}
+
+/// What `work` comes to, well before a model that does not answer is given up on.
+async fn soon<T>(work: impl Future<Output = T>) -> T {
+    tokio::time::timeout(std::time::Duration::from_secs(20), work)
+        .await
+        .expect("it waited for the curator")
+}
+
+// Where its host lives on, a person goes on while the curator's model takes its time: their next prompt is answered, what it
+// proposes is decided with the rest, and each decision comes once the model has answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_prompt_does_not_wait_for_the_curator() {
+    let lab = Lab::new();
+    let (curator, mut asked, lets) =
+        slow_curator(r#"{"action":"PROMOTE","stated_by_person":false,"reason":"plausible"}"#).await;
+    let rt = lab.living_on(
+        vec![
+            propose("the parser is quadratic"),
+            respond("noted"),
+            propose("the cache is warm"),
+            respond("noted too"),
+        ],
+        curator,
+    );
+    let session = soon(turn(&rt, "the parser is slow on big files")).await;
+    soon(asked.wait_for(|asked| *asked == 1)).await.unwrap();
+    let next = soon(rt.prompt(session, "and the cache?", Cancellation::new())).await;
+    assert_eq!(
+        next.unwrap().outcome,
+        oath_core::session::LoopOutcome::TurnComplete
+    );
+    let statuses = || {
+        let reader = lab.db.reader().unwrap();
+        let all = memory_repo::proposals_for_session(&reader, session, None).unwrap();
+        all.iter().map(|one| one.status).collect::<Vec<_>>()
+    };
+    assert_eq!(statuses(), [ProposalStatus::Proposed; 2]);
+    lets.send(true).unwrap();
+    soon(async {
+        while statuses() != [ProposalStatus::Accepted; 2] {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    rt.shutdown().await;
+}
+
+// What ends a session's work, or the host, ends the curator's pass over it first and does not wait for its model; and nothing
+// is remembered of what was let go of, whenever that answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_deletion_and_a_host_that_stops_let_go_of_the_curators_call() {
+    for deletes in [true, false] {
+        let lab = Lab::new();
+        let (curator, mut asked, lets) =
+            slow_curator(r#"{"action":"PROMOTE","stated_by_person":false,"reason":"plausible"}"#)
+                .await;
+        let agent = vec![propose("the parser is quadratic"), respond("noted")];
+        let rt = lab.living_on(agent, curator);
+        let session = soon(turn(&rt, "the parser is slow on big files")).await;
+        soon(asked.wait_for(|asked| *asked == 1)).await.unwrap();
+        if deletes {
+            let by = oath_core::principal::LOCAL_USER;
+            let deleted = soon(rt.delete_session(by, session, true, &Cancellation::new())).await;
+            assert!(deleted.unwrap().deleted);
+        }
+        soon(rt.shutdown()).await;
+        if !deletes {
+            // Closed in the ledger, at what it may have cost, and not left for the next host to find.
+            let ended: Vec<_> = (lab.events().iter())
+                .filter(|event| event.turn_id.is_none())
+                .filter_map(|event| match &event.payload {
+                    DomainEvent::InferenceInvocationCompleted(call) => call.billing,
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(ended, [oath_core::inference::Billing::AtMost]);
+        }
+        lets.send(true).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let remembered = lab
+            .events()
+            .iter()
+            .any(|event| matches!(event.payload, DomainEvent::MemoryCreated(_)));
+        assert!(!remembered);
+        if !deletes {
+            let waits = lab.only_proposal(session);
+            assert_eq!(waits.status, ProposalStatus::Proposed, "for the next pass");
+        }
+    }
+}
+
+// A session is closed, or put away, at once, and read for what to remember after: a person waits for no model to be done
+// with it, and nothing of it goes unread.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_session_is_let_go_of_at_once_and_read_after() {
+    let by = oath_core::principal::LOCAL_USER;
+    for closes in [true, false] {
+        let lab = Lab::new();
+        let (curator, mut asked, lets) = slow_curator("[]").await;
+        let rt = lab.living_on(vec![respond("looked")], curator);
+        let session = soon(turn(&rt, "look around")).await;
+        if closes {
+            soon(rt.close_session(by, session, &Cancellation::new()))
+                .await
+                .unwrap();
+        } else {
+            let archived = soon(rt.archive_session(by, session, &Cancellation::new())).await;
+            assert!(archived.unwrap().consolidation.is_none(), "nothing yet");
+        }
+        soon(asked.wait_for(|asked| *asked == 1)).await.unwrap();
+        let read = |lab: &Lab| {
+            let done = |event: &EventEnvelope| {
+                matches!(event.payload, DomainEvent::MemoryConsolidationCompleted(_))
+            };
+            lab.events().iter().filter(|event| done(event)).count()
+        };
+        assert_eq!(read(&lab), 0);
+        lets.send(true).unwrap();
+        soon(async {
+            while read(&lab) == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        soon(rt.shutdown()).await;
+    }
+}
+
+// The session goes on while the model decides, so what it decided is held against what is so by then: a proposal that was
+// decided otherwise meanwhile is left as it is, and the next is decided all the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_was_decided_meanwhile_is_left_as_it_is() {
+    let lab = Lab::new();
+    let (curator, mut asked, lets) =
+        slow_curator(r#"{"action":"PROMOTE","stated_by_person":false,"reason":"plausible"}"#).await;
+    let agent = vec![
+        propose("the parser is quadratic"),
+        propose("the index is stale"),
+        propose("the cache is warm"),
+        respond("noted"),
+    ];
+    let rt = lab.living_on(agent, curator);
+    let session = soon(turn(&rt, "the parser is slow on big files")).await;
+    soon(asked.wait_for(|asked| *asked == 1)).await.unwrap();
+    let statuses = || {
+        let reader = lab.db.reader().unwrap();
+        let all = memory_repo::proposals_for_session(&reader, session, None).unwrap();
+        let mut each: Vec<_> = (all.into_iter())
+            .map(|one| (one.proposed_content, one.status))
+            .collect();
+        each.sort_by(|a, b| b.0.cmp(&a.0));
+        each.into_iter()
+            .map(|(_, status)| status)
+            .collect::<Vec<_>>()
+    };
+    let connection = rusqlite::Connection::open(lab.dir.path().join("state.db")).unwrap();
+    let rejected = connection.execute(
+        "UPDATE memory_proposals SET status = 'REJECTED', decided_at = created_at
+         WHERE proposed_content LIKE '%quadratic%' OR proposed_content LIKE '%stale%'",
+        [],
+    );
+    assert_eq!(rejected.unwrap(), 2);
+    lets.send(true).unwrap();
+    soon(async {
+        use ProposalStatus::{Accepted, Rejected};
+        while statuses() != [Rejected, Rejected, Accepted] {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert_eq!(
+        *asked.borrow(),
+        2,
+        "nobody is asked about one decided since"
+    );
+    soon(rt.shutdown()).await;
+}
+
+// A turn that was stopped, by its person or its host's stop, is followed by no call of the curator's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_turn_that_was_stopped_asks_the_curator_nothing() {
+    let lab = Lab::new();
+    let (curator, asked, _lets) = slow_curator("[]").await;
+    let rt = lab.living_on(
+        vec![propose("the parser is quadratic"), respond("noted")],
+        curator,
+    );
+    let session = rt.create_session("work").await.unwrap();
+    // Raised once its first call was made.
+    let stops = Cancellation::after(4);
+    let _ = soon(rt.prompt(session, "the parser is slow", stops.clone())).await;
+    assert!(stops.is_cancelled());
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(*asked.borrow(), 0);
+    soon(rt.shutdown()).await;
+}

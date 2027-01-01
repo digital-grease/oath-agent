@@ -69,6 +69,8 @@ pub struct SessionWorker {
     in_flight: std::sync::Mutex<Vec<(u64, Cancellation)>>,
     /// Which of them runs, for a cancel that names what it is of.
     running: std::sync::Mutex<Option<u64>>,
+    /// What ends the work it does that nobody waits for, while it does any.
+    idle: std::sync::Mutex<Option<Cancellation>>,
     /// Tickets, so a finishing turn removes its own handle rather than whichever
     /// one happens to be last.
     next_ticket: AtomicU64,
@@ -85,8 +87,42 @@ impl SessionWorker {
     ///
     /// The cancellation handle is published for the duration, so a
     /// `session.cancel` arriving on another connection reaches the running turn
-    /// rather than the next one.
+    /// rather than the next one. What the worker does that nobody waits for is let
+    /// go of first.
     pub async fn run_turn<F, Fut, T>(&self, cancellation: Cancellation, work: F) -> T
+    where
+        F: FnOnce(Cancellation) -> Fut,
+        Fut: Future<Output = T>,
+    {
+        self.let_go_of_idle();
+        self.queue(cancellation, work).await
+    }
+
+    /// Run `work`, which nobody waits for, as this session's next: whatever is asked
+    /// of the session after ends it rather than waiting for it.
+    pub async fn run_idle<F, Fut, T>(&self, work: F) -> T
+    where
+        F: FnOnce(Cancellation) -> Fut,
+        Fut: Future<Output = T>,
+    {
+        let ends = Cancellation::new();
+        *(self.idle.lock()).unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ends.clone());
+        let outcome = self.queue(ends, work).await;
+        *(self.idle.lock()).unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        outcome
+    }
+
+    /// End what this worker does that nobody waits for, if it does any.
+    pub fn let_go_of_idle(&self) {
+        let idle = (self.idle.lock())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(ends) = idle {
+            ends.cancel();
+        }
+    }
+
+    async fn queue<F, Fut, T>(&self, cancellation: Cancellation, work: F) -> T
     where
         F: FnOnce(Cancellation) -> Fut,
         Fut: Future<Output = T>,
@@ -239,6 +275,7 @@ impl SessionRegistry {
             turn_lock: tokio::sync::Mutex::new(()),
             in_flight: std::sync::Mutex::new(Vec::new()),
             running: std::sync::Mutex::default(),
+            idle: std::sync::Mutex::default(),
             next_ticket: AtomicU64::new(0),
             leases: AtomicU64::new(1),
         });
@@ -363,6 +400,38 @@ mod tests {
         let second = registry.worker_for(session);
         assert_ne!(first.id, second.id);
         assert_eq!(second.generation, first.generation + 1);
+    }
+
+    // What a session's worker does that nobody waits for ends as soon as anything else is asked of the session, whether it runs
+    // or is still to, and a turn is never ended by it.
+    #[tokio::test]
+    async fn what_nobody_waits_for_gives_way_to_what_is_asked() {
+        let registry = registry();
+        let worker = registry.worker_for(SessionId::generate());
+        let until_it_ends = |ends: Cancellation| async move {
+            ends.cancelled().await;
+            "let go of"
+        };
+        let (idle, turn) = tokio::join!(worker.run_idle(until_it_ends), async {
+            tokio::task::yield_now().await;
+            let turn = Cancellation::new();
+            worker
+                .run_turn(turn, |turn| async move { turn.is_cancelled() })
+                .await
+        });
+        assert_eq!((idle, turn), ("let go of", false));
+        // A person's other act, which is no turn.
+        let (idle, ()) = tokio::join!(worker.run_idle(until_it_ends), async {
+            tokio::task::yield_now().await;
+            worker.let_go_of_idle();
+        });
+        assert_eq!(idle, "let go of");
+        worker.let_go_of_idle();
+        let after = worker.run_turn(
+            Cancellation::new(),
+            |turn| async move { turn.is_cancelled() },
+        );
+        assert!(!after.await, "nothing is left to end a turn by");
     }
 
     #[tokio::test]

@@ -176,6 +176,7 @@ impl ModelCurator {
         origin: &Origin,
         brief: &CuratorBrief,
         caused_by: Option<EventId>,
+        cancellation: &crate::Cancellation,
     ) -> Result<(ModelDecision, String), String> {
         let answer = self
             .ask(
@@ -183,6 +184,7 @@ impl ModelCurator {
                 WorkloadClass::MemoryExtraction,
                 fragments(brief),
                 caused_by,
+                cancellation,
             )
             .await?;
         read_decision(&answer.text).map(|decision| (decision, answer.version))
@@ -194,6 +196,7 @@ impl ModelCurator {
         workload: WorkloadClass,
         fragments: Vec<FragmentSource>,
         caused_by: Option<EventId>,
+        cancellation: &crate::Cancellation,
     ) -> Result<crate::asking::Answer, String> {
         // What it spends is the session's, and no turn's.
         let ask = crate::asking::Ask {
@@ -204,7 +207,8 @@ impl ModelCurator {
             within: CURATOR_TIMEOUT,
             most_cost_micros: None,
             to: None,
-            stop: None,
+            // Told, and not dropped: the call is closed in the ledger, at what it may have cost.
+            stop: Some(cancellation.watch()),
         };
         self.model
             .ask(origin, ask, caused_by, &mut Vec::new())
@@ -224,6 +228,7 @@ impl ModelCurator {
         origin: &Origin,
         transcript: &str,
         caused_by: Option<EventId>,
+        cancellation: &crate::Cancellation,
     ) -> Result<Vec<Extracted>, String> {
         let fragments = vec![
             FragmentSource::full(
@@ -249,6 +254,7 @@ impl ModelCurator {
                 WorkloadClass::MemoryConsolidation,
                 fragments,
                 caused_by,
+                cancellation,
             )
             .await?;
         read_extracted(&answer.text)

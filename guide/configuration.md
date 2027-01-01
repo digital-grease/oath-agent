@@ -102,7 +102,7 @@ Yours and the system's, never a project's. Every key is optional.
 | --- | --- | --- |
 | `[instructions] compatible` | none | other files besides `AGENTS.md` read as a folder's instructions |
 | `[memory] embedding` | none | an OpenAI-compatible embedding endpoint `{ endpoint, model, dimensions, credential }`, with `local_network = true` for one on your network, or `{ local = true }` for the model `oath memory install-embedder` fetched; without either, memory is searched by its words |
-| `[memory] curator` | none | the deployment that curates memory; without one the rules curate alone |
+| `[memory] curator` | none | the deployment that curates memory, after a turn and beside what you do next; without one the rules curate alone |
 | `[memory] idle_consolidation_minutes` | `30` | how long a daemon is idle before it consolidates memory, 0 to 10,080; 0 never does |
 | `[grants] default` | every capability the built-in tools use | what a turn may do when no `--allow` says; `[]` grants none. A file naming `[grants]` that cannot be read stops every start rather than being set aside |
 | `[grants] also`, `without` | none | capabilities a turn has beside those, and those it does not have whichever names them: one more or one fewer, with the rest as each version of oath has them |

@@ -188,6 +188,8 @@ impl InProcessSessionRuntime {
                 "a turn of the session is running or waiting; cancel it first".to_owned(),
             ));
         }
+        // What it proposed to remember is decided below, with the rest of it.
+        self.passes.end(session_id).await;
         let archived_from = session.status;
         let archived = self.writer.commit(
             NewEvent::builder(
@@ -234,6 +236,7 @@ impl InProcessSessionRuntime {
         // A quiescent point, taken once what the session held has ended, so it
         // names the kernel's last save, made as it closed.
         self.checkpoint_quiescent(session_id);
+        self.read_after(session_id);
         Ok(Archived {
             archived_from,
             consolidation,
@@ -362,11 +365,27 @@ impl InProcessSessionRuntime {
         Ok(restored)
     }
 
+    /// Whether a session that is let go of is read for what to remember after
+    /// that, and not before: a model takes its time over it, which nobody waits
+    /// for where the host lives on.
+    fn reads_after(&self) -> bool {
+        self.config.lives_on && self.memory.curates().is_some()
+    }
+
+    /// Have `session_id`, which was let go of, read for what to remember, where
+    /// that was left for after.
+    pub(super) fn read_after(&self, session_id: SessionId) {
+        if self.reads_after() {
+            self.passes.read_after(session_id, &self.memory);
+        }
+    }
+
     /// End what `session` holds, as a close and an archive do: its remote
     /// tasks, servers and unrun children, its scope questions and the questions
     /// it put to its person, its kernel, saved first, its processes, and its
     /// leases; and when `consolidate`, its work extracted, curated and
-    /// consolidated, its root's working memory ended first. Each change is
+    /// consolidated, its root's working memory ended first, but for what
+    /// [`Self::read_after`] is to do once it is let go of. Each change is
     /// caused by `caused_by` where it says so. Returns what consolidation did,
     /// if it did anything.
     pub(super) async fn end_held(
@@ -378,6 +397,7 @@ impl InProcessSessionRuntime {
         cancellation: &Cancellation,
     ) -> RuntimeResult<Option<crate::memory::Consolidation>> {
         let session_id = session.id;
+        self.passes.end(session_id).await;
         // Every remote task it still follows is asked to cancel, while the
         // session still holds the credential to ask.
         self.cancel_remote_tasks(session_id).await?;
@@ -408,13 +428,16 @@ impl InProcessSessionRuntime {
             .await;
         self.supervisor.shutdown_session(session_id).await;
         self.loopbacks.end_session(session_id);
+        let read_after = self.reads_after();
         let consolidation = if consolidate {
-            self.memory
-                .extract_with_model(session_id, cancellation)
-                .await?;
-            self.memory
-                .curate_with_model(session_id, cancellation)
-                .await?;
+            if !read_after {
+                self.memory
+                    .extract_with_model(session_id, cancellation)
+                    .await?;
+                self.memory
+                    .curate_with_model(session_id, cancellation)
+                    .await?;
+            }
             // The root's working memory ends with the session, whether or not
             // its task had: before the consolidation, so its expiry is inside
             // the range consolidated rather than after it.
@@ -427,7 +450,11 @@ impl InProcessSessionRuntime {
                         task_id,
                     })?;
             }
-            self.memory.consolidate(session_id)?
+            if read_after {
+                None
+            } else {
+                self.memory.consolidate(session_id)?
+            }
         } else {
             None
         };

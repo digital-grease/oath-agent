@@ -589,6 +589,7 @@ pub mod observation;
 pub mod options;
 pub mod other_files;
 mod others_words;
+mod passes;
 mod pause;
 pub mod person_files;
 pub mod plugin_delivery;

@@ -124,16 +124,15 @@ const CATCH_UP_BATCH: u32 = 512;
 /// How long a person's act on a session (an undo, an archive, a fork, a
 /// deletion, a close) waits, once the session's latest root turn has ended,
 /// for what its worker still does of that turn before refusing it as busy:
-/// the turn's model curator, its processes' protected paths and its
-/// checkpoint, all after the turn's end, which a client shows the person as
-/// it happens. Before this an editor's undo asked as the turn ended was
+/// its processes' protected paths and its checkpoint, after the turn's end,
+/// which a client shows the person as it happens. Before this an editor's undo asked as the turn ended was
 /// refused, the session busy "with a turn or its memory", where the person
 /// saw none (CI on commits, after the host's wait for the turn's span). A turn
 /// that runs or waits is refused at once, as before.
 ///
-/// **Provisional**: the curator's work is one model call, which a slow
-/// deployment takes some seconds over; this bounds the wait well past that,
-/// and an act still refused after it is one a person may ask again.
+/// **Provisional**: reading what processes changed takes some seconds over a
+/// large folder; this bounds the wait well past that, and an act still refused
+/// after it is one a person may ask again.
 pub(crate) const AFTER_TURN_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// How often [`AFTER_TURN_WAIT`]'s wait looks again. **Provisional**:
@@ -410,6 +409,7 @@ impl Daemon {
         // Its own socket is no session's folder, nor within one: a sandbox
         // given the folder that holds it could connect to it as the person.
         let mut runtime_config = config.runtime.clone();
+        runtime_config.lives_on = true;
         // Its runtime directory, where a daemon's socket is by default, is
         // reserved wherever this host runs; a socket placed elsewhere is
         // reserved itself, and the folder it is in is not taken for the host's.
@@ -2658,11 +2658,8 @@ impl Daemon {
                 // Refused while the session is doing anything, rather than
                 // writing a workspace a turn is working in; otherwise through
                 // its worker, so nothing starts while it publishes.
-                if self.registry.running(session_id).is_some() {
-                    return Err(DaemonError::Runtime(oath_runtime::RuntimeError::Refused(
-                        "the session is working; publish once its turn has ended".to_owned(),
-                    )));
-                }
+                let what = "publish its changes";
+                self.refuse_while_busy(by, session_id, what).await?;
                 // Whether a scan of a turn's span, a restore or another
                 // publish holds the folder now, so the publish waits behind
                 // it: said in the answer.
@@ -2755,7 +2752,9 @@ impl Daemon {
                     )));
                 }
                 Ok((
-                    Response::MemoryConsolidate(consolidated(self.consolidate(session_id).await?)),
+                    Response::MemoryConsolidate(consolidated(
+                        self.consolidate(session_id, true).await?,
+                    )),
                     None,
                 ))
             }
@@ -2877,18 +2876,22 @@ impl Daemon {
     }
 
     /// Consolidate a session through its worker, behind anything it is
-    /// doing.
+    /// doing; where nobody waits for it, until anything else is asked of the
+    /// session.
     async fn consolidate(
         &self,
         session_id: SessionId,
+        awaited: bool,
     ) -> DaemonResult<Option<oath_runtime::memory::Consolidation>> {
         let worker = self.registry.worker_for(session_id);
         let runtime = Arc::clone(&self.runtime);
-        let done = worker
-            .run_turn(Cancellation::new(), |cancellation| async move {
-                runtime.consolidate(session_id, cancellation).await
-            })
-            .await;
+        let work =
+            |cancellation| async move { runtime.consolidate(session_id, cancellation).await };
+        let done = if awaited {
+            worker.run_turn(Cancellation::new(), work).await
+        } else {
+            worker.run_idle(work).await
+        };
         self.registry.release(session_id);
         Ok(done?)
     }
@@ -3011,7 +3014,7 @@ impl Daemon {
             if self.registry.running(session_id).is_some() {
                 continue;
             }
-            match self.consolidate(session_id).await {
+            match self.consolidate(session_id, false).await {
                 Ok(Some(done)) => tracing::info!(
                     %session_id,
                     episode = ?done.episode_id,
@@ -3456,8 +3459,8 @@ impl Daemon {
     /// Refuse `by`'s act on `session_id` while the session is doing
     /// anything, a turn above all; but where its latest root turn has
     /// ended, first wait, at most [`AFTER_TURN_WAIT`], for its worker to let
-    /// it go after the turn. `act` says what to do once it is idle, in the
-    /// refusal's words.
+    /// it go after the turn, and of what it does that nobody waits for. `act`
+    /// says what to do once it is idle, in the refusal's words.
     async fn refuse_while_busy(
         &self,
         by: PrincipalId,
@@ -3465,7 +3468,8 @@ impl Daemon {
         act: &str,
     ) -> DaemonResult<()> {
         let deadline = tokio::time::Instant::now() + AFTER_TURN_WAIT;
-        while self.registry.running(session_id).is_some() {
+        while let Some(worker) = self.registry.running(session_id) {
+            worker.let_go_of_idle();
             if tokio::time::Instant::now() >= deadline
                 || !self.runtime.root_turn_ended(by, session_id)
             {

@@ -320,8 +320,14 @@ impl MemoryHost {
     }
 
     /// The model curator, while a deployment is held that curates.
-    fn curates(&self) -> Option<Arc<crate::curator::ModelCurator>> {
+    pub(crate) fn curates(&self) -> Option<Arc<crate::curator::ModelCurator>> {
         self.curator.clone().filter(|curator| curator.is_there())
+    }
+
+    fn is_paused(&self, session_id: SessionId) -> RuntimeResult<bool> {
+        let session = oath_store::repository::session::get(&self.db.reader()?, session_id)?;
+        Ok(session
+            .is_some_and(|session| session.status == oath_core::session::SessionStatus::Paused))
     }
 
     /// Ask the model curator about each proposal of `session` the rules hand
@@ -361,11 +367,18 @@ impl MemoryHost {
         };
         let mut decided = 0;
         for proposal in pending.into_iter().take(MAX_MODEL_CURATIONS) {
-            // A cancelled pass stops between proposals; what it did not reach
-            // stays for a later one.
-            if cancellation.is_cancelled() {
+            // A cancelled pass stops between proposals, and so does one whose
+            // session was paused meanwhile, which starts no model call; what
+            // it did not reach stays for a later one.
+            if cancellation.is_cancelled() || self.is_paused(session_id)? {
                 break;
             }
+            // Those before it took their time, and it may be forgotten, or decided, since.
+            let Some(proposal) = memory_repo::get_proposal(&self.db.reader()?, proposal.id)?
+                .filter(|now| now.status == proposal.status)
+            else {
+                continue;
+            };
             let current =
                 memory_repo::eligible(&self.db.reader()?, &situation, true, self.clock.now())?;
             let ctx = RulesContext {
@@ -384,9 +397,24 @@ impl MemoryHost {
                 Verdict::AwaitingScope | Verdict::Unchanged => continue,
             }
             let brief = self.brief(&curator, &proposal, &current)?;
-            let answered = tokio::select! {
-                answered = curator.decide(&origin, &brief, None) => answered,
-                () = cancellation.cancelled() => break,
+            let deciding = curator.decide(&origin, &brief, None, cancellation);
+            let answered = deciding.await;
+            if cancellation.is_cancelled() {
+                break;
+            }
+            // A model takes its time, and the session went on meanwhile: what
+            // was decided, undone or purged since is left as it is, and the
+            // rest is held against what is remembered now.
+            let Some(proposal) = memory_repo::get_proposal(&self.db.reader()?, proposal.id)?
+                .filter(|now| now.status == proposal.status)
+            else {
+                continue;
+            };
+            let current =
+                memory_repo::eligible(&self.db.reader()?, &situation, true, self.clock.now())?;
+            let ctx = RulesContext {
+                current: &current,
+                ..ctx
             };
             let decision = match answered {
                 Ok((answer, version)) => {
@@ -489,18 +517,16 @@ impl MemoryHost {
             agent_id: None,
             ..self.session_origin(session_id)?
         };
-        let answered = tokio::select! {
-            answered = curator.extract(&origin, &transcript, None) => Some(answered),
-            () = cancellation.cancelled() => None,
-        };
+        let extracting = curator.extract(&origin, &transcript, None, cancellation);
+        let answered = extracting.await;
         // One call is the pass, answered or not.
         curator.end_pass(
             &origin,
             oath_core::inference::WorkloadClass::MemoryConsolidation,
         );
-        let Some(answered) = answered else {
+        if cancellation.is_cancelled() {
             return Ok(0);
-        };
+        }
         let extracted = match answered {
             Ok(extracted) => extracted,
             Err(why) => {
