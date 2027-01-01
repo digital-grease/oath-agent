@@ -38,7 +38,8 @@ async def update(expected_task_state_version, task_id=None, **changes):
     """Propose `changes` to this agent's task's execution state against
     `expected_task_state_version`, as `task.update` does: `status`,
     `completed`, `current`, `blocked`, `active_files`, `active_symbols` or
-    `unresolved`. The contract, its objective, deliverable and success
+    `unresolved`; or `title`, what the session is called in its person's
+    list, which is for the session's own agent to give. The contract, its objective, deliverable and success
     criteria, is not changed this way. `task_id` defaults to this agent's
     own task.
 

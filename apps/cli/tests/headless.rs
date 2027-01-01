@@ -454,7 +454,10 @@ fn words_said_from_a_command_reach_the_turn_at_work_and_only_one_at_work() {
         assert!(Instant::now() < deadline, "{:?}", lab.outcomes());
         std::thread::sleep(Duration::from_millis(50));
     }
-    let shown = lab.oath(Some(&socket), &["events", "--session", &session]);
+    let shown = lab.oath(
+        Some(&socket),
+        &["events", "--session", &session, "--limit", "1000"],
+    );
     let shown = String::from_utf8_lossy(&shown.stdout).into_owned();
     assert!(shown.contains("turn.message.heard"), "{shown}");
 }

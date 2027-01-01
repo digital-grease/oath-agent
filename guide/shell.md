@@ -317,17 +317,20 @@ few it can as its `/` commands.
 | `:now <words>` | both shells, the editor | stop what the turn is writing or running and have it read this at once |
 | `:show approval <approval>` | both shells | show an approval whole, everything its call sends, as `oath approval show` does |
 | `:cancel` | both shells | cancel the running turn, as `oath session cancel` does |
-| `:pause` | both shells | pause the session: its turn stops at the next step, until `:resume` |
-| `:resume` | both shells | resume a paused session, or continue a task the daemon held for you |
-| `:status` | both shells | the session's state, route, pending questions, processes, usage and context |
-| `:usage` | both shells | the session's tokens and calls so far |
-| `:context` | both shells | the latest context budget, as `oath context budget` shows it |
+| `:pause` | both shells, the editor | pause the session: its turn stops at the next step, until `:resume` |
+| `:resume` | both shells, the editor | resume a paused session, or continue a task the daemon held for you |
+| `:status` | both shells, the editor | the session's state, route, pending questions, processes, usage and context |
+| `:usage` | both shells, the editor | the session's tokens and calls so far |
+| `:context` | both shells, the editor | the latest context budget, as `oath context budget` shows it |
 | `:attach [<path>]` | both shells | give a file with your next message, read as you from anywhere you can: a picture, a document, a sheet, a recording; with no path, the picture on the clipboard |
 | `:detach [<name>]` | both shells | leave out a file `:attach` gave, or every one with none named |
 | `:pin [<model>]` | both shells | hold the session's routing to a model `models.toml` declares; with none named, the models it can be pinned to, to pick from in the full-screen client |
 | `:unpin` | both shells | let the session's routing choose again |
 | `:reasoning [<level>\|default]` | both shells | how hard the session's turns think, from the next model call: off, minimal, low, medium, high, xhigh or max, the nearest a model offers where it lacks it; `default` for the host's; with none named, the level now, and in the full-screen client the levels to pick from |
 | `:speed [<speed>\|default]` | both shells | how fast the session's calls are served, from the next: standard, fast at about twice the price, or ultrafast, OpenAI's fastest, at up to six times it; `default` for each deployment's own; with none named, the speed now, and in the full-screen client the speeds to pick from |
+| `:title [<words>\|default]` | both shells, the editor | what the session is called in every list of sessions; with words, what you call it from now on, whatever its agent does; `default` for its agent's own title again |
+| `:fork` | both shells, the editor | a new session that goes on from where this one is, beside it: each goes its own way |
+| `:archive` | both shells, the editor | put the session away: it takes no more prompts and is left out of the lists until `oath session unarchive` brings it back |
 | `:sessions` | both shells | list this folder's sessions |
 | `:new` | both shells | leave this session, going on, for a new one in this folder that your next prompt starts |
 | `:verbose` | both shells | show each frame raw as well, on and off |

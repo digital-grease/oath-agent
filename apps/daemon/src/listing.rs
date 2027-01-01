@@ -1,18 +1,26 @@
 //! A person's listing of sessions, the one projection `session.list` and
 //! `oath session list` in process both give.
 //!
-//! Each session is named with its objective, the root task's, which is its
-//! title, and its last activity, the latest of its record's change and its
+//! Each session is named with what it is called, its objective, the root
+//! task's, and its last activity, the latest of its record's change and its
 //! turns' starts and ends, as `SessionSummary.updated_at`. A session whose
 //! records cannot be read whole is listed all the same, with what could
 //! not be read as `unreadable`, so that one damaged record hides no other;
 //! one whose identity, principal, status or times cannot be read cannot be
-//! named at all, and is left out and logged. Nothing here calls a model:
-//! a session's title is its objective. A session whose interrupted task a
+//! named at all, and is left out and logged. Nothing here calls a model: a
+//! session's agent called it something as it worked. A session whose interrupted task a
 //! daemon held for its person names the hold, why and how long its host
 //! was down.
+//!
+//! A list longer than its client asked for at once goes on where that answer
+//! ended, by a cursor only this host reads: when the last one listed was
+//! created, and which it was. What is created meanwhile comes before where
+//! the list goes on from, and what ends is left out of the rest, so that no
+//! session is listed twice and none that was there is missed.
 
-use oath_protocol::command::SessionListParams;
+use oath_core::Timestamp;
+use oath_core::ids::SessionId;
+use oath_protocol::command::{SessionListParams, SessionListResult};
 use oath_protocol::dto::SessionSummary;
 use oath_store::repository::{
     session as session_repo, task as task_repo, workspace as workspace_repo,
@@ -30,22 +38,23 @@ pub const DEFAULT_LIMIT: u32 = 50;
 /// The sessions `params` asks for, newest first, as a person's listing
 /// names them (the module's documentation).
 ///
-/// A folder named is made absolute and canonical as roots are judged; a
-/// folder no session has worked in, or one that does not exist, lists
-/// none.
+/// A folder named is made canonical as roots are judged, and one that is gone
+/// is looked for by the name it is given; a folder no session has worked in
+/// lists none.
 ///
 /// # Errors
 ///
-/// [`DaemonError::InvalidParams`] for a folder that is not absolute, and
-/// [`DaemonError::Store`] when the listing itself cannot be read; a
+/// [`DaemonError::InvalidParams`] for a folder that is not absolute and for a
+/// cursor this host did not give, and [`DaemonError::Store`] when the listing itself cannot be read; a
 /// session's record that cannot be read is never an error here.
 pub fn sessions(
     db: &oath_store::Database,
     events: &dyn oath_store::EventStore,
     params: &SessionListParams,
-) -> DaemonResult<Vec<SessionSummary>> {
+) -> DaemonResult<SessionListResult> {
     let reader = &db.reader()?;
     let limit = params.limit.unwrap_or(DEFAULT_LIMIT);
+    let after = params.cursor.as_deref().map(place).transpose()?;
     let root = match &params.workspace {
         Some(path) => {
             let path = std::path::PathBuf::from(path);
@@ -55,28 +64,41 @@ pub fn sessions(
                 ));
             }
             let found = std::fs::canonicalize(&path)
-                .ok()
-                .and_then(|dir| dir.to_str().map(str::to_owned))
-                .map(|dir| workspace_repo::find_root(reader, &dir))
+                .unwrap_or(path)
+                .to_str()
+                .map(|dir| workspace_repo::find_root(reader, dir))
                 .transpose()?
                 .flatten();
             // A folder no session has worked in, or none at all, has no
             // root, and so no sessions.
             match found {
                 Some(root) => Some(root.id),
-                None => return Ok(Vec::new()),
+                None => {
+                    return Ok(SessionListResult {
+                        sessions: Vec::new(),
+                        next_cursor: None,
+                    });
+                }
             }
         }
         None => None,
     };
-    let (listed, left_out) = session_repo::list_tolerating(
+    // One more than is listed says whether there are more.
+    let (mut listed, left_out) = session_repo::list_tolerating(
         reader,
         root,
         params.principal_id,
         params.open,
         params.archived,
-        limit,
+        after,
+        limit.saturating_add(1),
     )?;
+    let most = usize::try_from(limit).unwrap_or(usize::MAX);
+    let is_all = listed.len() as u64 + left_out <= u64::from(limit);
+    listed.truncate(most);
+    let next_cursor = (listed.last())
+        .filter(|_| !is_all)
+        .map(|last| format!("{}{BETWEEN}{}", last.created_at.to_rfc3339(), last.id));
     if left_out > 0 {
         tracing::warn!(
             left_out,
@@ -123,7 +145,25 @@ pub fn sessions(
             Err(why) => unreadable(listed, why),
         }
     };
-    Ok(listed.iter().map(summary).collect())
+    Ok(SessionListResult {
+        sessions: listed.iter().map(summary).collect(),
+        next_cursor,
+    })
+}
+
+/// What stands between a cursor's two parts.
+const BETWEEN: char = '~';
+
+/// Where `cursor` goes on from.
+fn place(cursor: &str) -> DaemonResult<(Timestamp, SessionId)> {
+    let read = cursor.split_once(BETWEEN).and_then(|(created, id)| {
+        Some((Timestamp::parse_rfc3339(created).ok()?, id.parse().ok()?))
+    });
+    read.ok_or_else(|| {
+        DaemonError::InvalidParams(
+            "the cursor is none this host gave: list from the beginning".to_owned(),
+        )
+    })
 }
 
 /// A session named by what could be read of it, and why the rest could
@@ -138,6 +178,7 @@ fn unreadable(listed: &session_repo::ListedSession, why: String) -> SessionSumma
         created_at: listed.created_at,
         updated_at: listed.last_activity,
         workspace: None,
+        title: None,
         objective: None,
         unreadable: Some(why),
         held: None,

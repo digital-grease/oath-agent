@@ -54,11 +54,11 @@ use oath_protocol::command::{
     SessionArchiveParams, SessionArchiveResult, SessionAttachParams, SessionAttachResult,
     SessionCancelParams, SessionCloseParams, SessionCloseResult, SessionCreateParams,
     SessionCreateResult, SessionDetachParams, SessionForkParams, SessionForkResult,
-    SessionListResult, SessionPauseParams, SessionPauseResult, SessionPinRouteParams,
-    SessionPinRouteResult, SessionPromptParams, SessionPromptResult, SessionResumeParams,
-    SessionSayParams, SessionSayResult, SessionUnarchiveParams, SessionUnarchiveResult,
-    SessionUnpinRouteParams, SessionUnpinRouteResult, TaskInspectParams, TaskInspectResult,
-    WorkspaceTrustParams, WorkspaceTrustResult, WorkspaceUntrustResult,
+    SessionPauseParams, SessionPauseResult, SessionPinRouteParams, SessionPinRouteResult,
+    SessionPromptParams, SessionPromptResult, SessionResumeParams, SessionSayParams,
+    SessionSayResult, SessionUnarchiveParams, SessionUnarchiveResult, SessionUnpinRouteParams,
+    SessionUnpinRouteResult, TaskInspectParams, TaskInspectResult, WorkspaceTrustParams,
+    WorkspaceTrustResult, WorkspaceUntrustResult,
 };
 use oath_protocol::cursor::EventCursor;
 use oath_protocol::dto::{
@@ -1626,9 +1626,11 @@ impl Daemon {
             // session with its objective and its last activity, one whose
             // records cannot be read named as such.
             Request::SessionList(params) => Ok((
-                Response::SessionList(SessionListResult {
-                    sessions: crate::listing::sessions(&self.db, self.events.as_ref(), &params)?,
-                }),
+                Response::SessionList(crate::listing::sessions(
+                    &self.db,
+                    self.events.as_ref(),
+                    &params,
+                )?),
                 None,
             )),
 
@@ -1946,19 +1948,35 @@ impl Daemon {
             }
 
             Request::ModelList(oath_protocol::command::ModelListParams {}) => {
+                let takes = self.runtime.models_take();
                 let models = oath_store::repository::catalog::list_models(&self.db.reader()?)?
                     .into_iter()
                     .filter(|model| {
                         model.lifecycle_status == oath_core::inference::ModelLifecycle::Active
                     })
-                    .map(|model| oath_protocol::command::ModelEntry {
-                        name: model.name,
-                        family: model.family,
-                        version: model.version,
+                    .map(|model| {
+                        let takes = takes.iter().find(|one| one.model == model.name);
+                        oath_protocol::command::ModelEntry {
+                            reasoning: takes.map_or_else(Vec::new, |one| {
+                                one.reasoning.iter().copied().map(Into::into).collect()
+                            }),
+                            speeds: takes.map_or_else(Vec::new, |one| {
+                                one.speeds.iter().copied().map(Into::into).collect()
+                            }),
+                            providers: takes.map_or_else(Vec::new, |one| {
+                                one.providers.iter().copied().map(Into::into).collect()
+                            }),
+                            name: model.name,
+                            family: model.family,
+                            version: model.version,
+                        }
                     })
                     .collect();
                 Ok((
-                    Response::ModelList(oath_protocol::command::ModelListResult { models }),
+                    Response::ModelList(oath_protocol::command::ModelListResult {
+                        models,
+                        default_reasoning: self.runtime.default_reasoning().map(Into::into),
+                    }),
                     None,
                 ))
             }
@@ -2814,6 +2832,7 @@ impl Daemon {
             | Request::SessionUnpinRoute(_)
             | Request::SessionSetReasoning(_)
             | Request::SessionSetSpeed(_)
+            | Request::SessionSetTitle(_)
             | Request::OperationResolve(_)
             | Request::InstructionsAccept(_)) => {
                 let answered = match &authority {
@@ -2825,11 +2844,15 @@ impl Daemon {
                     connection.principal,
                     connection.client_name(),
                     authority,
-                )?;
-                if let Some(approval_id) = answered {
+                );
+                // One whose time had passed takes no answer, and is over by being asked for one: the turn
+                // that waits for it goes on without.
+                if let Some(approval_id) = answered
+                    && (response.is_ok() || self.has_lapsed(approval_id))
+                {
                     self.resume_after_answer(approval_id);
                 }
-                Ok((response, None))
+                Ok((response?, None))
             }
 
             other => Err(DaemonError::MethodNotServed {
@@ -3050,6 +3073,17 @@ impl Daemon {
         {
             self.resume_in_background(session_id);
         }
+    }
+
+    /// Whether the time of the question `approval_id` passed before anybody answered it.
+    fn has_lapsed(&self, approval_id: oath_core::ids::ApprovalRequestId) -> bool {
+        (self.db.reader())
+            .and_then(|reader| oath_store::repository::approval::get(&reader, approval_id))
+            .is_ok_and(|asked| {
+                asked.is_some_and(|asked| {
+                    asked.status == oath_core::capability::ApprovalStatus::Expired
+                })
+            })
     }
 
     /// Resume the turn an answered approval was holding, once nothing else
@@ -3515,6 +3549,11 @@ impl Daemon {
                 },
                 event = bus.recv() => match event {
                     Ok(envelope) => {
+                        // Told to all, whichever session or none it was in, and nothing of it: what a client
+                        // may be told of an extension is for `extension.list` to say.
+                        if changes_what_extensions_offer(&envelope.payload) {
+                            connection.send_frame(&extension_list_changed()).await;
+                        }
                         // A session's deletion is recorded on the system
                         // stream, for no session, since the session's own
                         // events are gone; a client attached to it is told,
@@ -3565,6 +3604,8 @@ impl Daemon {
                             connection.disconnect.notify_one();
                             break;
                         }
+                        // What extensions offer is of no session's history, and may have changed among them.
+                        connection.send_frame(&extension_list_changed()).await;
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 },
@@ -3966,6 +4007,30 @@ fn frame_for(
     })
 }
 
+/// Whether `event` may change what `extension.list` answers of an extension that takes part.
+const fn changes_what_extensions_offer(event: &DomainEvent) -> bool {
+    matches!(
+        event,
+        DomainEvent::ExtensionEnabled(_)
+            | DomainEvent::ExtensionDisabled(_)
+            | DomainEvent::IntegrationCatalogUpdated(_)
+    )
+}
+
+/// The notice that it may have: no session's, with no cursor, as the host's others are.
+fn extension_list_changed() -> EventFrame {
+    EventFrame {
+        protocol: ProtocolVersion::CURRENT.major,
+        cursor: None,
+        event: oath_protocol::event_name::PublicEvent::ExtensionListChanged,
+        session_id: None,
+        turn_id: None,
+        agent_id: None,
+        recorded_at: None,
+        data: serde_json::json!({}),
+    }
+}
+
 /// The frame that tells a client the replay its attach to `session_id`
 /// asked for has all been sent: transient, with no cursor and nothing in its
 /// body, since it marks a point in this connection's delivery and nothing
@@ -4348,6 +4413,29 @@ pub fn answer_authority_request(
             Ok(Response::SessionSetSpeed(
                 oath_protocol::command::SessionSetSpeedResult {
                     speed: own.map(|own| own.speed.into()),
+                    changed,
+                },
+            ))
+        }
+
+        // What a session is called, its person's word before its agent's.
+        Request::SessionSetTitle(oath_protocol::command::SessionSetTitleParams {
+            session_id,
+            title,
+        }) => {
+            let by = identified(principal)?;
+            if title
+                .as_deref()
+                .is_some_and(|title| oath_core::session::title_of(title).is_none())
+            {
+                return Err(DaemonError::InvalidParams(
+                    "a title needs something in it that can be read".to_owned(),
+                ));
+            }
+            let (called, changed) = authority.set_title(by, session_id, title.as_deref())?;
+            Ok(Response::SessionSetTitle(
+                oath_protocol::command::SessionSetTitleResult {
+                    title: called.called().map(str::to_owned),
                     changed,
                 },
             ))

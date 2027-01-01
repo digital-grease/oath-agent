@@ -178,6 +178,17 @@ pub enum PublicEvent {
     ApprovalCancelled,
     /// A person paused a session.
     SessionPaused,
+    /// A session was called something: by its person, its agent or its first
+    /// prompt.
+    SessionTitleSet,
+    /// A person held a session to a model or a provider.
+    SessionRoutePinned,
+    /// And let its routing choose again.
+    SessionRouteUnpinned,
+    /// A person set how hard a session's turns think.
+    SessionReasoningSet,
+    /// A person set how fast a session's calls are served.
+    SessionSpeedSet,
     /// And resumed it.
     SessionResumed,
     /// A person archived a session.
@@ -282,6 +293,15 @@ pub enum PublicEvent {
     /// it carries no cursor and names no session. **Provisional**, for the
     /// same reason as the stop's notice.
     DaemonConfigurationChanged,
+    /// What `extension.list` answers may have changed: an extension was let
+    /// run or stopped, or a server's own list of what it offers was read
+    /// anew. Sent to every connected client, its data nothing: a client that
+    /// shows any of it asks again.
+    ///
+    /// Not a durable event, as [`Self::DaemonStopping`] is not: those it
+    /// stands for are the host's and name no session, and it carries no
+    /// cursor. **Provisional**, for the same reason as the stop's notice.
+    ExtensionListChanged,
     /// A name this build does not know.
     ///
     /// Deliberately tolerant, and only in this direction. The schema published
@@ -350,6 +370,11 @@ impl PublicEvent {
             Self::ApprovalExpired => "approval.expired",
             Self::ApprovalCancelled => "approval.cancelled",
             Self::SessionPaused => "session.paused",
+            Self::SessionTitleSet => "session.title.set",
+            Self::SessionRoutePinned => "session.route.pinned",
+            Self::SessionRouteUnpinned => "session.route.unpinned",
+            Self::SessionReasoningSet => "session.reasoning.set",
+            Self::SessionSpeedSet => "session.speed.set",
             Self::SessionResumed => "session.resumed",
             Self::SessionArchived => "session.archived",
             Self::SessionUnarchived => "session.unarchived",
@@ -385,6 +410,7 @@ impl PublicEvent {
             Self::SessionCaughtUp => "session.caught_up",
             Self::EvalDraftsWaiting => "eval.drafts_waiting",
             Self::DaemonConfigurationChanged => "daemon.configuration_changed",
+            Self::ExtensionListChanged => "extension.list_changed",
             Self::Unrecognised(name) => name,
         }
     }
@@ -447,6 +473,7 @@ impl PublicEvent {
         Self::SessionCaughtUp,
         Self::EvalDraftsWaiting,
         Self::DaemonConfigurationChanged,
+        Self::ExtensionListChanged,
         Self::SessionClosed,
         Self::MemoryScopeQuestionRaised,
         Self::MemoryScopeQuestionAnswered,
@@ -466,6 +493,11 @@ impl PublicEvent {
         Self::ApprovalExpired,
         Self::ApprovalCancelled,
         Self::SessionPaused,
+        Self::SessionTitleSet,
+        Self::SessionRoutePinned,
+        Self::SessionRouteUnpinned,
+        Self::SessionReasoningSet,
+        Self::SessionSpeedSet,
         Self::SessionResumed,
         Self::SessionArchived,
         Self::SessionUnarchived,
@@ -737,13 +769,6 @@ pub const WITHHELD: &[&str] = &[
     "inference.deployment.health.changed",
     "inference.route.lease.started",
     "inference.route.lease.ended",
-    "session.route.pinned",
-    "session.route.unpinned",
-    // A person's reasoning level for a session, and the speed of its calls,
-    // withheld as a pin's events are: a client sees each in the snapshot, and in
-    // its method's answer.
-    "session.reasoning.set",
-    "session.speed.set",
     // The dispatch mark is a timing internal to the host; the grant sweep's two
     // are withheld as every grant event is; and a host's recovery is the
     // host's, a client seeing the settlements that touch its session instead.
@@ -954,6 +979,15 @@ pub const fn public_name(event: &DomainEvent) -> Option<PublicEvent> {
         DomainEvent::SessionArchived(_) => Some(PublicEvent::SessionArchived),
         DomainEvent::SessionUnarchived(_) => Some(PublicEvent::SessionUnarchived),
         DomainEvent::SessionDeleted(_) => Some(PublicEvent::SessionDeleted),
+        // ── What a session is called, and what its person set of it ─────────
+        // Exposed: a client that shows any of them shows it as it is now, and
+        // another client of the same person's may have changed it. Each body is
+        // what the snapshot has of it, and no more.
+        DomainEvent::SessionTitleSet(_) => Some(PublicEvent::SessionTitleSet),
+        DomainEvent::SessionRoutePinned(_) => Some(PublicEvent::SessionRoutePinned),
+        DomainEvent::SessionRouteUnpinned(_) => Some(PublicEvent::SessionRouteUnpinned),
+        DomainEvent::SessionReasoningSet(_) => Some(PublicEvent::SessionReasoningSet),
+        DomainEvent::SessionSpeedSet(_) => Some(PublicEvent::SessionSpeedSet),
         DomainEvent::PersonQuestionAsked(_) => Some(PublicEvent::PersonQuestionAsked),
         DomainEvent::PersonQuestionAnswered(_) => Some(PublicEvent::PersonQuestionAnswered),
         DomainEvent::PersonQuestionWithdrawn(_) => Some(PublicEvent::PersonQuestionWithdrawn),

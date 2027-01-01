@@ -1036,6 +1036,68 @@ async fn a_forks_reasoning_level_is_its_parents() {
     assert_eq!(recorded[0].set_by, own.principal_id);
 }
 
+// A fork is called what its parent is, saying that it is the fork, by whoever called the parent so; and what
+// either is called after is its own.
+#[tokio::test]
+async fn a_fork_is_called_what_its_parent_is_and_said_to_be_the_fork() {
+    let lab = Lab::new();
+    let parent = one_turn(&lab, "## Say hello\nplease", "hi").await;
+    let called = |session: SessionId| {
+        let title = lab.record(session).title.unwrap_or_default();
+        title.called().map(str::to_owned)
+    };
+    assert_eq!(called(parent).as_deref(), Some("Say hello"));
+    let plain = fork(&lab, parent);
+    assert_eq!(
+        called(plain.session_id).as_deref(),
+        Some("Say hello (fork)")
+    );
+
+    let acts = oath_runtime::host_commands::HostAuthority::new(
+        Arc::clone(&lab.db),
+        Arc::clone(&lab.writer),
+        lab.clock.clone() as Arc<dyn oath_core::time::Clock>,
+    );
+    let person = lab.person(parent);
+    let (title, changed) = acts.set_title(person, parent, Some(" Greetings ")).unwrap();
+    assert!(changed && title.called() == Some("Greetings"), "{title:?}");
+    assert!(!acts.set_title(person, parent, Some("Greetings")).unwrap().1);
+    let forked = fork(&lab, parent);
+    let own = lab.record(forked.session_id).title.unwrap();
+    assert_eq!(own.person.as_deref(), Some("Greetings (fork)"));
+    assert_eq!(own.prompt.as_deref(), Some("Say hello"), "kept beneath it");
+    let given: Vec<_> = lab
+        .events(forked.session_id)
+        .into_iter()
+        .filter_map(|e| match e.payload {
+            DomainEvent::SessionTitleSet(set) => Some((set.given_by, set.called)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        given.last().unwrap().1.as_deref(),
+        Some("Greetings (fork)"),
+        "its own record says so: {given:?}"
+    );
+
+    // Taken back, and the prompt's is its name again; the fork keeps its own.
+    acts.set_title(person, parent, None).unwrap();
+    assert_eq!(called(parent).as_deref(), Some("Say hello"));
+    assert_eq!(
+        called(forked.session_id).as_deref(),
+        Some("Greetings (fork)")
+    );
+
+    // Nobody else's to name, and nothing that cannot be read is a name.
+    for refused in [
+        acts.set_title(PrincipalId::generate(), parent, Some("mine")),
+        acts.set_title(person, parent, Some(" \u{200B}\n")),
+        acts.set_title(person, SessionId::generate(), Some("nowhere")),
+    ] {
+        assert!(refused.is_err());
+    }
+}
+
 fn refused(result: Result<oath_runtime::Forked, RuntimeError>, words: &str) {
     match result {
         Err(RuntimeError::Refused(why)) => assert!(why.contains(words), "{why}"),
@@ -1413,8 +1475,12 @@ async fn no_event_is_copied_by_a_fork() {
     let types: Vec<&str> = added.iter().map(|e| e.event_type.as_str()).collect();
     assert_eq!(types[0], "session.created");
     assert_eq!(types[1], "task.created");
+    assert_eq!(
+        types[2], "session.title.set",
+        "what it is called, as its own"
+    );
     assert!(
-        types[2..].iter().all(|t| *t == "capability.grant.issued"),
+        types[3..].iter().all(|t| *t == "capability.grant.issued"),
         "then its root's grants, and nothing else: {types:?}"
     );
     assert!(

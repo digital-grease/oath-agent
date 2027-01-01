@@ -140,6 +140,10 @@ pub enum Method {
     /// deployment's own speed.
     #[serde(rename = "session.set_speed")]
     SessionSetSpeed,
+    /// Call a session something, or take back what its person called it: the
+    /// person's act.
+    #[serde(rename = "session.set_title")]
+    SessionSetTitle,
 
     /// Answer a pending approval.
     #[serde(rename = "approval.resolve")]
@@ -398,6 +402,7 @@ impl Method {
             Self::SessionUnpinRoute => "session.unpin_route",
             Self::SessionSetReasoning => "session.set_reasoning",
             Self::SessionSetSpeed => "session.set_speed",
+            Self::SessionSetTitle => "session.set_title",
             Self::ApprovalResolve => "approval.resolve",
             Self::QuestionAnswer => "question.answer",
             Self::QuestionDecline => "question.decline",
@@ -484,6 +489,7 @@ impl Method {
             Self::SessionUnpinRoute,
             Self::SessionSetReasoning,
             Self::SessionSetSpeed,
+            Self::SessionSetTitle,
             Self::ApprovalResolve,
             Self::QuestionAnswer,
             Self::QuestionDecline,
@@ -607,6 +613,7 @@ impl Method {
                 | Self::SessionUnpinRoute
                 | Self::SessionSetReasoning
                 | Self::SessionSetSpeed
+                | Self::SessionSetTitle
                 | Self::MemoryRemember
                 | Self::MemoryForget
                 | Self::MemoryPin
@@ -686,6 +693,10 @@ pub struct SessionListParams {
     /// them. Never with `open`, since an archived session takes no turn.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub archived: bool,
+    /// Go on after an earlier answer: its `next_cursor`, as it came, with the
+    /// same filters. One this host did not give is refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
 }
 
 /// Result of [`Method::SessionList`].
@@ -693,6 +704,11 @@ pub struct SessionListParams {
 pub struct SessionListResult {
     /// The sessions.
     pub sessions: Vec<SessionSummary>,
+    /// Where the next of them are, for `cursor`; absent where these were the
+    /// last. A word of the host's own, which a client reads nothing in and
+    /// does not keep.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
 }
 
 /// Parameters for [`Method::SessionAttach`].
@@ -2145,6 +2161,10 @@ pub struct ModelListResult {
     /// lifecycle is active, since a pin to one kept only for replay would
     /// route nowhere new.
     pub models: Vec<ModelEntry>,
+    /// The reasoning level a session's turns prefer where neither it nor its
+    /// person says another; absent where the host has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_reasoning: Option<crate::dto::ReasoningEffort>,
 }
 
 /// A model, as a person picks one to pin a session to: what its
@@ -2158,6 +2178,20 @@ pub struct ModelEntry {
     pub family: String,
     /// Its version, as configured.
     pub version: String,
+    /// The reasoning levels it can be asked for, lowest first, by any of its
+    /// deployments; absent where it takes none, and from a host of a build
+    /// before this.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reasoning: Vec<crate::dto::ReasoningEffort>,
+    /// How fast its calls can be served, slowest first, by any of its
+    /// deployments; absent where each has the one speed, and from a host of a
+    /// build before this.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub speeds: Vec<crate::dto::CallSpeed>,
+    /// Whose servers it is deployed with, which a session may be held to in
+    /// place of a model; absent from a host of a build before this.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub providers: Vec<crate::dto::RouteProvider>,
 }
 
 /// Parameters for [`Method::ExtensionList`]: none, so every client asks
@@ -2695,6 +2729,33 @@ pub struct SessionSetSpeedResult {
     pub speed: Option<crate::dto::CallSpeed>,
     /// Whether this changed it: false when the session already had it,
     /// which records nothing.
+    pub changed: bool,
+}
+
+/// Parameters for [`Method::SessionSetTitle`].
+///
+/// Who calls it so is the connection's identified principal, and only for a
+/// session of theirs, one that has ended or is archived among them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct SessionSetTitleParams {
+    /// Which session.
+    pub session_id: SessionId,
+    /// What it is called from now on, whatever its agent calls it; none to
+    /// take back what its person called it, so that its agent's title is its
+    /// own again.
+    #[serde(default)]
+    pub title: Option<String>,
+}
+
+/// Result of [`Method::SessionSetTitle`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct SessionSetTitleResult {
+    /// What the session is called now, as it was stored: on one line, with
+    /// nothing in it that cannot be seen, and cut where it was long. None
+    /// where nobody calls it anything.
+    pub title: Option<String>,
+    /// Whether this changed it: false when it was called so already, which
+    /// records nothing.
     pub changed: bool,
 }
 
@@ -3601,6 +3662,9 @@ pub enum Request {
     /// See [`SessionSetSpeedParams`].
     #[serde(rename = "session.set_speed")]
     SessionSetSpeed(SessionSetSpeedParams),
+    /// See [`SessionSetTitleParams`].
+    #[serde(rename = "session.set_title")]
+    SessionSetTitle(SessionSetTitleParams),
     /// See [`MemoryRememberParams`].
     #[serde(rename = "memory.remember")]
     MemoryRemember(MemoryRememberParams),
@@ -3725,6 +3789,7 @@ impl Request {
             Self::SessionUnpinRoute(_) => Method::SessionUnpinRoute,
             Self::SessionSetReasoning(_) => Method::SessionSetReasoning,
             Self::SessionSetSpeed(_) => Method::SessionSetSpeed,
+            Self::SessionSetTitle(_) => Method::SessionSetTitle,
             Self::MemoryRemember(_) => Method::MemoryRemember,
             Self::MemoryForget(_) => Method::MemoryForget,
             Self::MemoryPin(_) => Method::MemoryPin,
@@ -3799,6 +3864,8 @@ impl Request {
                 // served are its person's to set, as its pin is.
                 | Self::SessionSetReasoning(_)
                 | Self::SessionSetSpeed(_)
+                // And so is what it is called.
+                | Self::SessionSetTitle(_)
                 | Self::MemoryRemember(_)
                 | Self::MemoryForget(_)
                 | Self::MemoryPin(_)
@@ -4016,6 +4083,9 @@ pub enum Response {
     /// See [`SessionSetSpeedResult`].
     #[serde(rename = "session.set_speed")]
     SessionSetSpeed(SessionSetSpeedResult),
+    /// See [`SessionSetTitleResult`].
+    #[serde(rename = "session.set_title")]
+    SessionSetTitle(SessionSetTitleResult),
     /// See [`MemoryActResult`].
     #[serde(rename = "memory.remember")]
     MemoryRemember(MemoryActResult),
@@ -4140,6 +4210,7 @@ impl Response {
             Self::SessionUnpinRoute(_) => Method::SessionUnpinRoute,
             Self::SessionSetReasoning(_) => Method::SessionSetReasoning,
             Self::SessionSetSpeed(_) => Method::SessionSetSpeed,
+            Self::SessionSetTitle(_) => Method::SessionSetTitle,
             Self::MemoryRemember(_) => Method::MemoryRemember,
             Self::MemoryForget => Method::MemoryForget,
             Self::MemoryPin => Method::MemoryPin,

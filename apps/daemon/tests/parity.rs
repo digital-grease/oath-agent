@@ -61,6 +61,10 @@ fn expected_events() -> Vec<&'static str> {
     ));
     for turn in 0..PROMPTS.len() {
         expected.push("session.user_message.received");
+        if turn == 0 {
+            // The session is called by its first prompt, and by no later one.
+            expected.push("session.title.set");
+        }
         expected.push("turn.started");
         if turn == 0 {
             // The task leaves CREATED once, when work first begins on it.

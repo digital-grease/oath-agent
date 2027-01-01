@@ -22,6 +22,7 @@ fn snapshot() -> oath_protocol::dto::SessionSnapshot {
     let now = oath_core::time::Timestamp::UNIX_EPOCH;
     oath_protocol::dto::SessionSnapshot {
         session: oath_protocol::dto::SessionSummary {
+            title: None,
             session_id: SESSION.parse().unwrap(),
             principal_id: oath_core::principal::LOCAL_USER,
             status: oath_protocol::dto::SessionState::Active,
@@ -38,6 +39,7 @@ fn snapshot() -> oath_protocol::dto::SessionSnapshot {
         active_tasks: Vec::new(),
         agents: Vec::new(),
         current_turn_id: None,
+        turn_waits: None,
         turn_allocation: None,
         usage: oath_protocol::dto::UsageSummary::default(),
         pending_approvals: Vec::new(),
@@ -950,6 +952,9 @@ async fn client_shows(
 
 fn model(name: &str, family: &str, version: &str) -> oath_protocol::command::ModelEntry {
     oath_protocol::command::ModelEntry {
+        reasoning: Vec::new(),
+        speeds: Vec::new(),
+        providers: Vec::new(),
         name: name.to_owned(),
         family: family.to_owned(),
         version: version.to_owned(),
@@ -958,7 +963,10 @@ fn model(name: &str, family: &str, version: &str) -> oath_protocol::command::Mod
 
 fn listed(models: Vec<oath_protocol::command::ModelEntry>) -> crate::test_host::Answer {
     Ok(oath_protocol::Response::ModelList(
-        oath_protocol::command::ModelListResult { models },
+        oath_protocol::command::ModelListResult {
+            default_reasoning: None,
+            models,
+        },
     ))
 }
 

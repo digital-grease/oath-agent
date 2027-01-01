@@ -44,6 +44,13 @@
         }
       ]
     },
+    "turn_waits": {
+      "description": "Whether that turn waits, for an answer, for another agent or for the session to go on, and runs\nnothing of its own meanwhile. Additive: absent with no turn, and from a build that does not say.",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
     "turn_allocation": {
       "description": "The allocation the session's latest root turn was admitted with, and\nwhat it has spent of it; absent for a turn recorded before allocations\nwere, and from a snapshot of a build before them.",
       "anyOf": [
@@ -302,8 +309,15 @@
             "null"
           ]
         },
+        "title": {
+          "description": "What it is called: what its person called it, else its agent, else how\nits first prompt begins. Additive, and absent where nobody has called\nit anything ([`Self::called`]).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "objective": {
-          "description": "What it is for, its objective, which is its title: the person's\nfirst prompt cut to 200 characters. Additive and absent for a session\nwith no task yet or whose records could not be read.",
+          "description": "What it is for, its objective: the person's first prompt cut to 200\ncharacters, or what its client made it with. Additive and absent for a\nsession with no task yet or whose records could not be read.",
           "type": [
             "string",
             "null"

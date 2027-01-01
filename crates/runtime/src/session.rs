@@ -990,6 +990,12 @@ pub trait SessionRuntime: Send + Sync + std::fmt::Debug {
         None
     }
 
+    /// What may be set of a session held to each model this host routes to,
+    /// as its deployments are now. None for a host that routes to none.
+    fn models_take(&self) -> Vec<crate::models::ModelTakes> {
+        Vec::new()
+    }
+
     /// The instruction files at the root of `session_id`'s folder that are
     /// not followed because no person trusts the folder, by name, the
     /// configured names read as a turn reads them: what its snapshot names
@@ -1630,6 +1636,7 @@ impl InProcessSessionRuntime {
         } else {
             self.given.taken(session_id, &received.message.files);
         }
+        self.name_by_its_first_prompt(&identity, task.id, trigger.id);
 
         // What the turn is asked: the person's words, or, for a prompt
         // invoked with none, the host's line naming what they invoked, as a
@@ -1717,6 +1724,64 @@ impl InProcessSessionRuntime {
             taints,
             invoked,
         })
+    }
+
+    /// Call a session nobody has called anything how its first prompt begins, so that it is found
+    /// in a list before its agent has said what the work is. One whose first prompt came before
+    /// titles were is called by that one, not by the one that came now. Never a reason to refuse
+    /// a prompt.
+    fn name_by_its_first_prompt(
+        &self,
+        identity: &SessionIdentity,
+        task_id: TaskId,
+        message_id: oath_core::ids::EventId,
+    ) {
+        use oath_store::EventStore as _;
+        let named = || -> RuntimeResult<()> {
+            let session_id = identity.session_id;
+            let session = session_repo::get(&self.db.reader()?, session_id)?;
+            if session.is_none_or(|session| session.title.is_some()) {
+                return Ok(());
+            }
+            let first = self.events.read(&oath_store::EventQuery {
+                event_type: oath_core::event::EventType::new("session.user_message.received").ok(),
+                limit: Some(1),
+                ..oath_store::EventQuery::for_session(session_id)
+            })?;
+            let Some(DomainEvent::UserMessageReceived(first)) =
+                first.first().map(|event| &event.payload)
+            else {
+                return Ok(());
+            };
+            let words = match &first.content {
+                oath_core::event::ContentRef::Inline { text, .. } => text.as_str(),
+                oath_core::event::ContentRef::Artifact { digest_text, .. } => digest_text
+                    .split_once(", beginning: ")
+                    .map_or(digest_text.as_str(), |(_, words)| words),
+            };
+            let Some(title) = oath_core::session::title_of_prompt(words) else {
+                return Ok(());
+            };
+            crate::titles::give(
+                &self.writer,
+                session_id,
+                oath_core::session::TitleGiver::Prompt,
+                Some(&title),
+                self.clock.now(),
+                |builder| {
+                    builder
+                        .principal(identity.principal_id)
+                        .task(task_id)
+                        .agent(identity.agent_id)
+                        .caused_by(message_id)
+                },
+            )?;
+            Ok(())
+        };
+        if let Err(error) = named() {
+            tracing::warn!(session_id = %identity.session_id, %error,
+                "a session could not be called by its first prompt");
+        }
     }
 
     /// What follows once a person's message is recorded: its files are taken, and the links its
@@ -6297,6 +6362,10 @@ impl SessionRuntime for InProcessSessionRuntime {
         self.config.held.now().reasoning
     }
 
+    fn models_take(&self) -> Vec<crate::models::ModelTakes> {
+        crate::models::takes(&self.models.now().router)
+    }
+
     fn pending_sign_ins(&self, session_id: SessionId) -> RuntimeResult<Vec<PendingSignIn>> {
         Self::pending_sign_ins(self, session_id)
     }
@@ -7991,6 +8060,7 @@ impl InProcessSessionRuntime {
             route_pin: None,
             reasoning: None,
             speed: None,
+            title: None,
         };
         // The root's budget: the per-turn limits this host configures and the
         // bounds on its children. Its instance and its task name the same

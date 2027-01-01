@@ -90,6 +90,10 @@ pub struct TaskStateProposal {
     /// [`TaskStateProposal::validate`] against the plan versions the host says
     /// exist.
     pub current_plan_ref: Option<TaskPlanRef>,
+    /// What the session is to be called, which is nothing of the task's state: the host gives it
+    /// to the session, and only from its own agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
     // `active_constraint_ids` is absent and stays absent: a runtime constraint
     // is created by the host from a denial or a discovery, never proposed by a
     // model.
@@ -187,6 +191,7 @@ impl TaskStateProposal {
             active_symbols: None,
             unresolved: None,
             current_plan_ref: None,
+            title: None,
         }
     }
 

@@ -2112,6 +2112,51 @@ pub(crate) fn record_health(
     Ok(())
 }
 
+/// What may be set of a session held to one model: what any deployment of it takes, since a turn is
+/// routed among them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelTakes {
+    /// The model, by its configured name.
+    pub model: String,
+    /// The reasoning levels, lowest first.
+    pub reasoning: Vec<oath_core::inference::ReasoningIntensity>,
+    /// The speeds, slowest first; none where each deployment has the one.
+    pub speeds: Vec<oath_core::inference::Speed>,
+    /// Whose servers it is deployed with.
+    pub providers: Vec<oath_core::inference::ProviderKind>,
+}
+
+/// What each model `router` routes to takes, in the order it has them.
+pub(crate) fn takes(router: &oath_inference::Router) -> Vec<ModelTakes> {
+    use oath_core::inference::{ReasoningIntensity, Speed};
+    let mut all: Vec<ModelTakes> = Vec::new();
+    for entry in router.registry().deployments() {
+        let at = all.iter().position(|one| one.model == entry.model.name);
+        let at = at.unwrap_or_else(|| {
+            all.push(ModelTakes {
+                model: entry.model.name.clone(),
+                reasoning: Vec::new(),
+                speeds: Vec::new(),
+                providers: Vec::new(),
+            });
+            all.len() - 1
+        });
+        let one = &mut all[at];
+        let levels = entry.adapter.constraints().supported_reasoning;
+        let speeds = entry.adapter.speeds();
+        one.reasoning = (ReasoningIntensity::ALL.into_iter())
+            .filter(|level| one.reasoning.contains(level) || levels.contains(level))
+            .collect();
+        one.speeds = (Speed::ALL.into_iter())
+            .filter(|speed| one.speeds.contains(speed) || speeds.contains(speed))
+            .collect();
+        if !one.providers.contains(&entry.deployment.provider) {
+            one.providers.push(entry.deployment.provider);
+        }
+    }
+    all
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

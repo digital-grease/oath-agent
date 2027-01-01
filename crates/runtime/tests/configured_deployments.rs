@@ -3063,6 +3063,22 @@ async fn a_turn_asks_the_hosts_level_then_the_sessions_and_the_nearest_one_offer
     let rt = lab.runtime_preferring(Medium, None);
     let acts = authority(&lab).with_default_reasoning(Some(Medium));
     let person = oath_core::principal::LOCAL_USER;
+    // What a person may choose among is what the deployment takes, each in order.
+    let [takes] = &rt.models_take()[..] else {
+        panic!("one model");
+    };
+    assert_eq!(takes.reasoning, [Off, Low, Medium, High]);
+    assert_eq!(
+        takes.speeds,
+        [
+            oath_core::inference::Speed::Standard,
+            oath_core::inference::Speed::Fast
+        ]
+    );
+    assert_eq!(
+        takes.providers,
+        [oath_core::inference::ProviderKind::Anthropic]
+    );
     let session = rt.create_session("work").await.unwrap();
     let prompt = |text: &'static str| {
         let rt = &rt;

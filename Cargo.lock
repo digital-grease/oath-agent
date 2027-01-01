@@ -2963,6 +2963,7 @@ dependencies = [
  "oath-runtime",
  "oath-store",
  "oath-telemetry",
+ "rusqlite",
  "serde",
  "serde_json",
  "tempfile",

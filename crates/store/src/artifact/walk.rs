@@ -347,6 +347,7 @@ pub const NAMES_NO_ARTIFACT: &[(&str, &str, &str)] = &[
     ("sandboxes", "spec", "a sandbox's specification"),
     ("sessions", "speed", "a person's speed"),
     ("sessions", "route_pin", "a person's pin"),
+    ("sessions", "title", "a line of words by each who named it"),
     (
         "sessions",
         "reasoning",

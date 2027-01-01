@@ -29,7 +29,7 @@ use oath_core::ids::{
     WrittenId, short_form, unminted,
 };
 use oath_protocol::command::{
-    GrantListParams, PolicyRulesParams, Request, Response, SessionListParams,
+    GrantListParams, PolicyRulesParams, Request, Response, SessionListParams, SessionListResult,
 };
 use oath_protocol::dto::SessionSummary;
 use oath_protocol::transport::Endpoint;
@@ -226,8 +226,8 @@ fn session_candidate(summary: &SessionSummary, here: bool) -> Candidate<SessionI
         about: format!(
             "{}  {}",
             summary.workspace.as_deref().unwrap_or("-"),
-            summary.objective.as_deref().map_or_else(
-                || "(no objective)".to_owned(),
+            summary.called().map_or_else(
+                || "(no title)".to_owned(),
                 |o| oath_tui::render::cut(o, oath_tui::render::LISTED_OBJECTIVE)
             )
         ),
@@ -252,12 +252,53 @@ pub(crate) fn list_sessions(
     remote: Option<&Endpoint>,
     params: SessionListParams,
 ) -> Result<Vec<SessionSummary>, CliError> {
+    Ok(list_some(cli, remote, params)?.0)
+}
+
+/// How many sessions are asked for at once: an answer is one frame, which has a
+/// longest, and a person may have any number of sessions.
+const AT_ONCE: u32 = 500;
+
+/// The same, and whether there are more than `params` asks for.
+pub(crate) fn list_some(
+    cli: &Cli,
+    remote: Option<&Endpoint>,
+    mut params: SessionListParams,
+) -> Result<(Vec<SessionSummary>, bool), CliError> {
+    let most = params.limit.unwrap_or(oath_daemon::listing::DEFAULT_LIMIT);
+    let mut sessions = Vec::new();
+    loop {
+        let so_far = u32::try_from(sessions.len()).unwrap_or(u32::MAX);
+        params.limit = Some(most.saturating_sub(so_far).min(AT_ONCE));
+        let mut listed = list_part(cli, remote, params.clone())?;
+        // A daemon of an earlier build has no cursor to give, and gives as many as it is asked for at once.
+        let is_cut = usize::try_from(AT_ONCE).is_ok_and(|all| listed.sessions.len() == all);
+        if listed.next_cursor.is_none() && params.cursor.is_none() && is_cut && most > AT_ONCE {
+            params.limit = Some(most);
+            listed = list_part(cli, remote, params.clone())?;
+        }
+        let none = listed.sessions.is_empty();
+        sessions.extend(listed.sessions);
+        let more = listed.next_cursor.is_some();
+        if !more || none || sessions.len() >= usize::try_from(most).unwrap_or(usize::MAX) {
+            return Ok((sessions, more));
+        }
+        params.cursor = listed.next_cursor;
+    }
+}
+
+/// One answer's worth of them.
+fn list_part(
+    cli: &Cli,
+    remote: Option<&Endpoint>,
+    params: SessionListParams,
+) -> Result<SessionListResult, CliError> {
     match remote {
         Some(endpoint) => {
             match crate::block_on_client(endpoint, |client| async move {
                 client.call(Request::SessionList(params)).await
             })? {
-                Response::SessionList(listed) => Ok(listed.sessions),
+                Response::SessionList(listed) => Ok(listed),
                 other => Err(CliError::UnexpectedResponse {
                     method: other.method().as_str(),
                 }),

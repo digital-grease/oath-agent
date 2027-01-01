@@ -50,7 +50,7 @@
 //!   restoring nothing, and the restore shown as a tool call with each restored text file's
 //!   difference. The editor's session keeps its identity and works in the session the host's
 //!   `continued_in` names, the fork after an undo and the original after a redo: every
-//!   prompt, cancel, answer and model pin goes there, and the editor's delete archives it,
+//!   prompt, cancel, answer, option and title goes there, and the editor's delete archives it,
 //!   never an archived original, followed again on every reconnect and `session/load`; a
 //!   continuation that was deleted refuses every request, naming it.
 //!
@@ -64,9 +64,16 @@
 //!   session closed is closed before it is loaded again. What an editor is told
 //!   of a session comes after the answer that opened it, and what a prompt came
 //!   to after everything its turn showed.
+//! - A session's model, reasoning level and speed are its options, each a list of what the
+//!   models it may reach take, known before it is there and set as it is opened; its title
+//!   is its person's, its agent's or its first prompt's. Another client's change of any of
+//!   them is told, and an editor's own in its answer alone.
+//! - The editor's list goes on by a cursor to its end.
+//! - What is asked of the session itself, `/status`, `/pause`, `/title` and the rest, is
+//!   answered by the host and never sent to the agent, and a command that takes no file is
+//!   refused with one.
 //! - A session whose folder no longer exists loads read only: its history
-//!   shown, every prompt refused naming the folder, and the editor's list,
-//!   which titles each session with its objective, marking it.
+//!   shown, every prompt refused naming the folder, and the editor's list marking it.
 //!
 //! It never calls the editor's file or terminal methods: the agent keeps its own tools,
 //! under the host's one privilege system, and it has no more reach into the host than the
@@ -87,7 +94,9 @@ use oath_protocol::client::{Client, EventStream};
 use tokio::io::{AsyncRead, AsyncWrite, BufReader};
 
 mod adapter;
+mod commands;
 mod giving;
+mod options;
 mod page;
 mod rpc;
 mod session;

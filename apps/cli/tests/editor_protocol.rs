@@ -208,6 +208,7 @@ async fn one_request_is_cancelled_and_nothing_beside_it() {
             workspace: None,
             open: true,
             archived: false,
+            cursor: None,
         }))
         .await
         .unwrap()

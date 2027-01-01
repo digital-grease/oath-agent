@@ -1472,6 +1472,25 @@ pub struct SessionSpeedSet {
     pub set_by: PrincipalId,
 }
 
+/// A session was called something: by its person, its agent, or its first prompt, or its person
+/// took back what they called it. On the session's stream, attributed to whoever did; calling it
+/// what it is called already records nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct SessionTitleSet {
+    /// The session.
+    pub session_id: SessionId,
+    /// Who called it something.
+    pub given_by: crate::session::TitleGiver,
+    /// What they call it now; absent where its person took theirs back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// What the session is called from now on, whoever's word that is; absent where nobody's is
+    /// left.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub called: Option<String>,
+}
+
 /// A person paused a session: `ACTIVE` to `PAUSED`. On the session's stream,
 /// attributed to the person.
 ///
@@ -5403,6 +5422,9 @@ pub enum DomainEvent {
     /// See [`SessionSpeedSet`].
     #[serde(rename = "session.speed.set")]
     SessionSpeedSet(SessionSpeedSet),
+    /// See [`SessionTitleSet`].
+    #[serde(rename = "session.title.set")]
+    SessionTitleSet(SessionTitleSet),
     /// See [`SessionPaused`].
     #[serde(rename = "session.paused")]
     SessionPaused(SessionPaused),
@@ -5654,6 +5676,7 @@ impl DomainEvent {
             Self::SessionRouteUnpinned(_) => "session.route.unpinned",
             Self::SessionReasoningSet(_) => "session.reasoning.set",
             Self::SessionSpeedSet(_) => "session.speed.set",
+            Self::SessionTitleSet(_) => "session.title.set",
             Self::TurnMessageReceived(_) => "turn.message.received",
             Self::TurnMessageHeard(_) => "turn.message.heard",
             Self::TurnMessageWithdrawn(_) => "turn.message.withdrawn",
@@ -6996,6 +7019,12 @@ mod tests {
                 speed: Some(crate::inference::Speed::Fast),
                 set_by: crate::principal::LOCAL_USER,
             }),
+            DomainEvent::SessionTitleSet(SessionTitleSet {
+                session_id: SessionId::generate(),
+                given_by: crate::session::TitleGiver::Agent,
+                title: Some("Wait longer at sign-in".into()),
+                called: Some("Sign-in".into()),
+            }),
             DomainEvent::SessionPaused(SessionPaused {
                 session_id: SessionId::generate(),
                 paused_by: crate::principal::LOCAL_USER,
@@ -7693,11 +7722,12 @@ mod tests {
                 DomainEvent::SettingStopped(_) => 192,
                 DomainEvent::SettingChecked(_) => 193,
                 DomainEvent::EditorServerForgotten(_) => 194,
+                DomainEvent::SessionTitleSet(_) => 195,
             }
         }
         let listed: std::collections::BTreeSet<usize> =
             all_variants().iter().map(ordinal).collect();
-        assert_eq!(listed.len(), 194);
+        assert_eq!(listed.len(), 195);
     }
 
     // What a person is told of a cover that changed says what happened to which
@@ -8033,7 +8063,7 @@ mod tests {
     fn the_emitted_event_set_is_complete() {
         // `all_variants` holds one of every event in the catalog; a new event
         // joins it and raises the count.
-        assert_eq!(all_variants().len(), 194);
+        assert_eq!(all_variants().len(), 195);
     }
 
     #[test]
@@ -8276,6 +8306,7 @@ mod tests {
                 "session.route.pinned",
                 "session.route.unpinned",
                 "session.speed.set",
+                "session.title.set",
                 "session.unarchived",
                 "session.user_message.received",
                 "setting.applied",

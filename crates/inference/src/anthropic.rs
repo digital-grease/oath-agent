@@ -931,8 +931,9 @@ impl AnthropicAdapter {
         access: Access,
         transport: Arc<dyn HttpTransport>,
     ) -> Self {
+        let at = ClaudeAt::of(&deployment.endpoint);
         Self {
-            at: ClaudeAt::of(&deployment.endpoint),
+            at,
             workspace: None,
             deployment,
             access,
@@ -945,7 +946,7 @@ impl AnthropicAdapter {
             counts: AtomicBool::new(true),
             refused: fitting::Refused::default(),
             files: crate::files::Refusals::default(),
-            asks: crate::serving::Asks::default(),
+            asks: crate::serving::Asks::default().at_one_speed(!at.hurries()),
             off_between_tools: AtomicBool::new(false),
         }
     }
@@ -962,7 +963,7 @@ impl AnthropicAdapter {
     /// the settings beside it.
     #[must_use]
     pub fn served_as(mut self, serving: crate::serving::Serving) -> Self {
-        self.asks = crate::serving::Asks::of(serving);
+        self.asks = crate::serving::Asks::of(serving).at_one_speed(!self.at.hurries());
         self
     }
 
@@ -2880,6 +2881,10 @@ impl ProviderAdapter for AnthropicAdapter {
     fn costs_at_most(&self, speed: Option<oath_core::inference::Speed>) -> u32 {
         self.asks
             .costs_at_most(speed, crate::serving::Wire::Anthropic)
+    }
+
+    fn speeds(&self) -> &'static [oath_core::inference::Speed] {
+        self.asks.speeds(crate::serving::Wire::Anthropic)
     }
 
     fn searches(&self) -> crate::search::Searches {

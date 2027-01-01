@@ -545,6 +545,15 @@ pub enum StateMutation {
         /// The speed, who set it and when, or none for each deployment's own.
         speed: Option<oath_core::session::SessionSpeed>,
     },
+    /// Set what a session is called, by each who calls it something. Commits with
+    /// `session.title.set`, as decided upon what it was called within the same commit
+    /// ([`EventWriter::commit_deciding`]), so that nobody's word is lost.
+    SetSessionTitle {
+        /// The session.
+        session_id: oath_core::ids::SessionId,
+        /// What it is called now.
+        title: Box<oath_core::session::SessionTitle>,
+    },
     /// Record a grant the host minted.
     ///
     /// Commits with `capability.grant.issued`. Build both from one
@@ -2264,6 +2273,9 @@ fn apply_mutation(
         }
         StateMutation::SetSessionSpeed { session_id, speed } => {
             session::set_speed(tx, *session_id, speed.as_ref(), now)?;
+        }
+        StateMutation::SetSessionTitle { session_id, title } => {
+            session::set_title(tx, *session_id, title, now)?;
         }
         StateMutation::SetProjectionOffset {
             projector,

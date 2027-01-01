@@ -95,11 +95,11 @@ pub fn build(
     // match can be a dead turn that would be reported as current for the rest
     // of the session's life. WAITING counts: it is a live state, and a turn
     // waiting on an approval is the session's current turn.
-    let current_turn_id = session_repo::list_turns(&reader, session_id)?
+    let current_turn = session_repo::list_turns(&reader, session_id)?
         .into_iter()
         .rev()
-        .find(|turn| matches!(turn.status, TurnStatus::Running | TurnStatus::Waiting))
-        .map(|turn| turn.id);
+        .find(|turn| matches!(turn.status, TurnStatus::Running | TurnStatus::Waiting));
+    let current_turn_id = current_turn.as_ref().map(|turn| turn.id);
 
     let route_pin = session
         .route_pin
@@ -144,6 +144,7 @@ pub fn build(
         active_tasks,
         agents,
         current_turn_id,
+        turn_waits: current_turn.map(|turn| turn.status == TurnStatus::Waiting),
         turn_allocation: turn_allocation(db, events, &session, current_turn_id)?,
         usage,
         pending_approvals: oath_store::repository::approval::list_pending_for_session(

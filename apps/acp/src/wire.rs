@@ -83,6 +83,43 @@ pub(crate) struct NewSessionRequest {
     /// The MCP servers the editor configured.
     #[serde(default)]
     pub(crate) mcp_servers: Vec<Value>,
+    /// What its options are to be as it starts.
+    #[serde(default)]
+    pub(crate) config_options: Vec<InitialOption>,
+}
+
+/// What one of a session's options is to be as it is opened.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct InitialOption {
+    /// Which option.
+    pub(crate) config_id: String,
+    /// `boolean`, for a value that is one; absent for a value's id.
+    #[serde(default, rename = "type")]
+    pub(crate) kind: Option<String>,
+    /// The value.
+    pub(crate) value: Value,
+}
+
+/// `session/options`' parameters.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SessionOptionsRequest {
+    /// The folder the session would work in, absolute.
+    pub(crate) cwd: String,
+    /// The session, where it is one there is.
+    #[serde(default)]
+    pub(crate) session_id: Option<String>,
+}
+
+/// `session/set_title`'s parameters.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SetTitleRequest {
+    /// Which session.
+    pub(crate) session_id: String,
+    /// What to call it.
+    pub(crate) title: String,
 }
 
 /// `session/load`'s and `session/resume`'s parameters.
@@ -97,6 +134,9 @@ pub(crate) struct ReopenSessionRequest {
     /// passes none.
     #[serde(default)]
     pub(crate) mcp_servers: Option<Vec<Value>>,
+    /// What its options are to be from now on, over what they were.
+    #[serde(default)]
+    pub(crate) config_options: Vec<InitialOption>,
 }
 
 /// `session/list`'s parameters.
@@ -106,7 +146,7 @@ pub(crate) struct ListSessionsRequest {
     /// Only the sessions working in this folder.
     #[serde(default)]
     pub(crate) cwd: Option<String>,
-    /// Where a previous page ended; this adapter sends one page.
+    /// Where a previous page ended, as its answer said.
     #[serde(default)]
     pub(crate) cursor: Option<String>,
 }
@@ -137,6 +177,9 @@ pub(crate) struct SetConfigOptionRequest {
     pub(crate) session_id: String,
     /// Which option.
     pub(crate) config_id: String,
+    /// `boolean`, for a value that is one; absent for a value's id.
+    #[serde(default, rename = "type")]
+    pub(crate) kind: Option<String>,
     /// The value chosen: a select's value's id.
     pub(crate) value: Value,
 }
@@ -225,6 +268,10 @@ pub(crate) struct SessionCapabilities {
     pub(crate) close: Marker,
     /// `session/delete`, which archives the session.
     pub(crate) delete: Marker,
+    /// `session/options`, and options given with a session that is opened.
+    pub(crate) options: Marker,
+    /// `session/set_title`.
+    pub(crate) title: Marker,
 }
 
 /// A capability that is offered: an empty object.
@@ -248,6 +295,13 @@ pub(crate) struct NewSessionResponse {
 pub(crate) struct ConfigOptionsResponse {
     /// The session's options, all of them.
     pub(crate) config_options: Vec<ConfigOption>,
+}
+
+/// `session/set_title`'s result.
+#[derive(Debug, Serialize)]
+pub(crate) struct SetTitleResponse {
+    /// The title as it is stored.
+    pub(crate) title: String,
 }
 
 /// One of a session's options: a choice among values.
@@ -284,12 +338,15 @@ pub(crate) struct ConfigValue {
     pub(crate) description: Option<String>,
 }
 
-/// `session/list`'s result: one page, with no cursor after it.
+/// `session/list`'s result.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ListSessionsResponse {
     /// The sessions.
     pub(crate) sessions: Vec<SessionInfo>,
+    /// Where the next of them are; absent where these were the last.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) next_cursor: Option<String>,
 }
 
 /// A session, as a list shows it.
@@ -300,7 +357,7 @@ pub(crate) struct SessionInfo {
     pub(crate) session_id: String,
     /// The folder it works in.
     pub(crate) cwd: String,
-    /// Its title: its objective, marked when its folder no longer exists.
+    /// What it is called, marked when its folder no longer exists.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) title: Option<String>,
     /// When it last changed.
@@ -402,6 +459,21 @@ pub(crate) enum SessionUpdate {
         /// Every command, in place of those offered before.
         #[serde(rename = "availableCommands")]
         available_commands: Vec<AvailableCommand>,
+    },
+    /// The session's options, one of which changed.
+    ConfigOptionUpdate {
+        /// All of them, in place of those shown before.
+        #[serde(rename = "configOptions")]
+        config_options: Vec<ConfigOption>,
+    },
+    /// What a list of sessions shows of it, where that changed.
+    SessionInfoUpdate {
+        /// What it is called now; none within for nothing any more.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        title: Option<Option<String>>,
+        /// When something last happened in it.
+        #[serde(rename = "updatedAt", skip_serializing_if = "Option::is_none")]
+        updated_at: Option<String>,
     },
 }
 

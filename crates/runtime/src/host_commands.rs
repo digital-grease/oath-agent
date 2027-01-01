@@ -712,6 +712,38 @@ impl HostAuthority {
         Ok((own, true))
     }
 
+    /// Call `session_id` `title`, as its person, or, with none, take back what they called it, so
+    /// that it is called what its agent calls it again. Returns what it is called by each, and
+    /// whether this changed it. An ended session and an archived one may be named too, since both
+    /// are listed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::SessionNotFound`] for an unknown session, and
+    /// [`RuntimeError::Refused`] for another principal's session or a title that says nothing.
+    pub fn set_title(
+        &self,
+        by: PrincipalId,
+        session_id: SessionId,
+        title: Option<&str>,
+    ) -> RuntimeResult<(oath_core::session::SessionTitle, bool)> {
+        let session = session_repo::get(&self.db.reader()?, session_id)?
+            .ok_or(RuntimeError::SessionNotFound(session_id))?;
+        if session.principal_id != by {
+            return Err(RuntimeError::Refused(
+                "the session is another principal's to name".to_owned(),
+            ));
+        }
+        crate::titles::give(
+            &self.writer,
+            session_id,
+            oath_core::session::TitleGiver::Person,
+            title,
+            self.clock.now(),
+            |builder| builder.principal(by),
+        )
+    }
+
     /// Settle an operation whose outcome is `UNKNOWN`, as `by` says it
     /// went: the one move out of `UNKNOWN`, the person's act recorded with
     /// their principal as `operation.resolved`. The operation becomes

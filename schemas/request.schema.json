@@ -973,6 +973,23 @@
       ]
     },
     {
+      "description": "See [`SessionSetTitleParams`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "session.set_title"
+        },
+        "params": {
+          "$ref": "#/$defs/SessionSetTitleParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ]
+    },
+    {
       "description": "See [`MemoryRememberParams`].",
       "type": "object",
       "properties": {
@@ -1466,6 +1483,13 @@
         "archived": {
           "description": "Archived sessions as well. Absent or false: a person's listing hides\nthem. Never with `open`, since an archived session takes no turn.",
           "type": "boolean"
+        },
+        "cursor": {
+          "description": "Go on after an earlier answer: its `next_cursor`, as it came, with the\nsame filters. One this host did not give is refused.",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       }
     },
@@ -3506,6 +3530,27 @@
           "type": "string",
           "const": "ULTRAFAST"
         }
+      ]
+    },
+    "SessionSetTitleParams": {
+      "description": "Parameters for [`Method::SessionSetTitle`].\n\nWho calls it so is the connection's identified principal, and only for a\nsession of theirs, one that has ended or is archived among them.",
+      "type": "object",
+      "properties": {
+        "session_id": {
+          "description": "Which session.",
+          "$ref": "#/$defs/SessionId"
+        },
+        "title": {
+          "description": "What it is called from now on, whatever its agent calls it; none to\ntake back what its person called it, so that its agent's title is its\nown again.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "session_id"
       ]
     },
     "MemoryRememberParams": {

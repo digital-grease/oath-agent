@@ -358,6 +358,7 @@ fn a_session_forked_from_or_running_a_process_is_refused_and_left_whole() {
                     route_pin: None,
                     reasoning: None,
                     speed: None,
+                    title: None,
                 },
             ))],
         )

@@ -27,7 +27,7 @@ const ENTITY: &str = "session";
 const COLUMNS: &str = "id, principal_id, root_agent_id, status, lifecycle, \
                        parent_session_id, fork_event_id, fork_global_seq, current_task_id, \
                        active_worker_id, created_at, updated_at, version, route_pin, \
-                       archived_from, reasoning, speed";
+                       archived_from, reasoning, speed, title";
 
 /// Insert a new session.
 ///
@@ -40,8 +40,9 @@ pub(crate) fn insert(tx: &Transaction<'_>, session: &Session) -> StoreResult<()>
         "INSERT INTO sessions (id, principal_id, root_agent_id, status, lifecycle,
                                parent_session_id, fork_event_id, fork_global_seq,
                                current_task_id, active_worker_id, created_at, updated_at,
-                               version, route_pin, archived_from, reasoning, speed)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+                               version, route_pin, archived_from, reasoning, speed, title)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
+                 ?18)",
         params![
             session.id.to_string(),
             session.principal_id.to_string(),
@@ -79,6 +80,7 @@ pub(crate) fn insert(tx: &Transaction<'_>, session: &Session) -> StoreResult<()>
                 .as_ref()
                 .map(|speed| json_to_sql(TABLE, "speed", speed))
                 .transpose()?,
+            title_to_sql(session.title.as_ref())?,
         ],
     );
     match result {
@@ -293,6 +295,47 @@ pub(crate) fn set_speed(
     }
 }
 
+/// A session's title as its column holds it: none where nobody calls it anything.
+fn title_to_sql(title: Option<&oath_core::session::SessionTitle>) -> StoreResult<Option<String>> {
+    title
+        .filter(|title| title.called().is_some())
+        .map(|title| json_to_sql(TABLE, "title", title))
+        .transpose()
+}
+
+/// Set what a session is called, by each who calls it something. Commits with
+/// `session.title.set`.
+///
+/// Not versioned against the runtime's own updates of the session, as a pin is not
+/// ([`set_route_pin`]).
+///
+/// # Errors
+///
+/// Returns [`crate::StoreError::NotFound`] for an unknown session.
+pub(crate) fn set_title(
+    tx: &Transaction<'_>,
+    session_id: SessionId,
+    title: &oath_core::session::SessionTitle,
+    now: Timestamp,
+) -> StoreResult<()> {
+    let changed = tx.execute(
+        "UPDATE sessions SET title = ?1, updated_at = ?2 WHERE id = ?3",
+        params![
+            title_to_sql(Some(title))?,
+            now.to_rfc3339(),
+            session_id.to_string(),
+        ],
+    )?;
+    if changed == 1 {
+        Ok(())
+    } else {
+        Err(StoreError::NotFound {
+            entity: ENTITY,
+            id: session_id.to_string(),
+        })
+    }
+}
+
 /// Read one session.
 ///
 /// # Errors
@@ -468,7 +511,9 @@ pub struct ListedSession {
 /// even when its record cannot be read whole, so that one damaged record
 /// does not hide the rest, with how many were left out because not even their
 /// identity, principal, status or times could be read: those a listing cannot
-/// name at all.
+/// name at all. With `after`, those that come after that one, which a list so
+/// long that it is read in parts goes on from: by when each was created, which
+/// nothing done meanwhile changes.
 ///
 /// # Errors
 ///
@@ -480,6 +525,7 @@ pub fn list_tolerating(
     principal_id: Option<PrincipalId>,
     open_only: bool,
     archived: bool,
+    after: Option<(Timestamp, SessionId)>,
     limit: u32,
 ) -> StoreResult<(Vec<ListedSession>, u64)> {
     // The latest of each turn's end, or its start while it runs: the
@@ -493,6 +539,7 @@ pub fn list_tolerating(
            AND (?2 IS NULL OR principal_id = ?2)
            AND (?3 = 0 OR status IN ('CREATED', 'ACTIVE', 'PAUSED'))
            AND (?4 = 1 OR status <> 'ARCHIVED')
+           AND (?6 IS NULL OR created_at < ?6 OR (created_at = ?6 AND id < ?7))
          ORDER BY created_at DESC, id DESC LIMIT ?5"
     ))?;
     let mut rows = statement.query(params![
@@ -500,7 +547,9 @@ pub fn list_tolerating(
         principal_id.map(|id| id.to_string()),
         open_only,
         archived,
-        limit
+        limit,
+        after.map(|(created, _)| created.to_rfc3339()),
+        after.map(|(_, id)| id.to_string()),
     ])?;
     let mut out = Vec::new();
     let mut left_out = 0u64;
@@ -618,6 +667,9 @@ fn from_row(row: &rusqlite::Row<'_>) -> StoreResult<Session> {
             .transpose()?,
         speed: opt_text(row, 16)?
             .map(|raw| json_from_sql(TABLE, "speed", &raw))
+            .transpose()?,
+        title: opt_text(row, 17)?
+            .map(|raw| json_from_sql(TABLE, "title", &raw))
             .transpose()?,
     })
 }

@@ -949,6 +949,23 @@
       ]
     },
     {
+      "description": "See [`SessionSetTitleResult`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "session.set_title"
+        },
+        "result": {
+          "$ref": "#/$defs/SessionSetTitleResult"
+        }
+      },
+      "required": [
+        "method",
+        "result"
+      ]
+    },
+    {
       "description": "See [`MemoryActResult`].",
       "type": "object",
       "properties": {
@@ -1416,8 +1433,15 @@
             "null"
           ]
         },
+        "title": {
+          "description": "What it is called: what its person called it, else its agent, else how\nits first prompt begins. Additive, and absent where nobody has called\nit anything ([`Self::called`]).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "objective": {
-          "description": "What it is for, its objective, which is its title: the person's\nfirst prompt cut to 200 characters. Additive and absent for a session\nwith no task yet or whose records could not be read.",
+          "description": "What it is for, its objective: the person's first prompt cut to 200\ncharacters, or what its client made it with. Additive and absent for a\nsession with no task yet or whose records could not be read.",
           "type": [
             "string",
             "null"
@@ -1797,6 +1821,13 @@
           "items": {
             "$ref": "#/$defs/SessionSummary"
           }
+        },
+        "next_cursor": {
+          "description": "Where the next of them are, for `cursor`; absent where these were the\nlast. A word of the host's own, which a client reads nothing in and\ndoes not keep.",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
@@ -1863,6 +1894,13 @@
             {
               "type": "null"
             }
+          ]
+        },
+        "turn_waits": {
+          "description": "Whether that turn waits, for an answer, for another agent or for the session to go on, and runs\nnothing of its own meanwhile. Additive: absent with no turn, and from a build that does not say.",
+          "type": [
+            "boolean",
+            "null"
           ]
         },
         "turn_allocation": {
@@ -7660,6 +7698,17 @@
           "items": {
             "$ref": "#/$defs/ModelEntry"
           }
+        },
+        "default_reasoning": {
+          "description": "The reasoning level a session's turns prefer where neither it nor its\nperson says another; absent where the host has none.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ReasoningEffort"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
@@ -7681,6 +7730,27 @@
         "version": {
           "description": "Its version, as configured.",
           "type": "string"
+        },
+        "reasoning": {
+          "description": "The reasoning levels it can be asked for, lowest first, by any of its\ndeployments; absent where it takes none, and from a host of a build\nbefore this.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ReasoningEffort"
+          }
+        },
+        "speeds": {
+          "description": "How fast its calls can be served, slowest first, by any of its\ndeployments; absent where each has the one speed, and from a host of a\nbuild before this.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/CallSpeed"
+          }
+        },
+        "providers": {
+          "description": "Whose servers it is deployed with, which a session may be held to in\nplace of a model; absent from a host of a build before this.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RouteProvider"
+          }
         }
       },
       "required": [
@@ -8620,6 +8690,26 @@
         },
         "changed": {
           "description": "Whether this changed it: false when the session already had it,\nwhich records nothing.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "changed"
+      ]
+    },
+    "SessionSetTitleResult": {
+      "description": "Result of [`Method::SessionSetTitle`].",
+      "type": "object",
+      "properties": {
+        "title": {
+          "description": "What the session is called now, as it was stored: on one line, with\nnothing in it that cannot be seen, and cut where it was long. None\nwhere nobody calls it anything.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "changed": {
+          "description": "Whether this changed it: false when it was called so already, which\nrecords nothing.",
           "type": "boolean"
         }
       },

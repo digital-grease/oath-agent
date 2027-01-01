@@ -7157,7 +7157,7 @@ fn a_collection_killed_after_its_commit_leaves_blobs_a_later_start_removes() {
     assert!(blob_files(&lab).iter().all(|key| named.contains(key)));
 }
 
-/// A turn's command meeting a store error at its `n`th commit: the command
+/// A turn's command meeting a store error once its turn is under way: the command
 /// fails, saying why, with nothing half-written, and the next host recovers.
 fn a_store_error_stops_the_host_honestly(action: &str, says: &str) {
     let lab = Lab::new();
@@ -7168,7 +7168,7 @@ fn a_store_error_stops_the_host_honestly(action: &str, says: &str) {
     let arguments = lab.turn_arguments("prompt", session, &[touch_sent(), answer("done")]);
     let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
     let before = lab.events().len();
-    let output = lab.oath(&arguments, Some(&format!("store.commit#6={action}")));
+    let output = lab.oath(&arguments, Some(&format!("store.commit#7={action}")));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         stderr.contains("failpoint store.commit reached; failing"),
@@ -7176,7 +7176,8 @@ fn a_store_error_stops_the_host_honestly(action: &str, says: &str) {
     );
     assert_eq!(output.status.code(), Some(1), "it stops, and says so");
     assert!(stderr.contains(says), "{stderr}");
-    // Every write failed from the sixth commit on, as on a full disk: the
+    // Every write failed from the seventh commit on, the first prompt's own
+    // naming of its session being one, as on a full disk: the
     // turn could not record its own end, and nothing of a failed commit
     // stands.
     let turn = first_turn(&lab, session);

@@ -320,16 +320,24 @@ async fn an_editor_is_offered_each_prompt_as_a_command_and_runs_it_as_the_person
     assert_eq!(
         names,
         [
+            "archive",
             "browser",
+            "context",
+            "fork",
             "next",
             "now",
+            "pause",
             "programs",
             "proposals",
             "redo",
+            "resume",
             "servers",
+            "status",
             "tell",
+            "title",
             "undo",
-            "waiting"
+            "usage",
+            "waiting",
         ],
         "no server reached yet"
     );
@@ -380,6 +388,31 @@ async fn an_editor_is_offered_each_prompt_as_a_command_and_runs_it_as_the_person
         .await;
     assert!(editor.answer(id, &mut Vec::new()).await.is_err());
     assert_eq!(got(&seen).len(), 1);
+
+    // Stopped in another client, it is offered no more, with no prompt between.
+    let (person, _events) = host.person().await;
+    let Response::ExtensionList(listed) = person
+        .call(Request::ExtensionList(
+            oath_protocol::command::ExtensionListParams {},
+        ))
+        .await
+        .unwrap()
+    else {
+        panic!("a list");
+    };
+    let tracker = listed.extensions.iter().find(|one| one.name == "tracker");
+    person
+        .call(Request::ExtensionDisable(
+            oath_protocol::command::ExtensionDisableParams {
+                extension_id: tracker.unwrap().extension_id,
+            },
+        ))
+        .await
+        .unwrap();
+    let fewer = editor
+        .until(|m| m["params"]["update"]["sessionUpdate"] == "available_commands_update")
+        .await;
+    assert!(!fewer.to_string().contains("mcp.tracker.triage"), "{fewer}");
     editor.close().await;
     host.stop().await;
 }

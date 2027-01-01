@@ -176,6 +176,7 @@ impl Lab {
                         route_pin: None,
                         reasoning: None,
                         speed: None,
+                        title: None,
                     },
                 ))],
             )

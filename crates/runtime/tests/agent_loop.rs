@@ -304,6 +304,8 @@ fn a_turn_writes_the_whole_event_sequence_the_loop_specifies() {
     ));
     expected.extend([
         "session.user_message.received",
+        // Called by it, until its agent says better.
+        "session.title.set",
         "turn.started",
         // The task moves to RUNNING as work begins: a deterministic host
         // update, evented like any other execution-state change.
@@ -378,6 +380,8 @@ fn every_event_type_written_is_in_the_milestone_one_catalogue() {
     let catalogue: Vec<&str> = vec![
         "session.created",
         "session.user_message.received",
+        // What the session is called, from its first prompt.
+        "session.title.set",
         "session.assistant_message.completed",
         "turn.started",
         "turn.completed",
@@ -1338,6 +1342,101 @@ fn a_valid_proposal_advances_execution_state() {
             oath_core::task::TaskStateField::ActiveFiles,
         ],
         "status was already RUNNING, so the proposal did not change it"
+    );
+}
+
+// A session is called by its first prompt until its agent says what the work is, with an update it makes anyway,
+// and again as the work turns. What its person calls it stands over both, and the agent, told so, is not refused;
+// taken back, it is called what the agent said meanwhile. A title costs no change of the task's own state.
+#[test]
+fn a_session_is_called_what_its_agent_says_until_its_person_says_otherwise() {
+    let h = Harness::with(&script(&[text("starting")]));
+    let session = open(&h, "do the work");
+    let task_id = runtime()
+        .block_on(h.runtime.snapshot(session))
+        .unwrap()
+        .task
+        .unwrap()
+        .id;
+    let called = || {
+        let reader = h.db.reader().unwrap();
+        let record = oath_store::repository::session::get(&reader, session);
+        let title = record.unwrap().unwrap().title.unwrap_or_default();
+        title.called().map(str::to_owned)
+    };
+    assert_eq!(called(), None, "nothing was said yet");
+    let names = |id: &str, title: &str, version: u64| {
+        tool(
+            id,
+            "task.update",
+            serde_json::json!({
+                "task_id": task_id.to_string(),
+                "expected_task_state_version": version,
+                "title": title,
+            }),
+        )
+    };
+    let turn = |words: &str, turns: &[serde_json::Value]| {
+        let host = h.restart(&script(turns));
+        let outcome = runtime()
+            .block_on(host.prompt(session, words, Cancellation::new()))
+            .expect("the turn ran");
+        assert_eq!(outcome.outcome, LoopOutcome::TurnComplete);
+    };
+    turn("> see the log\nit times out", &[text("I see")]);
+    assert_eq!(called().as_deref(), Some("see the log"));
+    turn(
+        "go on",
+        &[
+            names("1", "The login's  timeout", 2),
+            names("2", "\u{200B}", 2),
+            text("named"),
+        ],
+    );
+    assert_eq!(called().as_deref(), Some("The login's timeout"));
+    let state = runtime()
+        .block_on(h.runtime.snapshot(session))
+        .unwrap()
+        .state;
+    assert_eq!(state.unwrap().version, 2, "no title moves the task");
+
+    let acts = oath_runtime::host_commands::HostAuthority::new(
+        Arc::clone(&h.db),
+        Arc::clone(&h.writer),
+        h.clock.clone() as Arc<dyn oath_core::time::Clock>,
+    );
+    let person = oath_core::principal::LOCAL_USER;
+    acts.set_title(person, session, Some("Mine")).unwrap();
+    turn(
+        "and on",
+        &[names("1", "Something else", 2), text("so it is")],
+    );
+    assert_eq!(called().as_deref(), Some("Mine"));
+    acts.set_title(person, session, None).unwrap();
+    assert_eq!(called().as_deref(), Some("Something else"));
+
+    let told: Vec<String> = h
+        .all_events()
+        .into_iter()
+        .filter_map(|envelope| match envelope.payload {
+            DomainEvent::SessionTitleSet(set) => Some(format!(
+                "{:?} {} -> {}",
+                set.given_by,
+                set.title.as_deref().unwrap_or("-"),
+                set.called.as_deref().unwrap_or("-")
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        told,
+        [
+            "Prompt see the log -> see the log",
+            "Agent The login's timeout -> The login's timeout",
+            "Person Mine -> Mine",
+            "Agent Something else -> Mine",
+            "Person - -> Something else",
+        ]
     );
 }
 

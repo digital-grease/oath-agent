@@ -25,6 +25,7 @@ mod daemon_turn_failures;
 mod detach_attach;
 mod doctor;
 mod editor_protocol;
+mod editor_settings;
 mod editor_undo;
 mod editor_waiting;
 mod egress_forwarder;

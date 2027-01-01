@@ -566,6 +566,31 @@ pub fn body(event: &DomainEvent) -> Option<Value> {
             "session_id": unarchived.session_id,
             "restored": crate::dto::SessionState::from(unarchived.restored),
         })),
+        // What it is called now, and whose word its last change was: a title
+        // its agent gives under one its person gave changes nothing shown.
+        DomainEvent::SessionTitleSet(set) => Some(json!({
+            "session_id": set.session_id,
+            "title": set.called,
+            "given_by": crate::dto::TitledBy::from(set.given_by),
+        })),
+        // What a person set of the session, as its snapshot has each: none
+        // where they returned it to the host's.
+        DomainEvent::SessionRoutePinned(pinned) => Some(json!({
+            "session_id": pinned.session_id,
+            "route_pin": crate::dto::RoutePinSummary::from_domain(&pinned.pin),
+        })),
+        DomainEvent::SessionRouteUnpinned(unpinned) => Some(json!({
+            "session_id": unpinned.session_id,
+            "route_pin": null,
+        })),
+        DomainEvent::SessionReasoningSet(set) => Some(json!({
+            "session_id": set.session_id,
+            "level": set.level.map(crate::dto::ReasoningEffort::from),
+        })),
+        DomainEvent::SessionSpeedSet(set) => Some(json!({
+            "session_id": set.session_id,
+            "speed": set.speed.map(crate::dto::CallSpeed::from),
+        })),
         // The session alone: the ledger ranges a deletion removed are
         // `global_seq`, which is not a public value, and the deletion carries
         // nothing the session held.

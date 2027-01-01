@@ -136,6 +136,67 @@ fn code(error: ClientError) -> ProtocolErrorCode {
     }
 }
 
+// A question whose time passed before its person answered takes no answer, and the turn that waited for it goes on
+// without one rather than wait for good. A snapshot says which of the two a turn does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_answer_that_comes_too_late_lets_its_turn_go_on() {
+    let harness = Harness::start_reading_projects(&reads_notes(1)).await;
+    let folder = asking_folder(&harness, "late");
+    let (client, mut events) = editor(&harness).await;
+    trust(&client, &folder).await;
+    let session = open_in(&client, &folder).await;
+    prompt(&client, session, "read notes.txt").await;
+    let asked = next(&mut events, session, "approval.requested").await;
+    let (watcher, _frames) = editor(&harness).await;
+    let waits = async || {
+        let Response::SessionAttach(attached) = watcher
+            .call(Request::SessionAttach(SessionAttachParams {
+                session_id: session,
+                cursor: None,
+            }))
+            .await
+            .unwrap()
+        else {
+            panic!("a snapshot");
+        };
+        attached.snapshot.turn_waits
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while waits().await != Some(true) {
+        assert!(std::time::Instant::now() < deadline, "it never waited");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    let changed = rusqlite::Connection::open(oath_store::paths::database_path(&harness.data_dir()))
+        .unwrap()
+        .execute(
+            "UPDATE approval_requests SET expires_at = '2000-01-01T00:00:00Z' WHERE status = 'PENDING'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+    let refused = client
+        .call(Request::ApprovalResolve(ApprovalResolveParams {
+            approval_id: approval_of(&asked),
+            answer: ApprovalAnswer::AllowedOnce,
+        }))
+        .await
+        .unwrap_err();
+    assert!(
+        refused.to_string().contains("no longer pending"),
+        "{refused}"
+    );
+    next(&mut events, session, "approval.expired").await;
+    loop {
+        let ended = next(&mut events, session, "turn.completed").await;
+        if ended.data["outcome"] != "WAITING" {
+            break;
+        }
+    }
+    assert_eq!(waits().await, None, "none is at work");
+    harness.stop().await;
+}
+
 fn store(harness: &Harness) -> std::sync::Arc<oath_store::Database> {
     std::sync::Arc::new(
         oath_store::Database::open(oath_store::DatabaseConfig::new(

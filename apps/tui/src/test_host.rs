@@ -22,6 +22,7 @@ pub(crate) fn snapshot() -> SessionSnapshot {
     let now = oath_core::time::Timestamp::UNIX_EPOCH;
     SessionSnapshot {
         session: oath_protocol::dto::SessionSummary {
+            title: None,
             session_id: SESSION.parse().unwrap(),
             principal_id: oath_core::principal::LOCAL_USER,
             status: oath_protocol::dto::SessionState::Active,
@@ -38,6 +39,7 @@ pub(crate) fn snapshot() -> SessionSnapshot {
         active_tasks: Vec::new(),
         agents: Vec::new(),
         current_turn_id: None,
+        turn_waits: None,
         turn_allocation: None,
         usage: oath_protocol::dto::UsageSummary::default(),
         pending_approvals: Vec::new(),

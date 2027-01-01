@@ -1101,6 +1101,12 @@ pub trait ProviderAdapter: Send + Sync + std::fmt::Debug {
         100
     }
 
+    /// How fast its calls may be asked to be served, slowest first: none where its server has the
+    /// one speed.
+    fn speeds(&self) -> &'static [oath_core::inference::Speed] {
+        &[]
+    }
+
     /// What files its provider reads itself, as the deployment is declared and as its
     /// server was found to: none unless an adapter says.
     fn files_taken(&self) -> crate::files::FilesTaken {

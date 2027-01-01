@@ -23,12 +23,11 @@ use oath_protocol::command::{
     ApprovalPresentParams, ApprovalResolveParams, ArtifactGetParams, EditorServer, ModelListParams,
     NamedValue, PromptAttachment, Request, Response, SessionArchiveParams, SessionAttachParams,
     SessionCancelParams, SessionCreateParams, SessionDetachParams, SessionListParams,
-    SessionOfferServersParams, SessionPinRouteParams, SessionPromptParams,
-    SessionRestorePointsParams, SessionSayParams, SessionUndoParams, SessionUndoResult,
-    SessionUnpinRouteParams,
+    SessionOfferServersParams, SessionPromptParams, SessionRestorePointsParams, SessionSayParams,
+    SessionUndoParams, SessionUndoResult,
 };
 use oath_protocol::cursor::EventCursor;
-use oath_protocol::dto::{RestorePointListing, RouteTarget, SaidTo, SessionSnapshot, UndoTarget};
+use oath_protocol::dto::{RestorePointListing, SaidTo, SessionSnapshot, UndoTarget};
 use oath_protocol::envelope::EventFrame;
 use oath_protocol::error::ProtocolErrorCode;
 use serde::Deserialize;
@@ -37,20 +36,22 @@ use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::Connector;
+use crate::commands::OfSession;
 use crate::giving::Gift;
+use crate::options::Chosen;
 use crate::rpc::{Peer, RpcError, code};
 use crate::session::{self, Effect, Looks, Prompt, Question, Replay, Session, Step};
 use crate::translate;
 use crate::waiting::{Answered, PutOff, Said, Shows, Waits};
 use crate::wire::{
-    AgentCapabilities, ConfigOption, ConfigOptionsResponse, ConfigValue, ContentBlock,
-    Implementation, InitializeRequest, InitializeResponse, ListSessionsRequest,
-    ListSessionsResponse, Marker, McpCapabilities, NewSessionRequest, NewSessionResponse,
-    PROTOCOL_VERSION, PermissionOption, PermissionOptionKind, PermissionResponse,
-    PermissionToolCall, PromptCapabilities, PromptRequest, PromptResponse, ReopenSessionRequest,
-    RequestPermission, SessionCapabilities, SessionInfo, SessionNotification, SessionRequest,
-    SessionUpdate, SetConfigOptionRequest, StopReason, ToolCall, ToolCallContent, ToolCallStatus,
-    ToolCallUpdate, ToolKind,
+    AgentCapabilities, ConfigOption, ConfigOptionsResponse, ContentBlock, Implementation,
+    InitializeRequest, InitializeResponse, ListSessionsRequest, ListSessionsResponse, Marker,
+    McpCapabilities, NewSessionRequest, NewSessionResponse, PROTOCOL_VERSION, PermissionOption,
+    PermissionOptionKind, PermissionResponse, PermissionToolCall, PromptCapabilities,
+    PromptRequest, PromptResponse, ReopenSessionRequest, RequestPermission, SessionCapabilities,
+    SessionInfo, SessionNotification, SessionOptionsRequest, SessionRequest, SessionUpdate,
+    SetConfigOptionRequest, SetTitleRequest, SetTitleResponse, StopReason, ToolCall,
+    ToolCallContent, ToolCallStatus, ToolCallUpdate, ToolKind,
 };
 
 /// What this adapter calls itself to the host, before the editor says
@@ -93,10 +94,6 @@ const MOST_ARGUMENTS: u64 = 16 * 1024 * 1024;
 /// is shown cut, saying so.
 const MAX_MESSAGE_BYTES: usize = 1024 * 1024;
 
-/// The model option's id, and the value that leaves routing to the host.
-const MODEL_OPTION: &str = "model";
-const AUTOMATIC: &str = "auto";
-
 /// A request's answer, and what follows it once it is sent.
 #[derive(Debug)]
 pub(crate) struct Reply {
@@ -105,6 +102,47 @@ pub(crate) struct Reply {
     /// The session a new, loaded or resumed answer opened, whose notices
     /// and waiting questions are sent once the editor knows it.
     then: Option<Opened>,
+    /// The options it tells of a session.
+    options: Option<Told>,
+}
+
+/// A session's options as an answer has them.
+#[derive(Debug)]
+struct Told {
+    /// Nothing else tells of them until the answer is sent.
+    answering: Answering,
+    /// They; none where the answer came to an error, which tells of none.
+    options: Option<Value>,
+}
+
+/// What tells of a session's options and its title waits for an answer that does, for as long as this is held:
+/// what changed meanwhile is told after it, and not before, nor instead.
+#[derive(Debug)]
+struct Answering {
+    adapter: Arc<Adapter>,
+    session_id: SessionId,
+}
+
+impl Drop for Answering {
+    fn drop(&mut self) {
+        if let Some(session) = self.adapter.state().sessions.get_mut(&self.session_id) {
+            session.answering = session.answering.saturating_sub(1);
+        }
+    }
+}
+
+/// How a session there is is opened again.
+struct Again {
+    /// Its folder, as the editor names it.
+    cwd: PathBuf,
+    /// Whether that folder is no more.
+    gone: bool,
+    /// Whether its history is shown.
+    load: bool,
+    /// The MCP servers the editor offers it, where it says which.
+    servers: Option<Vec<EditorServer>>,
+    /// The options given with it.
+    given: Vec<crate::wire::InitialOption>,
 }
 
 /// What is told of a session once the editor knows it.
@@ -123,6 +161,7 @@ impl Reply {
         Self {
             result: Ok(to_value(value)),
             then: None,
+            options: None,
         }
     }
 
@@ -130,6 +169,7 @@ impl Reply {
         Self {
             result: Err(error),
             then: None,
+            options: None,
         }
     }
 }
@@ -182,6 +222,9 @@ pub(crate) struct Adapter {
     /// The page an agent's browser is watched on, served for as long as this is
     /// held.
     watched: std::sync::Mutex<Option<tokio::sync::watch::Sender<bool>>>,
+    /// Held as a session's options, its title or its commands are looked up and told, so that what is told last
+    /// is what was read last.
+    telling: tokio::sync::Mutex<()>,
 }
 
 /// Which of the editor's requests, for as long as it is not answered.
@@ -256,6 +299,8 @@ struct State {
     /// What was shown last of each change of their settings its person's agents proposed,
     /// which a yes is to.
     proposals: oath_protocol::proposal_words::Printed,
+    /// Whether what extensions offer is to be looked up, for every session that is open.
+    offers: bool,
 }
 
 impl Adapter {
@@ -271,6 +316,7 @@ impl Adapter {
             }),
             host: tokio::sync::Mutex::new(None),
             watched: std::sync::Mutex::default(),
+            telling: tokio::sync::Mutex::default(),
         })
     }
 
@@ -288,6 +334,7 @@ impl Adapter {
                 "initialize comes first",
             ));
         }
+        let named = params.get("sessionId").filter(|id| id.is_string()).cloned();
         let answered = match method {
             "initialize" => self.initialize(params),
             "session/new" => self.new_session(params).await,
@@ -301,6 +348,8 @@ impl Adapter {
             "session/close" => self.close(ticket, params).await,
             "session/delete" => self.delete(ticket, params).await,
             "session/set_config_option" => self.set_config_option(ticket, params).await,
+            "session/options" => self.options(params).await,
+            "session/set_title" => self.set_title(params).await,
             // No method is offered in `authMethods`, so none is answered:
             // the person is the operating system's user.
             _ => Err(RpcError::new(
@@ -308,7 +357,15 @@ impl Adapter {
                 format!("{method} is not offered"),
             )),
         };
-        answered.unwrap_or_else(Reply::error)
+        let mut reply = answered.unwrap_or_else(Reply::error);
+        // Which session it is that there is not, as the protocol has it.
+        if let Err(error) = &mut reply.result
+            && error.code == code::RESOURCE_NOT_FOUND
+            && error.data.is_none()
+        {
+            error.data = named.map(|session| json!({ "sessionId": session }));
+        }
+        reply
     }
 
     /// Take note of the editor's request `id` as it is read, before any after it: a prompt a
@@ -438,6 +495,10 @@ impl Adapter {
         }
         reply.result = Err(RpcError::cancelled("the request was cancelled"));
         reply.then = None;
+        // What it set is set, and is told as anything else that changed.
+        if let Some(told) = &mut reply.options {
+            told.options = None;
+        }
         reply
     }
 
@@ -495,6 +556,20 @@ impl Adapter {
     /// After an answer is sent: tell the person what they should know about
     /// the session it opened, and put its waiting questions to the editor.
     pub(crate) async fn follow(self: &Arc<Self>, reply: Reply) {
+        if let Some(Told { answering, options }) = reply.options {
+            let session_id = answering.session_id;
+            if let (Some(options), Some(session)) =
+                (options, self.state().sessions.get_mut(&session_id))
+            {
+                session.told_options = Some(options);
+            }
+            drop(answering);
+            if reply.then.is_none()
+                && let Ok(client) = self.host(None).await
+            {
+                self.show_settings(&client, session_id).await;
+            }
+        }
         let Some(Opened {
             session_id,
             notices,
@@ -510,6 +585,7 @@ impl Adapter {
         }
         self.show_usage(session_id).await;
         if let Ok(client) = self.host(None).await {
+            self.show_settings(&client, session_id).await;
             self.offer_commands(&client, session_id).await;
             self.present_waiting(&client, session_id).await;
             self.put_to_them(&client, session_id, waits.into(), false)
@@ -565,19 +641,66 @@ impl Adapter {
     /// last listed it. A host that cannot list them leaves the editor's
     /// commands as they were.
     async fn offer_commands(&self, client: &Client, session_id: SessionId) {
-        let Ok(Response::ExtensionList(listed)) = client
-            .call(Request::ExtensionList(
-                oath_protocol::command::ExtensionListParams {},
-            ))
-            .await
-        else {
-            return;
+        let _telling = self.telling.lock().await;
+        if let Some(listed) = Self::extensions(client).await {
+            self.offer_those_of(&listed, session_id).await;
+        }
+    }
+
+    /// The same, in every session the editor has open, once for all that changed since it was looked up last.
+    async fn offer_everywhere(&self, client: &Client) {
+        let _telling = self.telling.lock().await;
+        let open: Vec<SessionId> = {
+            let mut state = self.state();
+            state.offers = false;
+            (state.sessions.values())
+                .filter(|session| session.untold.is_none())
+                .map(|session| session.id)
+                .collect()
         };
+        if open.is_empty() {
+            return;
+        }
+        if let Some(listed) = Self::extensions(client).await {
+            for session_id in open {
+                self.offer_those_of(&listed, session_id).await;
+            }
+        }
+    }
+
+    /// The extensions the host lists.
+    async fn extensions(client: &Client) -> Option<Vec<oath_protocol::command::ExtensionEntry>> {
+        let list = oath_protocol::command::ExtensionListParams {};
+        match client.call(Request::ExtensionList(list)).await {
+            Ok(Response::ExtensionList(listed)) => Some(listed.extensions),
+            _ => None,
+        }
+    }
+
+    /// Tell the editor the commands of `session_id` with what the extensions `listed` offer, where it was told
+    /// otherwise.
+    async fn offer_those_of(
+        &self,
+        listed: &[oath_protocol::command::ExtensionEntry],
+        session_id: SessionId,
+    ) {
         // Undo and redo beside the MCP prompts; an editor's servers are offered
         // to the session it works in.
-        let mut commands = commands(&listed.extensions, self.host_of(session_id));
+        let mut commands = commands(listed, self.host_of(session_id));
         commands.extend(crate::undo::commands());
         commands.sort_by(|a, b| a.name.cmp(&b.name));
+        let now = to_value(&commands);
+        {
+            let mut state = self.state();
+            let Some(session) = state.sessions.get_mut(&session_id) else {
+                return;
+            };
+            // Once: offered again after every prompt, and as an extension is enabled.
+            if session.told_commands.as_ref() == Some(&now) {
+                return;
+            }
+            session.told_commands = Some(now);
+        }
         self.update(
             session_id,
             SessionUpdate::AvailableCommandsUpdate {
@@ -638,6 +761,8 @@ impl Adapter {
                     resume: Marker {},
                     close: Marker {},
                     delete: Marker {},
+                    options: Marker {},
+                    title: Marker {},
                 },
             },
             agent_info: Implementation {
@@ -655,6 +780,7 @@ impl Adapter {
         let request: NewSessionRequest = parse(params)?;
         let cwd = folder(&request.cwd)?;
         let servers = servers(&request.mcp_servers)?;
+        well_formed(&request.config_options)?;
         let client = self.host(Some(&cwd)).await?;
         // Created at once, its objective naming where it works; the folder is
         // the session's, refused by the host if it may not be.
@@ -674,15 +800,23 @@ impl Adapter {
         };
         let session_id = created.session.session_id;
         let snapshot = self.attach(&client, session_id, cwd, None, false).await?;
+        let answering = self.answering(session_id);
         if let Some(session) = self.state().sessions.get_mut(&session_id) {
             session.servers = Some(servers.clone());
         }
         let (notices, mut waits) = self.offer(&client, session_id, servers).await;
         waits.extend(crate::waiting::of_snapshot(&snapshot));
+        let config_options = self
+            .set_as_opened(&client, session_id, request.config_options)
+            .await;
         Ok(Reply {
+            options: Some(Told {
+                answering,
+                options: Some(to_value(&config_options)),
+            }),
             result: Ok(to_value(&NewSessionResponse {
                 session_id: session_id.to_string(),
-                config_options: self.config_options(&client, &snapshot).await,
+                config_options,
             })),
             then: Some(Opened {
                 session_id,
@@ -719,6 +853,7 @@ impl Adapter {
         }
         let cwd = folder(&request.cwd)?;
         let servers = request.mcp_servers.as_deref().map(servers).transpose()?;
+        well_formed(&request.config_options)?;
         // A folder that is gone is no folder for a daemon to start in.
         let client = self
             .host(Some(cwd.as_path()).filter(|cwd| cwd.is_dir()))
@@ -734,15 +869,59 @@ impl Adapter {
         let named = named_folder(&cwd);
         if works_in.is_none() || works_in != named.as_ref().map(|(path, _)| path.as_path()) {
             self.forget(&client, session_id).await;
-            return Err(RpcError::invalid_params(format!(
-                "session {session_id} does not work in {}",
-                cwd.display()
-            )));
+            return Err(works_elsewhere(session_id, &cwd));
         }
-        let gone = named.is_some_and(|(_, exists)| !exists);
+        let answering = self.answering(session_id);
+        if let Some(session) = self.state().sessions.get_mut(&session_id) {
+            // An editor that opens what is open to it already shows it anew, and is told all of it again.
+            session.nothing_is_told();
+        }
+        let again = Again {
+            gone: named.is_some_and(|(_, exists)| !exists),
+            cwd,
+            load,
+            servers,
+            given: request.config_options,
+        };
+        Ok(match self.opened(&client, session_id, first, again).await {
+            Ok((config_options, then)) => Reply {
+                options: Some(Told {
+                    answering,
+                    options: Some(to_value(&config_options)),
+                }),
+                result: Ok(to_value(&ConfigOptionsResponse { config_options })),
+                then: Some(then),
+            },
+            // What was set meanwhile of a session that was open, and stays so, is still to be told.
+            Err(refused) => Reply {
+                options: Some(Told {
+                    answering,
+                    options: None,
+                }),
+                ..Reply::error(refused)
+            },
+        })
+    }
+
+    /// A session of this folder's that is attached, `first` being how it was, opened as `again` has it: its
+    /// options, and what is told of it once the editor knows it.
+    async fn opened(
+        self: &Arc<Self>,
+        client: &Arc<Client>,
+        session_id: SessionId,
+        first: SessionSnapshot,
+        again: Again,
+    ) -> Result<(Vec<ConfigOption>, Opened), RpcError> {
+        let Again {
+            cwd,
+            gone,
+            load,
+            servers,
+            given,
+        } = again;
         // The session it works in, as the host says it now: a load shows that
         // session's history, the turns an undo took back gone from it.
-        let followed = self.continuation(&client, session_id).await?;
+        let followed = self.continuation(client, session_id).await?;
         let mut notices: Vec<Notice> = followed
             .as_ref()
             .map(|(continues, _)| continued(*continues))
@@ -771,7 +950,7 @@ impl Adapter {
         // A task its daemon held for its person is the session's that was opened, whichever it goes on in.
         let held = first.session.held.clone();
         let snapshot = if load {
-            self.attach(&client, session_id, cwd, Some(EventCursor::BEGINNING), true)
+            self.attach(client, session_id, cwd, Some(EventCursor::BEGINNING), true)
                 .await?
         } else {
             followed.map_or(first, |(_, snapshot)| snapshot)
@@ -792,7 +971,7 @@ impl Adapter {
         let mut waits = if gone {
             Vec::new()
         } else {
-            let mut waits = Self::what_waits(&client, &snapshot, true).await.waits;
+            let mut waits = Self::what_waits(client, &snapshot, true).await.waits;
             if snapshot.session.held.is_none() {
                 waits.extend((held.as_ref()).map(|held| crate::waiting::of_held(session_id, held)));
             }
@@ -802,23 +981,20 @@ impl Adapter {
             if let Some(session) = self.state().sessions.get_mut(&session_id) {
                 session.servers = Some(servers.clone());
             }
-            let (said, servers) = self.offer(&client, self.host_of(session_id), servers).await;
+            let (said, servers) = self.offer(client, self.host_of(session_id), servers).await;
             notices.extend(said);
             // As they are now, and not as they were before this offer.
             waits.retain(|one| !one.key.starts_with(crate::waiting::SERVER));
             waits.extend(servers);
         }
-        Ok(Reply {
-            result: Ok(to_value(&ConfigOptionsResponse {
-                config_options: self.config_options(&client, &snapshot).await,
-            })),
-            then: Some(Opened {
-                session_id,
-                notices,
-                waits,
-                asks,
-            }),
-        })
+        let config_options = self.set_as_opened(client, session_id, given).await;
+        let opened = Opened {
+            session_id,
+            notices,
+            waits,
+            asks,
+        };
+        Ok((config_options, opened))
     }
 
     /// Attach to the session the editor's `session_id` works in from
@@ -884,6 +1060,7 @@ impl Adapter {
                         .find(|agent| agent.parent_agent_id.is_none())
                         .map(|agent| agent.agent_id),
                 );
+                session.settle(&snapshot);
                 session.seed_turn(snapshot.current_turn_id);
                 session.seed(&snapshot.pending_approvals);
                 session.seed_sign_ins(&snapshot.pending_sign_ins);
@@ -960,30 +1137,25 @@ impl Adapter {
     async fn list(self: &Arc<Self>, params: Value) -> Result<Reply, RpcError> {
         let request: ListSessionsRequest =
             parse(if params.is_null() { json!({}) } else { params })?;
-        if request.cursor.is_some() {
-            return Err(RpcError::invalid_params(
-                "this agent lists one page and gives no cursor",
-            ));
-        }
         let cwd = request.cwd.as_deref().map(folder).transpose()?;
-        // A folder that is gone is no folder for a daemon to start in, and
-        // the host lists by a folder that exists; its sessions are found
-        // among every open one by the folder each recorded.
-        let gone = cwd
+        // A folder that is gone is no folder for a daemon to start in, and its
+        // sessions are listed by the name each recorded it by.
+        let named = cwd
             .as_deref()
             .and_then(named_folder)
-            .and_then(|(path, exists)| (!exists).then_some(path));
+            .and_then(|(path, _)| path.to_str().map(str::to_owned));
         let client = self.host(cwd.as_deref().filter(|cwd| cwd.is_dir())).await?;
         let Response::SessionList(listed) = client
             .call(Request::SessionList(SessionListParams {
                 principal_id: None,
                 limit: Some(LIST_LIMIT),
-                workspace: if gone.is_some() { None } else { request.cwd },
+                workspace: named.or(request.cwd),
                 // A session that has ended is history, read with `oath`; one
                 // an editor opens is one that can still take a turn, and the
                 // host chooses those before the limit applies.
                 open: true,
                 archived: false,
+                cursor: request.cursor,
             }))
             .await
             .map_err(host_error)?
@@ -993,10 +1165,6 @@ impl Adapter {
         let sessions = listed
             .sessions
             .into_iter()
-            .filter(|summary| {
-                gone.as_deref()
-                    .is_none_or(|gone| summary.workspace.as_deref().map(Path::new) == Some(gone))
-            })
             .filter_map(|summary| {
                 let title = listed_title(&summary);
                 Some(SessionInfo {
@@ -1007,7 +1175,10 @@ impl Adapter {
                 })
             })
             .collect();
-        Ok(Reply::of(&ListSessionsResponse { sessions }))
+        Ok(Reply::of(&ListSessionsResponse {
+            sessions,
+            next_cursor: listed.next_cursor,
+        }))
     }
 
     /// The editor's close: what is at work in the session stopped, whoever began it, as ACP asks,
@@ -1154,114 +1325,277 @@ impl Adapter {
             matches!(before.what, Arrival::Close | Arrival::Settles { .. })
         })
         .await?;
-        if request.config_id != MODEL_OPTION {
-            return Err(RpcError::invalid_params(format!(
-                "there is no option `{}`",
-                request.config_id
-            )));
-        }
-        let Some(value) = request.value.as_str() else {
-            return Err(RpcError::invalid_params("a model is chosen by its name"));
-        };
         self.held(session_id)?;
         let client = self.host(None).await?;
         // On the session the editor's works.
         self.refollow(&client, session_id).await?;
-        let session_id = self.usable(session_id)?;
-        // The person's pin, as `oath session pin` sets it.
-        let changed = if value == AUTOMATIC {
-            client
-                .call(Request::SessionUnpinRoute(SessionUnpinRouteParams {
-                    session_id,
-                }))
-                .await
-        } else {
-            client
-                .call(Request::SessionPinRoute(SessionPinRouteParams {
-                    session_id,
-                    target: RouteTarget::Model {
-                        name: value.to_owned(),
-                    },
-                }))
-                .await
+        self.usable(session_id)?;
+        let asked = crate::wire::InitialOption {
+            config_id: request.config_id,
+            kind: request.kind,
+            value: request.value,
         };
-        changed.map_err(host_error)?;
-        let Response::SessionAttach(attached) = client
-            .call(Request::SessionAttach(SessionAttachParams {
-                session_id,
-                cursor: None,
-            }))
+        let answering = self.answering(session_id);
+        Ok(match self.set(&client, session_id, &asked).await {
+            Ok(()) => {
+                let config_options = self.options_now(&client, session_id).await;
+                let options = Some(to_value(&config_options));
+                Reply {
+                    options: Some(Told { answering, options }),
+                    ..Reply::of(&ConfigOptionsResponse { config_options })
+                }
+            }
+            Err(refused) => Reply {
+                options: Some(Told {
+                    answering,
+                    options: None,
+                }),
+                ..Reply::error(refused)
+            },
+        })
+    }
+
+    /// Give one of a session's options a value, as its person's own act.
+    async fn set(
+        &self,
+        client: &Client,
+        session_id: SessionId,
+        asked: &crate::wire::InitialOption,
+    ) -> Result<(), RpcError> {
+        let options = self.options_now(client, session_id).await;
+        let request = crate::options::request(
+            &options,
+            self.host_of(session_id),
+            &asked.config_id,
+            asked.kind.as_deref(),
+            &asked.value,
+        )?;
+        client.call(request).await.map_err(host_error)?;
+        // As it is now, and not as this left it: another client may have set it since.
+        let snapshot = self.snapshot(client, session_id).await?;
+        if let Some(session) = self.state().sessions.get_mut(&session_id) {
+            session.settle(&snapshot);
+        }
+        Ok(())
+    }
+
+    /// The options of a session that is being opened, those the editor gives with it set first, in their order:
+    /// one there is not, or that takes no such value, is passed over, which the editor sees in what is answered.
+    async fn set_as_opened(
+        &self,
+        client: &Client,
+        session_id: SessionId,
+        given: Vec<crate::wire::InitialOption>,
+    ) -> Vec<ConfigOption> {
+        for asked in given {
+            if let Err(error) = self.set(client, session_id, &asked).await {
+                tracing::debug!(%session_id, option = %asked.config_id, error = %error.message,
+                    "an option given with a session was passed over");
+            }
+        }
+        self.options_now(client, session_id).await
+    }
+
+    /// Have what tells of a session's options and its title wait until an answer that does is sent.
+    fn answering(self: &Arc<Self>, session_id: SessionId) -> Answering {
+        if let Some(session) = self.state().sessions.get_mut(&session_id) {
+            session.answering += 1;
+        }
+        Answering {
+            adapter: Arc::clone(self),
+            session_id,
+        }
+    }
+
+    /// A session's options as they are. None where the host lists no model.
+    async fn options_now(&self, client: &Client, session_id: SessionId) -> Vec<ConfigOption> {
+        let chosen = (self.state().sessions.get(&session_id))
+            .map(|session| session.chosen.clone())
+            .unwrap_or_default();
+        Self::models(client)
             .await
-            .map_err(host_error)?
-        else {
-            return Err(mismatched("session.attach"));
+            .map_or_else(Vec::new, |listed| crate::options::of(&listed, &chosen))
+    }
+
+    /// The models the host lists, and what each takes.
+    async fn models(client: &Client) -> Option<oath_protocol::command::ModelListResult> {
+        match client.call(Request::ModelList(ModelListParams {})).await {
+            Ok(Response::ModelList(listed)) => Some(listed),
+            _ => None,
+        }
+    }
+
+    /// Tell the editor a session's options and its title, each where it was told otherwise: another client of the
+    /// same person's may have set them, or its agent have called it something.
+    async fn show_settings(&self, client: &Client, session_id: SessionId) {
+        let _telling = self.telling.lock().await;
+        let title = {
+            let mut state = self.state();
+            let Some(session) = state.sessions.get_mut(&session_id) else {
+                return;
+            };
+            // Told once what is being answered is, by what follows the answer.
+            if session.answering > 0 {
+                return;
+            }
+            let is_news = match &session.told_title {
+                Some(told) => *told != session.title,
+                None => session.title.is_some(),
+            };
+            is_news.then(|| {
+                session.told_title = Some(session.title.clone());
+                session.title.clone()
+            })
+        };
+        if let Some(title) = title {
+            let title = title.map(|title| oath_core::text::reveal(&title).into_owned());
+            self.update(
+                session_id,
+                SessionUpdate::SessionInfoUpdate {
+                    title: Some(title),
+                    updated_at: None,
+                },
+            )
+            .await;
+        }
+        let Some(listed) = Self::models(client).await else {
+            return;
+        };
+        let options = {
+            let mut state = self.state();
+            let Some(session) = state.sessions.get_mut(&session_id) else {
+                return;
+            };
+            let options = crate::options::of(&listed, &session.chosen);
+            let now = to_value(&options);
+            if session.answering > 0 || session.told_options.as_ref() == Some(&now) {
+                return;
+            }
+            session.told_options = Some(now);
+            options
+        };
+        self.update(
+            session_id,
+            SessionUpdate::ConfigOptionUpdate {
+                config_options: options,
+            },
+        )
+        .await;
+    }
+
+    /// `session/options`: the options a session would have, one that is new or the one named, which is read and
+    /// neither opened nor changed.
+    async fn options(self: &Arc<Self>, params: Value) -> Result<Reply, RpcError> {
+        let request: SessionOptionsRequest = parse(params)?;
+        let cwd = folder(&request.cwd)?;
+        let named = request.session_id.as_deref().map(session_id).transpose()?;
+        let client = self
+            .host(Some(cwd.as_path()).filter(|cwd| cwd.is_dir()))
+            .await?;
+        let chosen = match named {
+            Some(session_id) => self.chosen_of(&client, session_id, &cwd).await?,
+            None => Chosen::default(),
         };
         Ok(Reply::of(&ConfigOptionsResponse {
-            config_options: self.config_options(&client, &attached.snapshot).await,
+            config_options: Self::models(&client)
+                .await
+                .map_or_else(Vec::new, |listed| crate::options::of(&listed, &chosen)),
         }))
     }
 
-    /// The session's options: its model, as its pin holds it. None when the
-    /// host lists no model, as it does with none configured.
-    async fn config_options(
+    /// What its person set of a session that works in `cwd`, whether it is open here or not.
+    async fn chosen_of(
         &self,
         client: &Client,
-        snapshot: &SessionSnapshot,
-    ) -> Vec<ConfigOption> {
-        let Ok(Response::ModelList(listed)) =
-            client.call(Request::ModelList(ModelListParams {})).await
-        else {
-            return Vec::new();
+        session_id: SessionId,
+        cwd: &Path,
+    ) -> Result<Chosen, RpcError> {
+        // As it is opened, in the session a restore continued it in.
+        let continues = listing(client, session_id)
+            .await?
+            .continued_in
+            .unwrap_or(session_id);
+        let here = |host: SessionId| {
+            (self.state().sessions.values())
+                .find(|session| session.host == host)
+                .map(|session| (session.cwd.clone(), session.chosen.clone()))
         };
-        if listed.models.is_empty() {
-            return Vec::new();
-        }
-        let mut options = vec![ConfigValue {
-            value: AUTOMATIC.to_owned(),
-            name: "Automatic".to_owned(),
-            description: Some("The host routes each call as its configuration says.".to_owned()),
-        }];
-        options.extend(listed.models.iter().map(|model| ConfigValue {
-            value: model.name.clone(),
-            name: model.name.clone(),
-            description: Some(format!("{} {}", model.family, model.version)),
-        }));
-        let current = match snapshot.route_pin.as_ref().map(|pin| &pin.target) {
-            Some(RouteTarget::Model { name }) => {
-                if !options.iter().any(|option| &option.value == name) {
-                    options.push(ConfigValue {
-                        value: name.clone(),
-                        name: name.clone(),
-                        description: Some("Pinned, and not routed to normally".to_owned()),
-                    });
+        let (works_in, chosen) = match here(continues) {
+            Some((works_in, chosen)) => (named_folder(&works_in).map(|(at, _)| at), chosen),
+            None => {
+                let read = client
+                    .call(Request::SessionAttach(SessionAttachParams {
+                        session_id: continues,
+                        cursor: None,
+                    }))
+                    .await
+                    .map_err(host_error)?;
+                let Response::SessionAttach(read) = read else {
+                    return Err(mismatched("session.attach"));
+                };
+                // Read, and not followed.
+                if here(continues).is_none() {
+                    let _ = client
+                        .call(Request::SessionDetach(SessionDetachParams {
+                            session_id: continues,
+                        }))
+                        .await;
                 }
-                name.clone()
+                (
+                    read.snapshot.session.workspace.clone().map(PathBuf::from),
+                    Chosen::of(&read.snapshot),
+                )
             }
-            Some(RouteTarget::Provider { provider }) => {
-                let value = format!(
-                    "provider:{}",
-                    to_value(provider).as_str().unwrap_or_default()
-                );
-                options.push(ConfigValue {
-                    value: value.clone(),
-                    name: value.clone(),
-                    description: Some(
-                        "Pinned to a provider, which `oath session pin` changes".to_owned(),
-                    ),
-                });
-                value
-            }
-            None => AUTOMATIC.to_owned(),
         };
-        vec![ConfigOption {
-            id: MODEL_OPTION.to_owned(),
-            name: "Model".to_owned(),
-            description: "The model this session's agent is held to.".to_owned(),
-            category: "model".to_owned(),
-            kind: "select".to_owned(),
-            current_value: current,
-            options,
-        }]
+        if works_in.is_none() || works_in != named_folder(cwd).map(|(at, _)| at) {
+            return Err(works_elsewhere(session_id, cwd));
+        }
+        Ok(chosen)
+    }
+
+    /// `session/set_title`: what its person calls a session, open here or not.
+    async fn set_title(self: &Arc<Self>, params: Value) -> Result<Reply, RpcError> {
+        let request: SetTitleRequest = parse(params)?;
+        let session_id = session_id(&request.session_id)?;
+        let client = self.host(None).await?;
+        let title = self
+            .call_it(&client, session_id, Some(request.title))
+            .await?
+            .unwrap_or_default();
+        Ok(Reply::of(&SetTitleResponse { title }))
+    }
+
+    /// Call a session `title`, or with none leave it to its agent: what it is called now.
+    async fn call_it(
+        self: &Arc<Self>,
+        client: &Arc<Client>,
+        session_id: SessionId,
+        title: Option<String>,
+    ) -> Result<Option<String>, RpcError> {
+        // The one its conversation goes on in is the one that is listed.
+        let is_open = self.state().sessions.contains_key(&session_id);
+        let host = if is_open {
+            self.refollow(client, session_id).await?;
+            self.usable(session_id)?
+        } else {
+            listing(client, session_id)
+                .await?
+                .continued_in
+                .unwrap_or(session_id)
+        };
+        let Response::SessionSetTitle(set) = client
+            .call(Request::SessionSetTitle(
+                oath_protocol::command::SessionSetTitleParams {
+                    session_id: host,
+                    title,
+                },
+            ))
+            .await
+            .map_err(host_error)?
+        else {
+            return Err(mismatched("session.set_title"));
+        };
+        Ok(set.title)
     }
 
     // ---- prompts ----------------------------------------------------------------
@@ -1291,9 +1625,33 @@ impl Adapter {
             text,
             mut attachments,
             gifts,
+            links,
         } = prompt_content(&request.prompt, &folder)?;
         if text.trim().is_empty() && attachments.is_empty() && gifts.is_empty() {
             return Err(RpcError::invalid_params("a prompt says something"));
+        }
+        // A command that takes no file is not done without the one given with it, which nobody would know.
+        // A file of the folder's that is linked is words to an agent program, which can read it there.
+        if let Some(command) = crate::commands::taking_no_file(&text)
+            && !(attachments.is_empty() && gifts.is_empty() && (!links || command == "tell"))
+        {
+            return Err(RpcError::invalid_params(format!(
+                "/{command} takes no file or picture, and nothing was done: write it by itself, and \
+                 send what you attached with a message"
+            )));
+        }
+        // What is asked of the session itself, which also one whose folder is gone answers.
+        if let Some(asked) = crate::commands::of_session(&text) {
+            let asked = asked?;
+            // What only says how it is holds nothing up; what comes after any other is said to the session it
+            // leaves.
+            if matches!(
+                asked,
+                OfSession::Status | OfSession::Usage | OfSession::Context
+            ) {
+                self.is_known_of(ticket);
+            }
+            return self.asked_of_session(ticket, session_id, asked).await;
         }
         // A session whose folder is gone is read only: no prompt, and no
         // undo or redo, which would write into it.
@@ -1557,8 +1915,7 @@ impl Adapter {
                 let going = {
                     let mut state = self.state();
                     state.sessions.get_mut(&session_id).map(|session| {
-                        let its = (session.prompt.as_ref()).filter(|p| p.serial == ticket);
-                        let turn = its.and_then(|prompt| prompt.turn);
+                        let turn = session.turn_of(ticket);
                         (session.host, turn, session.take_back(ticket))
                     })
                 };
@@ -1653,8 +2010,11 @@ impl Adapter {
         let again: Vec<(SessionId, PathBuf, Option<EventCursor>)> = self
             .state()
             .sessions
-            .values()
-            .map(|session| (session.id, session.cwd.clone(), session.cursor))
+            .values_mut()
+            .map(|session| {
+                session.meets_a_host();
+                (session.id, session.cwd.clone(), session.cursor)
+            })
             .collect();
         for (session_id, cwd, cursor) in again {
             // What happened while the connection was down is history the
@@ -1664,10 +2024,26 @@ impl Adapter {
             // taken for history and shown again (found, whose extra listener on
             // the daemon's ledger moved the race's timing). Its questions are
             // put to the editor after.
-            let shown = self
-                .attach(&client, session_id, cwd, cursor, true)
-                .await
-                .is_ok();
+            let attached = self.attach(&client, session_id, cwd, cursor, true).await;
+            let shown = attached.is_ok();
+            // Where it ends before what was shown of it, it was put back to an earlier time with the host's store.
+            if let (Ok(snapshot), Some(cursor)) = (&attached, cursor)
+                && snapshot.cursor.is_before(cursor)
+            {
+                let notice = Notice {
+                    severity: "warning",
+                    title: "This session is as it was in a backup that was restored".to_owned(),
+                    description: Some(
+                        "What came after that is still shown here, and is in it no more: open the session \
+                         again to see it as it is"
+                            .to_owned(),
+                    ),
+                };
+                self.tell(session_id, notice).await;
+                if let Some(session) = self.state().sessions.get_mut(&session_id) {
+                    session.cursor = Some(snapshot.cursor);
+                }
+            }
             // Its editor's servers are held in the host's memory alone, which another has none of.
             let servers = (self.state().sessions.get(&session_id))
                 .and_then(|session| Some((session.host, session.servers.clone()?)));
@@ -1683,6 +2059,7 @@ impl Adapter {
                 let me = Arc::clone(self);
                 let client = Arc::clone(&client);
                 tokio::spawn(async move {
+                    me.show_settings(&client, session_id).await;
                     me.present_waiting(&client, session_id).await;
                     // And what a host that stopped left unknown.
                     me.looking_again(client, session_id).await;
@@ -1728,7 +2105,16 @@ impl Adapter {
             return;
         }
         if frame.event == oath_protocol::event_name::PublicEvent::DaemonConfigurationChanged {
-            self.configuration_changed(&frame).await;
+            self.configuration_changed(client, &frame).await;
+            return;
+        }
+        // What an integration offers a person is offered, or no more, as it is let run, stopped or asked.
+        if frame.event == oath_protocol::event_name::PublicEvent::ExtensionListChanged {
+            // Many come at once, as a server that lists much does: looked up once, beside what else comes.
+            if !std::mem::replace(&mut self.state().offers, true) {
+                let (me, client) = (Arc::clone(self), Arc::clone(client));
+                tokio::spawn(async move { me.offer_everywhere(&client).await });
+            }
             return;
         }
         let Some(host) = frame.session_id else {
@@ -1762,7 +2148,7 @@ impl Adapter {
 
     /// The person's configuration files say something new, or were taken up: said once, in a session the
     /// editor has open.
-    async fn configuration_changed(&self, frame: &EventFrame) {
+    async fn configuration_changed(&self, client: &Client, frame: &EventFrame) {
         let Ok(changed) =
             serde_json::from_value::<oath_protocol::dto::ConfigurationChanged>(frame.data.clone())
         else {
@@ -1790,6 +2176,14 @@ impl Adapter {
             description: None,
         };
         self.tell(session_id, notice).await;
+        // What may be chosen, and the level used where none is, are the configuration's.
+        let open: Vec<SessionId> = (self.state().sessions.values())
+            .filter(|session| session.untold.is_none())
+            .map(|session| session.id)
+            .collect();
+        for session_id in open {
+            self.show_settings(client, session_id).await;
+        }
     }
 
     /// Open `address` for the session's person where their editor opens pages, saying `message`: the name
@@ -1825,6 +2219,7 @@ impl Adapter {
     async fn apply(self: &Arc<Self>, client: &Arc<Client>, session_id: SessionId, effect: Effect) {
         match effect {
             Effect::Update(update) => self.update(session_id, update).await,
+            Effect::Settings => self.show_settings(client, session_id).await,
             Effect::Called {
                 operation,
                 tool,
@@ -2465,6 +2860,213 @@ impl Adapter {
         Ok(PromptResponse {
             stop_reason: StopReason::EndTurn,
         })
+    }
+
+    /// What a person asks of their session itself, done or said, in the session the editor's works in.
+    async fn asked_of_session(
+        self: &Arc<Self>,
+        ticket: Ticket,
+        session_id: SessionId,
+        asked: OfSession,
+    ) -> Result<PromptResponse, RpcError> {
+        use crate::commands::Title;
+        self.held(session_id)?;
+        let client = self.host(None).await?;
+        self.refollow(&client, session_id).await?;
+        let host = self.usable(session_id)?;
+        let cancelled = || {
+            Ok(PromptResponse {
+                stop_reason: StopReason::Cancelled,
+            })
+        };
+        // Cancelled before anything was done of it: nothing is.
+        if self.is_cancelled(ticket) {
+            return cancelled();
+        }
+        let lines = |lines: Vec<String>| translate::fenced(&lines.join("\n"));
+        let said = match asked {
+            // What came of either is an event's to say.
+            OfSession::Pause => {
+                let pause = oath_protocol::command::SessionPauseParams { session_id: host };
+                client
+                    .call(Request::SessionPause(pause))
+                    .await
+                    .map_err(host_error)?;
+                None
+            }
+            OfSession::Resume => return self.go_on(ticket, session_id, &client, host).await,
+            OfSession::Status => {
+                let snapshot = self.snapshot(&client, session_id).await?;
+                let held = (snapshot.session.held.as_ref()).map(|held| {
+                    format!("waiting for you: {}; `/resume` continues", held_words(held))
+                });
+                let typed = oath_protocol::program_words::Typed::EDITOR;
+                let words = oath_protocol::state_words::status(&snapshot, typed, held);
+                Some(lines(words))
+            }
+            OfSession::Usage => {
+                let snapshot = self.snapshot(&client, session_id).await?;
+                Some(lines(oath_protocol::state_words::usage(&snapshot.usage)))
+            }
+            OfSession::Context => {
+                let inspect = oath_protocol::command::ContextInspectParams {
+                    session_id: host,
+                    turn_id: None,
+                    manifest_id: None,
+                };
+                Some(match client.call(Request::ContextInspect(inspect)).await {
+                    Ok(Response::ContextInspect(found)) => {
+                        lines(oath_protocol::state_words::budget(&found))
+                    }
+                    Ok(_) => return Err(mismatched("context.inspect")),
+                    Err(ClientError::Server(why)) if why.code == ProtocolErrorCode::NotFound => {
+                        "No model call was made in this session yet.".to_owned()
+                    }
+                    Err(error) => return Err(host_error(error)),
+                })
+            }
+            OfSession::Title(title) => {
+                let called = match title {
+                    Title::Asked => self.snapshot(&client, session_id).await?.session.title,
+                    Title::Agents => self.call_it(&client, session_id, None).await?,
+                    Title::Given(title) => self.call_it(&client, session_id, Some(title)).await?,
+                };
+                Some(crate::commands::called(called.as_deref()))
+            }
+            OfSession::Fork => {
+                let fork = oath_protocol::command::SessionForkParams { session_id: host };
+                let Response::SessionFork(forked) = client
+                    .call(Request::SessionFork(fork))
+                    .await
+                    .map_err(host_error)?
+                else {
+                    return Err(mismatched("session.fork"));
+                };
+                Some(crate::commands::forked(&forked.session))
+            }
+            OfSession::Archive => {
+                let archive = oath_protocol::command::SessionArchiveParams { session_id: host };
+                client
+                    .call(Request::SessionArchive(archive))
+                    .await
+                    .map_err(host_error)?;
+                Some(crate::commands::archived(host))
+            }
+        };
+        if let Some(said) = said {
+            self.say(session_id, said).await;
+        }
+        Ok(PromptResponse {
+            stop_reason: StopReason::EndTurn,
+        })
+    }
+
+    /// `/resume`: have a session that was paused go on, or one whose work its host held for its person. A prompt
+    /// that says nothing: it lasts as long as the turn that goes on, and its cancel stops that one and no other.
+    async fn go_on(
+        self: &Arc<Self>,
+        ticket: Ticket,
+        session_id: SessionId,
+        client: &Arc<Client>,
+        host: SessionId,
+    ) -> Result<PromptResponse, RpcError> {
+        let now = self.snapshot(client, session_id).await?;
+        let turn = now.current_turn_id;
+        let halted = now.session.status == oath_protocol::dto::SessionState::Paused
+            || now.session.held.is_some();
+        let (done, ended) = oneshot::channel();
+        {
+            let mut state = self.state();
+            let cancelled =
+                (state.arrived.get(&ticket)).is_some_and(|arrived| *arrived.cancelled.borrow());
+            let Some(session) = state.sessions.get_mut(&session_id) else {
+                return Err(not_open(session_id));
+            };
+            if cancelled {
+                return Ok(PromptResponse {
+                    stop_reason: StopReason::Cancelled,
+                });
+            }
+            if session.undoing {
+                return Err(RpcError::invalid_params(
+                    "an undo is already running in this session",
+                ));
+            }
+            // The host would have it wait for what runs to end, to find nothing then. What waits it looks at
+            // again: an answer that came too late leaves a turn that only this has go on.
+            let runs = match turn {
+                Some(_) => now.turn_waits == Some(false),
+                None => session.prompt.is_some(),
+            };
+            if !halted && runs {
+                return Err(RpcError::invalid_params(
+                    "this session is not paused: what is at work in it goes on by itself, or once \
+                     what it asks you is answered",
+                ));
+            }
+            session.is_to_go_on(Prompt::going_on(ticket, done));
+        }
+        self.is_known_of(ticket);
+        let (me, asks) = (Arc::clone(self), Arc::clone(client));
+        tokio::spawn(async move {
+            me.have_it_go_on(&asks, (session_id, host, ticket), turn)
+                .await;
+        });
+        let ending = ended
+            .await
+            .map_err(|_| RpcError::internal("the prompt was abandoned"))?;
+        // A turn may have reached a server and listed its prompts.
+        self.offer_commands(client, session_id).await;
+        ending.map(|stop_reason| PromptResponse { stop_reason })
+    }
+
+    /// Ask the host to have its session `host` go on for the prompt `serial`, with `turn` where one waits, and end
+    /// that prompt where no turn is left to.
+    async fn have_it_go_on(
+        &self,
+        client: &Client,
+        (session_id, host, serial): (SessionId, SessionId, Ticket),
+        turn: Option<TurnId>,
+    ) {
+        self.after_cancelling(session_id).await;
+        let asks = (self.state().sessions.get_mut(&session_id))
+            .is_some_and(|session| session.asks_to_go_on(serial, turn));
+        if !asks {
+            self.finish(session_id, serial, Ok(StopReason::Cancelled));
+            return;
+        }
+        let resume = oath_protocol::command::SessionResumeParams {
+            session_id: host,
+            // The person watches it in their editor, which can cancel it.
+            intent: Some(oath_protocol::dto::TurnIntent::Interactive),
+        };
+        let resumed = client.call(Request::SessionResume(resume)).await;
+        // Answered once what went on has ended, or waits again: its frames end the prompt, as they do any. None
+        // comes where nothing waited to go on, nor of a turn that waits for an answer, as it did.
+        let now = self.snapshot(client, session_id).await;
+        self.until_read(session_id).await;
+        if let Err(error) = resumed {
+            self.finish(session_id, serial, Err(host_error(error)));
+            return;
+        }
+        let waits = now.is_ok_and(|now| {
+            now.pending_questions.is_empty()
+                && (self.state().sessions.get_mut(&session_id))
+                    .is_some_and(|session| session.goes_on_with(serial, now.current_turn_id))
+        });
+        if !waits {
+            self.finish(session_id, serial, Ok(StopReason::EndTurn));
+        }
+    }
+
+    /// Wait until all that the host sent before it answered the last look at `session_id` is read.
+    async fn until_read(&self, session_id: SessionId) {
+        let began = std::time::Instant::now();
+        while began.elapsed() < TO_CLOSE
+            && (self.state().sessions.get(&session_id)).is_some_and(|session| session.quiet > 0)
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
     }
 
     /// `/servers`: the MCP servers the editor passes the session, listed, let run or stopped, in their
@@ -3290,6 +3892,8 @@ impl Adapter {
                 self.tell(session_id, notice).await;
             }
         }
+        // What was set of that one, and what it is called, may be another by now.
+        self.show_settings(client, session_id).await;
         Ok(Some((continues, snapshot)))
     }
 
@@ -4200,6 +4804,8 @@ struct Prompted {
     attachments: Vec<PromptAttachment>,
     /// The other files they gave.
     gifts: Vec<Gift>,
+    /// Whether a file of the folder's was linked, which goes with the words as where it is.
+    links: bool,
 }
 
 /// The most of a file's text that goes with the words themselves: a frame to the host holds
@@ -4257,6 +4863,7 @@ fn prompt_content(blocks: &[Value], folder: &Path) -> Result<Prompted, RpcError>
                     said.gifts.push(Gift::at(path));
                     continue;
                 }
+                said.links = true;
                 words.push(format!(
                     "(Linked: {} at {})",
                     link.title.unwrap_or(link.name),
@@ -4486,6 +5093,39 @@ fn named_folder(cwd: &Path) -> Option<(PathBuf, bool)> {
     ))
 }
 
+/// The refusal of a session that is named with a folder it does not work in.
+fn works_elsewhere(session_id: SessionId, cwd: &Path) -> RpcError {
+    RpcError::invalid_params(format!(
+        "session {session_id} does not work in {}",
+        cwd.display()
+    ))
+}
+
+/// Refuse options given with a session that say no value, or say one option twice: the whole request is then
+/// refused, before anything of it is done.
+fn well_formed(given: &[crate::wire::InitialOption]) -> Result<(), RpcError> {
+    for (nth, one) in given.iter().enumerate() {
+        let is_one = match one.kind.as_deref() {
+            Some("boolean") => one.value.is_boolean(),
+            _ => one.value.is_string(),
+        };
+        if !is_one {
+            return Err(RpcError::invalid_params(
+                "an option given with a session has a value of another type than it says",
+            ));
+        }
+        if given[..nth]
+            .iter()
+            .any(|before| before.config_id == one.config_id)
+        {
+            return Err(RpcError::invalid_params(
+                "an option is given twice with a session",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// The refusal of a prompt in a session whose folder `cwd` is gone. The design
 /// words send the person to fork the session into a folder that exists; a fork
 /// keeps its parent's folder (`session.fork` takes none), so they say what can
@@ -4522,14 +5162,12 @@ pub(crate) fn held_words(held: &oath_protocol::dto::HeldTask) -> String {
     }
 }
 
-/// A session's title in the editor's list: its objective, which is its
-/// title, marked when its folder no longer exists or its records cannot be
+/// A session's title in the editor's list: what it is called, marked when its folder no longer exists or its records cannot be
 /// read, or its task waits for its person.
 fn listed_title(summary: &oath_protocol::dto::SessionSummary) -> Option<String> {
     let mut title = summary
-        .objective
-        .as_deref()
-        .map(|objective| oath_core::text::reveal(objective).into_owned());
+        .called()
+        .map(|called| oath_core::text::reveal(called).into_owned());
     let mut mark = |words: String| {
         title = Some(match title.take() {
             Some(title) => format!("{title} ({words})"),
@@ -4797,6 +5435,7 @@ mod tests {
         use oath_core::ids::PrincipalId;
         use oath_core::time::Timestamp;
         let summary = oath_protocol::dto::SessionSummary {
+            title: None,
             session_id: SessionId::generate(),
             principal_id: PrincipalId::generate(),
             status: oath_protocol::dto::SessionState::Active,

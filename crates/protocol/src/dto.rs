@@ -1068,9 +1068,14 @@ pub struct SessionSummary {
     /// The folder it works in, when the server says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace: Option<String>,
-    /// What it is for, its objective, which is its title: the person's
-    /// first prompt cut to 200 characters. Additive and absent for a session
-    /// with no task yet or whose records could not be read.
+    /// What it is called: what its person called it, else its agent, else how
+    /// its first prompt begins. Additive, and absent where nobody has called
+    /// it anything ([`Self::called`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// What it is for, its objective: the person's first prompt cut to 200
+    /// characters, or what its client made it with. Additive and absent for a
+    /// session with no task yet or whose records could not be read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub objective: Option<String>,
     /// Why its records could not be read, for a session a listing names
@@ -1144,10 +1149,20 @@ impl SessionSummary {
             created_at: session.created_at,
             updated_at: session.updated_at,
             workspace: None,
+            title: (session.title.as_ref())
+                .and_then(|title| title.called())
+                .map(str::to_owned),
             objective: None,
             unreadable: None,
             held: None,
         }
+    }
+
+    /// What a list calls it: its title, or what it is for where it has none,
+    /// as one made before titles were has not.
+    #[must_use]
+    pub fn called(&self) -> Option<&str> {
+        self.title.as_deref().or(self.objective.as_deref())
     }
 
     /// The same summary, naming the folder the session works in.
@@ -1423,6 +1438,10 @@ pub struct SessionSnapshot {
     pub agents: Vec<AgentSummary>,
     /// Turn currently running, if any.
     pub current_turn_id: Option<TurnId>,
+    /// Whether that turn waits, for an answer, for another agent or for the session to go on, and runs
+    /// nothing of its own meanwhile. Additive: absent with no turn, and from a build that does not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_waits: Option<bool>,
     /// The allocation the session's latest root turn was admitted with, and
     /// what it has spent of it; absent for a turn recorded before allocations
     /// were, and from a snapshot of a build before them.
@@ -3374,6 +3393,7 @@ mod tests {
 
     fn domain_session() -> Session {
         Session {
+            title: None,
             archived_from: None,
             id: SessionId::generate(),
             principal_id: PrincipalId::generate(),
@@ -3495,6 +3515,7 @@ mod tests {
             active_tasks: Vec::new(),
             agents: Vec::new(),
             current_turn_id: None,
+            turn_waits: None,
             turn_allocation: None,
             usage: UsageSummary::default(),
             pending_approvals: Vec::new(),
@@ -3538,6 +3559,7 @@ mod tests {
             active_tasks: Vec::new(),
             agents: Vec::new(),
             current_turn_id: None,
+            turn_waits: None,
             turn_allocation: None,
             usage: UsageSummary::default(),
             pending_approvals: Vec::new(),
@@ -3714,6 +3736,7 @@ mod tests {
     #[test]
     fn a_summarys_objective_and_a_questions_reach_are_absent_until_filled() {
         let summary = SessionSummary {
+            title: None,
             session_id: SessionId::generate(),
             principal_id: PrincipalId::generate(),
             status: SessionState::Active,
@@ -3935,6 +3958,7 @@ mod tests {
             active_tasks: Vec::new(),
             agents: Vec::new(),
             current_turn_id: None,
+            turn_waits: None,
             turn_allocation: None,
             usage: UsageSummary::default(),
             pending_approvals: Vec::new(),
@@ -3980,6 +4004,7 @@ mod tests {
             active_tasks: Vec::new(),
             agents: Vec::new(),
             current_turn_id: None,
+            turn_waits: None,
             turn_allocation: None,
             usage: UsageSummary::default(),
             pending_approvals: Vec::new(),
@@ -5704,6 +5729,30 @@ impl From<oath_core::inference::StructuredOutputMechanism> for StructuredOutputM
         match mechanism {
             M::ProviderConstrained => Self::ProviderConstrained,
             M::FallbackParsed => Self::FallbackParsed,
+        }
+    }
+}
+
+/// Whose word a session's title is. A deliberate copy, for the reason given on
+/// [`SessionState`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum TitledBy {
+    /// Its person's, which stands.
+    Person,
+    /// Its agent's.
+    Agent,
+    /// Nobody's: how its first prompt begins.
+    Prompt,
+}
+
+impl From<oath_core::session::TitleGiver> for TitledBy {
+    fn from(by: oath_core::session::TitleGiver) -> Self {
+        use oath_core::session::TitleGiver as By;
+        match by {
+            By::Person => Self::Person,
+            By::Agent => Self::Agent,
+            By::Prompt => Self::Prompt,
         }
     }
 }

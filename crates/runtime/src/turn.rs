@@ -5145,8 +5145,10 @@ impl<'a> TurnRunner<'a> {
         tools.extend(self.catalog.program_descriptor());
         // A session's root may ask its person, since its turn waits durably
         // for the answer; a child asks its parent.
+        // And what the session is called is for its root to say.
         if !self.catalog.is_childs() {
             tools.push(crate::questions::descriptor());
+            crate::titles::offer(&mut tools);
         }
         crate::examples::give(&mut tools);
         if let Some(extensions) = self.catalog.extensions() {
@@ -6317,15 +6319,17 @@ impl<'a> TurnRunner<'a> {
                 );
                 Ok(ProposalEffect::Refused)
             }
-            Proposed::Unchanged => {
-                said(
-                    progress,
-                    &["the proposal changed nothing".to_owned()],
-                    false,
-                );
+            Proposed::Unchanged { title } => {
+                let mut lines = vec!["the proposal changed nothing of the task".to_owned()];
+                lines.extend(title);
+                said(progress, &lines, false);
                 Ok(ProposalEffect::Unchanged)
             }
-            Proposed::Applied { changed, changeset } => {
+            Proposed::Applied {
+                changed,
+                changeset,
+                title,
+            } => {
                 let mut lines = Vec::new();
                 if let Some(changeset) = changeset {
                     lines.push(format!(
@@ -6348,6 +6352,7 @@ impl<'a> TurnRunner<'a> {
                     "execution state is now version {version} ({} field(s) changed)",
                     changed.len()
                 ));
+                lines.extend(title);
                 said(progress, &lines, false);
                 Ok(ProposalEffect::Changed)
             }
@@ -6373,19 +6378,25 @@ impl<'a> TurnRunner<'a> {
                     kind: "invalid_arguments".to_owned(),
                     message: bounded(&reason, MAX_REJECTION_DETAIL_BYTES),
                 }),
-                Proposed::Unchanged => Ok(serde_json::json!({
+                Proposed::Unchanged { title } => Ok(serde_json::json!({
                     "task_id": progress.state.task_id,
                     "version": progress.state.version,
                     "status": progress.state.status,
                     "changed": [],
+                    "title": title,
                 })),
-                Proposed::Applied { changed, changeset } => Ok(serde_json::json!({
+                Proposed::Applied {
+                    changed,
+                    changeset,
+                    title,
+                } => Ok(serde_json::json!({
                     "task_id": progress.state.task_id,
                     "version": progress.state.version,
                     "status": progress.state.status,
                     "changed": changed,
                     "changeset_id": changeset.map(|changeset| changeset.id),
                     "event_id": progress.last_event,
+                    "title": title,
                 })),
             },
         )
@@ -6439,7 +6450,9 @@ impl<'a> TurnRunner<'a> {
         }
         let changed = progress.state.changed_fields(&next);
         if changed.is_empty() {
-            return Ok(Proposed::Unchanged);
+            return Ok(Proposed::Unchanged {
+                title: self.named(handle, turn_id, progress, &proposal, caused_by),
+            });
         }
 
         // An implementer's completion makes its overlay into a change set,
@@ -6511,9 +6524,55 @@ impl<'a> TurnRunner<'a> {
             .map_err(|e| StopReason::Host(e.into()))?;
         progress.last_event = recorded.last().map(|e| e.id).unwrap_or(progress.last_event);
         progress.state = next;
+        let title = self.named(handle, turn_id, progress, &proposal, caused_by);
         Ok(Proposed::Applied {
             changed,
             changeset: made.map(Box::new),
+            title,
+        })
+    }
+
+    /// Call the session what `proposal` calls it, where it does, and what its agent is told of
+    /// that. A title that cannot be kept costs the update nothing.
+    fn named(
+        &self,
+        handle: &SessionHandle,
+        turn_id: TurnId,
+        progress: &TurnProgress,
+        proposal: &TaskStateProposal,
+        caused_by: EventId,
+    ) -> Option<String> {
+        let title = proposal.title.as_deref()?;
+        // Said, and the update taken without it: what the agent has done is not refused for a name.
+        if handle.agent_id != handle.root_agent_id {
+            return Some(
+                "`title` was not taken: it names the session, which its own agent does".into(),
+            );
+        }
+        if oath_core::session::title_of(title).is_none() {
+            return Some("`title` was not taken: nothing in it can be read".into());
+        }
+        let given = crate::titles::give(
+            self.writer,
+            handle.session_id,
+            oath_core::session::TitleGiver::Agent,
+            Some(title),
+            self.clock.now(),
+            |builder| {
+                builder
+                    .principal(handle.principal_id)
+                    .turn(turn_id)
+                    .task(progress.task.id)
+                    .agent(handle.agent_id)
+                    .caused_by(caused_by)
+            },
+        );
+        Some(match given {
+            Ok((called, _)) => crate::titles::told(&called),
+            Err(error) => {
+                tracing::warn!(session_id = %handle.session_id, %error, "a title was not kept");
+                "the title could not be kept".to_owned()
+            }
         })
     }
 
@@ -7388,13 +7447,14 @@ enum ProposalEffect {
 enum Proposed {
     /// Refused, and why, in the host's words.
     Rejected(String),
-    /// Valid, and it changed nothing.
-    Unchanged,
-    /// Committed: the fields it changed, and the change set an implementer's
-    /// completion made.
+    /// Valid, and it changed nothing of the task; with what came of the title it gave.
+    Unchanged { title: Option<String> },
+    /// Committed: the fields it changed, the change set an implementer's
+    /// completion made, and what came of the title it gave.
     Applied {
         changed: Vec<oath_core::task::TaskStateField>,
         changeset: Option<Box<oath_core::workspace::WorkspaceChangeSet>>,
+        title: Option<String>,
     },
 }
 

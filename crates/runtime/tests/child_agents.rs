@@ -285,6 +285,33 @@ async fn run(
     (lab, session_id, outcomes)
 }
 
+// What the session is called is for its own agent to say: a child is told so, and the session keeps the name
+// it has.
+#[tokio::test]
+async fn a_child_does_not_name_the_session() {
+    let (lab, session_id, outcomes) = run("understand add", &["find add"], |child_task| {
+        let names = serde_json::json!({ "task_id": child_task.to_string(),
+                                        "expected_task_state_version": 2, "title": "Mine" });
+        let mut turns = vec![
+            explore(),
+            call("agents.join", serde_json::json!({})),
+            call("task.update", names),
+        ];
+        turns.extend(complete(child_task, found()));
+        turns.push(answer("add is in src/lib.rs"));
+        turns
+    })
+    .await;
+    assert_eq!(outcomes[0].outcome, LoopOutcome::TurnComplete);
+    let child = lab.only_child(session_id);
+    assert_eq!(child.status, AgentStatus::Completed, "it goes on");
+    let reader = lab.db.reader().unwrap();
+    let record = oath_store::repository::session::get(&reader, session_id);
+    let title = record.unwrap().unwrap().title.unwrap();
+    assert_eq!(title.called(), Some("find add"));
+    assert_eq!(title.agent, None);
+}
+
 // A parent that joins waits; the child runs, completes its task by
 // `task.update`, delivers its result; the host records the result it composes,
 // ends the child and releases what it held; and the parent resumes with the

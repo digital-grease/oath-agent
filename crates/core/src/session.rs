@@ -127,6 +127,10 @@ pub struct Session {
     /// existed.
     #[serde(default)]
     pub speed: Option<SessionSpeed>,
+    /// What the session is called, where anyone has called it anything; absent
+    /// from every record written before it existed.
+    #[serde(default)]
+    pub title: Option<SessionTitle>,
     /// The status an archived session was archived from, which an unarchive
     /// restores, since `ARCHIVED` overwrites it. Present exactly while the
     /// session is `ARCHIVED`, and absent from every record written before it
@@ -410,6 +414,124 @@ pub struct SessionSpeed {
     pub principal_id: PrincipalId,
     /// When.
     pub set_at: Timestamp,
+}
+
+/// The most characters a session's title has: a line of a list, with room beside it.
+pub const MOST_TITLE: usize = 100;
+
+/// Who called a session what it is called. Closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum TitleGiver {
+    /// Its person, whose title stands until they give another or take it back.
+    Person,
+    /// Its agent, as it found what the work is and as the work turned.
+    Agent,
+    /// The first line of its first prompt, until somebody says better.
+    Prompt,
+}
+
+/// What a session is called, by each who called it something: its person's word before its
+/// agent's, and either before the prompt it began with. Each is kept, so that a person who takes
+/// theirs back has the agent's again.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct SessionTitle {
+    /// What its person calls it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub person: Option<String>,
+    /// What its agent called it last.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    /// How its first prompt begins.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+}
+
+impl SessionTitle {
+    /// What it is called.
+    #[must_use]
+    pub fn called(&self) -> Option<&str> {
+        (self.person.as_deref())
+            .or(self.agent.as_deref())
+            .or(self.prompt.as_deref())
+    }
+
+    /// What `by` calls it.
+    pub fn of(&mut self, by: TitleGiver) -> &mut Option<String> {
+        match by {
+            TitleGiver::Person => &mut self.person,
+            TitleGiver::Agent => &mut self.agent,
+            TitleGiver::Prompt => &mut self.prompt,
+        }
+    }
+
+    /// The same for a session forked from the one so called: what it is called says it is the
+    /// fork, so that the two can be told apart in a list.
+    #[must_use]
+    pub fn forked(mut self) -> Self {
+        const FORK: &str = " (fork)";
+        let by = if self.person.is_some() {
+            TitleGiver::Person
+        } else if self.agent.is_some() {
+            TitleGiver::Agent
+        } else {
+            TitleGiver::Prompt
+        };
+        if let Some(title) = self.of(by)
+            && !title.ends_with(FORK)
+        {
+            *title = cut_title(title, MOST_TITLE - FORK.chars().count());
+            title.push_str(FORK);
+        }
+        self
+    }
+}
+
+/// `words` as a title: one line, each run of spaces one, nothing in it that cannot be seen, and
+/// no more than [`MOST_TITLE`] characters, cut between words where it can be. None where nothing
+/// is left.
+#[must_use]
+pub fn title_of(words: &str) -> Option<String> {
+    let line: String = words
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .filter(|c| !crate::text::is_invisible(*c))
+        .collect();
+    let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!line.is_empty()).then(|| cut_title(&line, MOST_TITLE))
+}
+
+/// The title a first prompt gives: its first line that says something, without what marks it as a
+/// heading or a quotation, the fence of a block of code passed over.
+#[must_use]
+pub fn title_of_prompt(prompt: &str) -> Option<String> {
+    prompt
+        .lines()
+        .map(|line| line.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '#' | '>')))
+        .filter(|line| !line.starts_with("```") && !line.starts_with("~~~"))
+        .filter(|line| line.chars().any(char::is_alphanumeric))
+        .find_map(title_of)
+}
+
+/// `title` in `most` characters: whole where it fits, and else cut at the last space in its
+/// second half, or where it must be.
+fn cut_title(title: &str, most: usize) -> String {
+    if title.chars().count() <= most {
+        return title.to_owned();
+    }
+    let mut kept: String = title.chars().take(most.saturating_sub(1)).collect();
+    let next_is_space = title.chars().nth(most.saturating_sub(1)) == Some(' ');
+    if !next_is_space
+        && let Some(space) = kept.rfind(' ')
+        && space >= kept.len() / 2
+    {
+        kept.truncate(space);
+    }
+    let mut kept = kept.trim_end().to_owned();
+    kept.push('\u{2026}');
+    kept
 }
 
 /// Lifecycle of a turn.
@@ -1005,6 +1127,81 @@ mod tests {
         assert_eq!(SessionLifecycle::default(), SessionLifecycle::HostOwned);
     }
 
+    // A title is a line that can be read in a list, whoever gives it: nothing hidden in it, no break, no
+    // longer than it may be, and cut between words; what says nothing is none.
+    #[test]
+    fn a_title_is_one_readable_line_of_bounded_length() {
+        for (words, title) in [
+            (
+                "  the sign-in\n\tand its  waits ",
+                Some("the sign-in and its waits"),
+            ),
+            ("safe\u{202E}gnp.exe\u{200B}", Some("safegnp.exe")),
+            ("\u{1b}[2Jx", Some("[2Jx")),
+            (" \n\u{200B} ", None),
+            ("", None),
+        ] {
+            assert_eq!(title_of(words).as_deref(), title, "{words:?}");
+        }
+        let long = title_of(&"every word counts ".repeat(20)).unwrap();
+        assert!(long.chars().count() <= MOST_TITLE, "{long}");
+        assert!(
+            long.ends_with("word\u{2026}")
+                || long.ends_with("every\u{2026}")
+                || long.ends_with("counts\u{2026}"),
+            "{long}"
+        );
+        let unbroken = title_of(&"\u{e9}".repeat(300)).unwrap();
+        assert_eq!(unbroken.chars().count(), MOST_TITLE);
+        let exact = "a".repeat(MOST_TITLE);
+        assert_eq!(title_of(&exact), Some(exact));
+    }
+
+    // A first prompt is known by its first line that says something, without what marks it as a heading, a
+    // quotation or code.
+    #[test]
+    fn a_prompt_is_called_by_its_first_line_that_says_something() {
+        for (prompt, title) in [
+            ("fix the login\nit times out", Some("fix the login")),
+            (
+                "\n\n## Fix the login\n\nIt times out.",
+                Some("Fix the login"),
+            ),
+            ("> it said no\nwhy?", Some("it said no")),
+            ("```rust\nfn main() {}\n```", Some("fn main() {}")),
+            ("---\n???\nwhat is this", Some("what is this")),
+            ("?!", None),
+        ] {
+            assert_eq!(title_of_prompt(prompt).as_deref(), title, "{prompt:?}");
+        }
+    }
+
+    // What its person calls a session stands over its agent's word, and that over its first prompt's; each is
+    // kept beneath the other. A fork is told from what it was forked from, once.
+    #[test]
+    fn a_session_is_called_what_its_person_says_before_anyone_else() {
+        let mut title = SessionTitle::default();
+        assert_eq!(title.called(), None);
+        *title.of(TitleGiver::Prompt) = Some("fix it".to_owned());
+        assert_eq!(title.called(), Some("fix it"));
+        *title.of(TitleGiver::Agent) = Some("The login's timeout".to_owned());
+        assert_eq!(title.called(), Some("The login's timeout"));
+        *title.of(TitleGiver::Person) = Some("Login".to_owned());
+        assert_eq!(title.called(), Some("Login"));
+        let fork = title.clone().forked().forked();
+        assert_eq!(fork.called(), Some("Login (fork)"));
+        *title.of(TitleGiver::Person) = None;
+        assert_eq!(
+            title.clone().forked().called(),
+            Some("The login's timeout (fork)")
+        );
+        *title.of(TitleGiver::Agent) = Some("a".repeat(MOST_TITLE));
+        let long = title.forked();
+        assert_eq!(long.called().unwrap().chars().count(), MOST_TITLE);
+        assert!(long.called().unwrap().ends_with("\u{2026} (fork)"));
+        assert_eq!(SessionTitle::default().forked(), SessionTitle::default());
+    }
+
     #[test]
     fn only_the_paused_part_of_an_interval_is_left_out_of_its_time() {
         // A pause before the interval, one straddling either end, and one still
@@ -1130,6 +1327,7 @@ mod tests {
             archived_from: None,
             version: 1,
             speed: None,
+            title: None,
         };
         let mut value = serde_json::to_value(&session).unwrap();
         value.as_object_mut().unwrap().remove("archived_from");

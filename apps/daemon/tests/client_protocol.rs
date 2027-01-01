@@ -848,6 +848,18 @@ async fn a_subscriber_that_falls_behind_is_caught_up_from_the_ledger() {
         harness.daemon.caught_up() > 0,
         "and at least one of them arrived by way of the ledger rather than the bus"
     );
+    // What extensions offer is in no session's ledger to be read back, so a client that missed
+    // anything is told to ask again.
+    while !arrived
+        .iter()
+        .any(|event| event == "extension.list_changed")
+    {
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(20), events.next())
+            .await
+            .expect("a client that fell behind is told that extensions may have changed")
+            .expect("the stream stayed open");
+        arrived.push(frame.event.as_str().to_owned());
+    }
     harness.stop().await;
 }
 

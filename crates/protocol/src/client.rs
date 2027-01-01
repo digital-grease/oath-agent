@@ -202,7 +202,9 @@ impl Client {
                                 // Recorded, not awaited: see `EVENT_BUFFER`.
                                 dropped.fetch_add(1, Ordering::Relaxed);
                             }
-                            Err(mpsc::error::TrySendError::Closed(_)) => break,
+                            // Nobody listens for events: the connection is still there for
+                            // what is asked over it, and ends with its client.
+                            Err(mpsc::error::TrySendError::Closed(_)) => {}
                         }
                     }
                 } else if let Ok(envelope) = serde_json::from_value::<ResponseEnvelope>(value)
@@ -566,6 +568,46 @@ mod tests {
         assert!(
             events.missed() > 0,
             "and the frontend can tell that its view has a gap"
+        );
+        server.abort();
+    }
+
+    // A client that asks and does not listen lets go of its events, and is answered all the same: an event that
+    // comes to it, as the host's own notices come to every client, ends nothing.
+    #[tokio::test]
+    async fn a_client_that_listens_for_no_event_is_still_answered() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("s");
+        let (let_go, gone) = tokio::sync::oneshot::channel::<()>();
+        let server = serving(socket.clone(), |mut writer| {
+            tokio::spawn(async move {
+                let _ = gone.await;
+                let notice = serde_json::json!({
+                    "protocol": 1, "event": "extension.list_changed", "data": {},
+                });
+                let answer = serde_json::json!({
+                    "protocol": 1, "id": "cmd_2", "result": { "sessions": [] }, "error": null,
+                });
+                for frame in [notice.clone(), notice, answer] {
+                    writer.write(&frame).await.expect("the client still reads");
+                }
+            })
+        })
+        .await;
+        let (client, events) = Client::connect(&Endpoint::unix(&socket), "test", Vec::new())
+            .await
+            .expect("connect");
+        drop(events);
+        let_go.send(()).unwrap();
+        let answered = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            client.call(Request::SessionList(SessionListParams::default())),
+        )
+        .await
+        .expect("it is answered");
+        assert!(
+            matches!(answered, Ok(Response::SessionList(_))),
+            "{answered:?}"
         );
         server.abort();
     }

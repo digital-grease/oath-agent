@@ -2375,7 +2375,7 @@ async fn a_session_whose_folder_is_gone_loads_read_only() {
 // Editor: the store restored while a turn ran, the daemon started after it
 // holds the task `RESTORED`; an editor listing the folder marks the session,
 // and one reopening it is told why its task waits, by the backup's time, and
-// the command that continues it, since the editor offers no resume of its own.
+// has it go on with `/resume`, which ends as the turn that goes on does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_editor_reopening_a_task_held_by_a_restore_is_told_why_and_how_to_go_on() {
     let host = Host::start(&answers(&["before the backup"])).await;
@@ -2395,7 +2395,7 @@ async fn an_editor_reopening_a_task_held_by_a_restore_is_told_why_and_how_to_go_
     let taken = oath_core::time::Timestamp::parse_rfc3339("2026-11-01T09:30:41Z").unwrap();
     let database = host.dir.path().join("data").join("state.db");
     let host = host
-        .restart_after(&answers(&["should not be asked"]), |data| {
+        .restart_after(&answers(&["it went on"]), |data| {
             let database = data.join("state.db");
             crate::backup_commands::a_turn_left_in(&database, &session, false);
             crate::backup_commands::restored_in(&database, taken);
@@ -2454,6 +2454,17 @@ async fn an_editor_reopening_a_task_held_by_a_restore_is_told_why_and_how_to_go_
                     .is_some_and(|text| text.starts_with(&says))
         })
         .await;
+    let mut seen = Vec::new();
+    let resume = json!({ "sessionId": session, "prompt": [{ "type": "text", "text": "/resume" }] });
+    let ended = second
+        .call("session/prompt", resume, &mut seen)
+        .await
+        .unwrap();
+    assert_eq!(ended["stopReason"], "end_turn");
+    let said: String = updates(&seen, "agent_message_chunk")
+        .filter_map(|m| m["params"]["update"]["content"]["text"].as_str())
+        .collect();
+    assert!(said.contains("it went on"), "{said}");
     second.close().await;
     host.stop().await;
 }

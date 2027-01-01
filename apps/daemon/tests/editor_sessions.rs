@@ -180,6 +180,7 @@ async fn sessions_are_listed_by_the_folder_they_work_in() {
                     workspace,
                     open: false,
                     archived: false,
+                    cursor: None,
                 }))
                 .await
                 .unwrap()
@@ -233,6 +234,7 @@ async fn sessions_are_listed_by_the_folder_they_work_in() {
             workspace: Some(one.to_str().unwrap().to_owned()),
             open: true,
             archived: false,
+            cursor: None,
         }))
         .await
         .unwrap()

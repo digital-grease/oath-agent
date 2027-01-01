@@ -16,9 +16,9 @@ mod ending;
 mod thinking;
 mod undo;
 pub use answers::{
-    answer_letter, answer_named, answer_word, answerable, approval_whole_lines, budget_lines,
-    change_lines, model_choices, model_lines, reach_lines, reach_words, reasoning_lines,
-    reasoning_set_lines, reasoning_words, speed_lines, speed_set_lines, status_lines, usage_lines,
+    answer_letter, answer_named, answer_word, answerable, approval_whole_lines, change_lines,
+    model_choices, model_lines, reach_lines, reach_words, reasoning_lines, reasoning_set_lines,
+    speed_lines, speed_set_lines,
 };
 pub use calls::{
     CallBrief, CallOutcome, OUTCOME_HEAD, SUMMARY_VALUE, call_brief, call_outcome, call_summary,
@@ -1322,8 +1322,8 @@ pub fn cut(text: &str, max: usize) -> String {
 }
 
 /// One line of a session listing: its short id, status, last activity, folder
-/// and objective, cut to [`LISTED_OBJECTIVE`]; one whose records cannot be read
-/// says why instead of its folder and objective. Every character no person can
+/// and what it is called, cut to [`LISTED_OBJECTIVE`]; one whose records cannot
+/// be read says why instead of its folder and its title. Every character no person can
 /// see is written as its escape.
 #[must_use]
 pub fn session_line(session: &oath_protocol::dto::SessionSummary) -> String {
@@ -1341,10 +1341,11 @@ pub fn session_line(session: &oath_protocol::dto::SessionSummary) -> String {
         None => format!(
             "{head}  {}  {}",
             reveal(session.workspace.as_deref().unwrap_or("-")),
-            reveal(&session.objective.as_deref().map_or_else(
-                || "-".to_owned(),
-                |objective| cut(objective, LISTED_OBJECTIVE)
-            ))
+            reveal(
+                &session
+                    .called()
+                    .map_or_else(|| "-".to_owned(), |called| cut(called, LISTED_OBJECTIVE))
+            )
         ),
     };
     // A session whose task a daemon held for its person says so, and why.
@@ -1454,6 +1455,7 @@ mod tests {
     fn a_listing_line_names_a_session_by_its_short_id_and_cuts_its_objective() {
         let at = oath_core::time::Timestamp::UNIX_EPOCH;
         let mut session = oath_protocol::dto::SessionSummary {
+            title: None,
             session_id: "session_01920000-0000-7000-8000-00004f2a1c9b"
                 .parse()
                 .unwrap(),
@@ -1626,6 +1628,7 @@ mod tests {
         let now = oath_core::time::Timestamp::UNIX_EPOCH;
         let snapshot = SessionSnapshot {
             session: oath_protocol::dto::SessionSummary {
+                title: None,
                 session_id: oath_core::ids::SessionId::generate(),
                 principal_id: oath_core::principal::LOCAL_USER,
                 status: oath_protocol::dto::SessionState::Active,
@@ -1642,6 +1645,7 @@ mod tests {
             active_tasks: Vec::new(),
             agents: Vec::new(),
             current_turn_id: None,
+            turn_waits: None,
             turn_allocation: None,
             usage: oath_protocol::dto::UsageSummary::default(),
             pending_approvals: Vec::new(),
@@ -1897,6 +1901,7 @@ mod tests {
         };
         let snapshot = SessionSnapshot {
             session: oath_protocol::dto::SessionSummary {
+                title: None,
                 session_id: oath_core::ids::SessionId::generate(),
                 principal_id: oath_core::principal::LOCAL_USER,
                 status: oath_protocol::dto::SessionState::Active,
@@ -1921,6 +1926,7 @@ mod tests {
             active_tasks: Vec::new(),
             agents: Vec::new(),
             current_turn_id: None,
+            turn_waits: None,
             turn_allocation: None,
             usage: oath_protocol::dto::UsageSummary::default(),
             pending_approvals: vec![oath_protocol::dto::PendingApproval {
@@ -2646,6 +2652,7 @@ mod tests {
         let now = oath_core::time::Timestamp::UNIX_EPOCH;
         SessionSnapshot {
             session: oath_protocol::dto::SessionSummary {
+                title: None,
                 session_id: oath_core::ids::SessionId::generate(),
                 principal_id: oath_core::principal::LOCAL_USER,
                 status: oath_protocol::dto::SessionState::Active,
@@ -2662,6 +2669,7 @@ mod tests {
             active_tasks: Vec::new(),
             agents: Vec::new(),
             current_turn_id: None,
+            turn_waits: None,
             turn_allocation: None,
             usage: oath_protocol::dto::UsageSummary::default(),
             pending_approvals: pending,

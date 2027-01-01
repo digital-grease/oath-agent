@@ -36,11 +36,13 @@ use oath_core::agent::{AgentInstance, AgentLineage, AgentStatus};
 use oath_core::checkpoint::LedgerCursor;
 use oath_core::context::{ContextAuthority, ContextPriority, FragmentKind, SemanticRole};
 use oath_core::event::{
-    DomainEvent, NewEvent, SessionReasoningSet, SessionRoutePinned, SessionSpeedSet, StreamRef,
-    TaskCreated,
+    DomainEvent, NewEvent, SessionReasoningSet, SessionRoutePinned, SessionSpeedSet,
+    SessionTitleSet, StreamRef, TaskCreated,
 };
 use oath_core::ids::{AgentId, CheckpointId, PrincipalId, SessionId, TaskId};
-use oath_core::session::{Session, SessionLifecycle, SessionStatus, TurnStatus};
+use oath_core::session::{
+    Session, SessionLifecycle, SessionStatus, SessionTitle, TitleGiver, TurnStatus,
+};
 use oath_core::task::{ContractConstraint, Task, TaskState};
 use oath_store::StateMutation;
 use oath_store::repository::{
@@ -399,6 +401,7 @@ impl InProcessSessionRuntime {
             reasoning: None,
             archived_from: None,
             speed: None,
+            title: None,
         };
         // A root's budget from this host's configuration, as any new
         // session's root has.
@@ -579,6 +582,38 @@ impl InProcessSessionRuntime {
                     speed: Some(speed),
                 }],
             ));
+        }
+        // And what it is called, by each who called it something; a person's fork says it is one,
+        // and what goes on after an undo is the same conversation.
+        if let Some(title) = parent.title.clone() {
+            let mut title = if caused_by.is_none() {
+                title.forked()
+            } else {
+                title
+            };
+            let called = title.called().map(str::to_owned);
+            let mut given_so_far = SessionTitle::default();
+            for given_by in [TitleGiver::Prompt, TitleGiver::Agent, TitleGiver::Person] {
+                let Some(given) = title.of(given_by).clone() else {
+                    continue;
+                };
+                *given_so_far.of(given_by) = Some(given.clone());
+                batch.push((
+                    event(
+                        StreamRef::session(session_id),
+                        DomainEvent::SessionTitleSet(SessionTitleSet {
+                            session_id,
+                            given_by,
+                            title: Some(given),
+                            called: called.clone(),
+                        }),
+                    ),
+                    vec![StateMutation::SetSessionTitle {
+                        session_id,
+                        title: Box::new(given_so_far.clone()),
+                    }],
+                ));
+            }
         }
         Ok(ForkRecords {
             forked: Forked {

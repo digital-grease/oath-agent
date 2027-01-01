@@ -625,6 +625,7 @@ pub mod situation;
 pub mod skills;
 pub mod standing;
 pub mod taint;
+pub(crate) mod titles;
 pub mod tools;
 pub mod turn;
 pub mod usage;

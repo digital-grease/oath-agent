@@ -84,6 +84,9 @@ pub struct Typed {
     pub tell: &'static str,
     /// The task that goes on follows it, and what it goes on with.
     pub resume: &'static str,
+    /// What lets a session's routing choose again; empty where a client has a control of its own
+    /// for that.
+    pub unpin: &'static str,
 }
 
 impl Typed {
@@ -91,16 +94,19 @@ impl Typed {
     pub const SHELL: Self = Self {
         tell: ":tell",
         resume: ":programs resume",
+        unpin: ":unpin",
     };
     /// In an editor.
     pub const EDITOR: Self = Self {
         tell: "/tell",
         resume: "/programs resume",
+        unpin: "",
     };
     /// At a terminal.
     pub const TERMINAL: Self = Self {
         tell: "oath agents tell <its task>",
         resume: "oath agents resume",
+        unpin: "oath session unpin",
     };
 }
 
@@ -455,7 +461,7 @@ pub fn words(frame: &EventFrame, typed: Typed) -> Option<String> {
 
 /// What a paused task waits for, and what its person may do.
 fn pause_words(pause: &ProgramPauseSummary, task: &str, typed: Typed) -> String {
-    let Typed { tell, resume } = typed;
+    let Typed { tell, resume, .. } = typed;
     let named = task.parse().map_or_else(
         |_| task.to_owned(),
         |id: ProgramTaskId| oath_core::ids::short_form(&id),

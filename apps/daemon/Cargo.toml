@@ -41,6 +41,8 @@ tokio = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+# What a test has pass in a stored record, as a question's time does.
+rusqlite = { workspace = true }
 tempfile = { workspace = true }
 # The fake MCP server and authorization server a held call's sign-in is
 # made against; never in a build that serves a person.

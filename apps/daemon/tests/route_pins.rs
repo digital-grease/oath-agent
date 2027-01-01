@@ -5,10 +5,9 @@
 //! session of theirs, and only to a model the host has recorded or to a
 //! provider. A snapshot shows it, and the route the root holds by its
 //! model's configured name and its provider, never by its deployment.
-//! Neither the pin's events nor routing's reach a client: each is withheld.
-//!
-//! So is the reasoning level a person sets for a session's turns, which a
-//! snapshot shows and which needs no record the host has made.
+//! What a person sets is told to every client that shows the session, the
+//! pin, the reasoning level of its turns and the speed of its calls; what
+//! routing decides is not: a snapshot says it.
 
 use crate::common;
 
@@ -84,8 +83,9 @@ fn code(error: ClientError) -> ProtocolErrorCode {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_pin_set_over_the_socket_is_the_persons_and_the_snapshot_shows_it_and_the_route() {
     let harness = Harness::start().await;
-    let (client, mut events) = harness.client().await;
+    let (client, _events) = harness.client().await;
     let session_id = session(&client).await;
+    let (_watching, mut events) = watcher(&harness, session_id).await;
 
     let before = snapshot(&client, session_id).await;
     assert_eq!(before.route, None, "no route is held before a turn");
@@ -115,13 +115,6 @@ async fn a_pin_set_over_the_socket_is_the_persons_and_the_snapshot_shows_it_and_
 
     // A turn routes within the pin, and the snapshot says where it went.
     client
-        .call(Request::SessionAttach(SessionAttachParams {
-            session_id,
-            cursor: None,
-        }))
-        .await
-        .expect("attach");
-    client
         .call(Request::SessionPrompt(SessionPromptParams {
             session_id,
             text: "hello".into(),
@@ -131,10 +124,6 @@ async fn a_pin_set_over_the_socket_is_the_persons_and_the_snapshot_shows_it_and_
         }))
         .await
         .expect("prompt");
-    common::wait_for(&mut events, |frame| {
-        frame.session_id == Some(session_id) && frame.event.as_str() == "turn.completed"
-    })
-    .await;
     let during = snapshot(&client, session_id).await;
     assert_eq!(
         during.route,
@@ -144,14 +133,6 @@ async fn a_pin_set_over_the_socket_is_the_persons_and_the_snapshot_shows_it_and_
         })
     );
     assert_eq!(during.route_pin, Some(pinned.pin.clone()));
-    // What was decided reaches the snapshot, not the stream.
-    for frame in common::drain(&mut events) {
-        let name = frame.event.as_str();
-        assert!(
-            !name.starts_with("inference.") && !name.starts_with("session.route."),
-            "{name} reached a client"
-        );
-    }
 
     let Response::SessionUnpinRoute(unpinned) = client
         .call(Request::SessionUnpinRoute(SessionUnpinRouteParams {
@@ -174,6 +155,23 @@ async fn a_pin_set_over_the_socket_is_the_persons_and_the_snapshot_shows_it_and_
     };
     assert_eq!(nothing.unpinned, None);
     assert_eq!(snapshot(&client, session_id).await.route_pin, None);
+    // Who shows the session is told what its person set, each change once, and not what routing decided within it:
+    // that is the snapshot's to say.
+    let all = until(&mut events, "session.route.unpinned").await;
+    let names: Vec<&str> = all.iter().map(|(name, _)| name.as_str()).collect();
+    assert!(names.contains(&"turn.completed"), "{names:?}");
+    let routing: Vec<&(String, serde_json::Value)> = all
+        .iter()
+        .filter(|(name, _)| name.contains("route"))
+        .collect();
+    let [(pinned_as, body), (unpinned_as, _)] = routing[..] else {
+        panic!("{names:?}");
+    };
+    assert_eq!(
+        (pinned_as.as_str(), unpinned_as.as_str()),
+        ("session.route.pinned", "session.route.unpinned")
+    );
+    assert_eq!(body["route_pin"]["target"]["name"], "scripted");
     harness.stop().await;
 }
 
@@ -232,16 +230,64 @@ async fn set_reasoning(
         .await
 }
 
+/// Another client of the person's that shows `session_id`, attached to it from now on, which [`snapshot`]'s own is
+/// not once it has read it.
+async fn watcher(
+    harness: &Harness,
+    session_id: SessionId,
+) -> (Client, oath_protocol::client::EventStream) {
+    let (client, mut events) = harness.client().await;
+    client
+        .call(Request::SessionAttach(SessionAttachParams {
+            session_id,
+            cursor: None,
+        }))
+        .await
+        .expect("attach");
+    told(&mut events, "session.caught_up", 1).await;
+    (client, events)
+}
+
+/// Each event `events` gives until one named `last`, that among them, with its body.
+async fn until(
+    events: &mut oath_protocol::client::EventStream,
+    last: &str,
+) -> Vec<(String, serde_json::Value)> {
+    let mut all: Vec<(String, serde_json::Value)> = Vec::new();
+    while all.last().is_none_or(|(name, _)| name != last) {
+        let next = tokio::time::timeout(std::time::Duration::from_secs(10), events.next());
+        let Ok(Some(frame)) = next.await else {
+            panic!("no {last} after {all:?}");
+        };
+        all.push((frame.event.as_str().to_owned(), frame.data));
+    }
+    all
+}
+
+/// The bodies of the next `count` events named `event`.
+async fn told(
+    events: &mut oath_protocol::client::EventStream,
+    event: &str,
+    count: usize,
+) -> Vec<serde_json::Value> {
+    let mut found = Vec::new();
+    for _ in 0..count {
+        found.extend(until(events, event).await.pop().map(|(_, body)| body));
+    }
+    found
+}
+
 // A level set over the socket is the identified person's, shown in the snapshot
 // and in the answer; the same level again changes nothing; none returns the
 // session to the host's default, which this host, built with none, does not
-// have; an unknown session is not found; and the level's event never reaches a
-// client.
+// have; an unknown session is not found; and each change is told to whoever
+// shows the session.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_reasoning_level_set_over_the_socket_is_the_persons_and_the_snapshot_shows_it() {
     let harness = Harness::start().await;
-    let (client, mut events) = harness.client().await;
+    let (client, _events) = harness.client().await;
     let session_id = session(&client).await;
+    let (_watching, mut events) = watcher(&harness, session_id).await;
     assert_eq!(
         snapshot(&client, session_id).await.reasoning,
         None,
@@ -285,25 +331,27 @@ async fn a_reasoning_level_set_over_the_socket_is_the_persons_and_the_snapshot_s
         .await
         .unwrap_err();
     assert_eq!(code(nowhere), ProtocolErrorCode::NotFound);
-    for frame in common::drain(&mut events) {
-        assert_ne!(
-            frame.event.as_str(),
-            "session.reasoning.set",
-            "reached a client"
-        );
-    }
+    // Another client that shows the level is told of each change, and of nobody's name.
+    assert_eq!(
+        told(&mut events, "session.reasoning.set", 2).await,
+        [
+            serde_json::json!({ "session_id": session_id, "level": "HIGH" }),
+            serde_json::json!({ "session_id": session_id, "level": null }),
+        ]
+    );
     harness.stop().await;
 }
 
 // A session's speed set over the socket is shown in its snapshot until it is returned to
-// each deployment's own, and its event never reaches a client.
+// each deployment's own, and each change of it is told to whoever shows the session.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_speed_set_over_the_socket_is_shown_in_the_snapshot() {
     use oath_protocol::command::SessionSetSpeedParams;
     use oath_protocol::dto::CallSpeed;
     let harness = Harness::start().await;
-    let (client, mut events) = harness.client().await;
+    let (client, _events) = harness.client().await;
     let session_id = session(&client).await;
+    let (_watching, mut events) = watcher(&harness, session_id).await;
     for (speed, changed) in [
         (Some(CallSpeed::Fast), true),
         (Some(CallSpeed::Fast), false),
@@ -322,8 +370,12 @@ async fn a_speed_set_over_the_socket_is_shown_in_the_snapshot() {
         assert_eq!((set.speed, set.changed), (speed, changed));
         assert_eq!(snapshot(&client, session_id).await.speed, speed);
     }
-    for frame in common::drain(&mut events) {
-        assert_ne!(frame.event.as_str(), "session.speed.set");
-    }
+    assert_eq!(
+        told(&mut events, "session.speed.set", 2).await,
+        [
+            serde_json::json!({ "session_id": session_id, "speed": "FAST" }),
+            serde_json::json!({ "session_id": session_id, "speed": null }),
+        ]
+    );
     harness.stop().await;
 }

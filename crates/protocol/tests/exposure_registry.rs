@@ -40,6 +40,7 @@ const TRANSIENT: &[PublicEvent] = &[
     PublicEvent::SessionCaughtUp,
     PublicEvent::EvalDraftsWaiting,
     PublicEvent::DaemonConfigurationChanged,
+    PublicEvent::ExtensionListChanged,
 ];
 
 /// One durable event per exposed name.
@@ -390,6 +391,35 @@ fn samples() -> Vec<DomainEvent> {
         }),
         DomainEvent::ApprovalCancelled(oath_core::event::ApprovalCancelled {
             approval_id: oath_core::ids::ApprovalRequestId::generate(),
+        }),
+        DomainEvent::SessionTitleSet(oath_core::event::SessionTitleSet {
+            session_id: SessionId::generate(),
+            given_by: oath_core::session::TitleGiver::Agent,
+            title: Some("The sign-in waits".to_owned()),
+            called: Some("The sign-in waits".to_owned()),
+        }),
+        DomainEvent::SessionRoutePinned(oath_core::event::SessionRoutePinned {
+            session_id: SessionId::generate(),
+            pin: oath_core::session::RoutePin {
+                kind: oath_core::session::RoutePinKind::Model,
+                target: "a-model".to_owned(),
+                principal_id: PrincipalId::generate(),
+                set_at: oath_core::time::Timestamp::UNIX_EPOCH,
+            },
+        }),
+        DomainEvent::SessionRouteUnpinned(oath_core::event::SessionRouteUnpinned {
+            session_id: SessionId::generate(),
+            unpinned_by: PrincipalId::generate(),
+        }),
+        DomainEvent::SessionReasoningSet(oath_core::event::SessionReasoningSet {
+            session_id: SessionId::generate(),
+            level: Some(oath_core::inference::ReasoningIntensity::High),
+            set_by: PrincipalId::generate(),
+        }),
+        DomainEvent::SessionSpeedSet(oath_core::event::SessionSpeedSet {
+            session_id: SessionId::generate(),
+            speed: Some(oath_core::inference::Speed::Fast),
+            set_by: PrincipalId::generate(),
         }),
         DomainEvent::SessionPaused(oath_core::event::SessionPaused {
             session_id: SessionId::generate(),

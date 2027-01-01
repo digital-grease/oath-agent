@@ -4,7 +4,7 @@
 //! resolve` print; and the models `:pin` lists with none named.
 
 use oath_core::text::reveal;
-use oath_protocol::dto::{ApprovalAnswer, ApprovalReach, ReachLifetime, SessionSnapshot};
+use oath_protocol::dto::{ApprovalAnswer, ApprovalReach, ReachLifetime};
 
 /// The letter an answer is chosen by, in the panel and after `:a`.
 #[must_use]
@@ -200,171 +200,15 @@ pub fn change_lines(change: Option<&oath_protocol::command::ApprovalChange>) -> 
     lines
 }
 
-/// `:usage`'s lines: the session's tokens, cost and calls so far.
-#[must_use]
-pub fn usage_lines(usage: &oath_protocol::dto::UsageSummary) -> Vec<String> {
-    if usage.invocations == 0 {
-        return vec!["no model call yet".to_owned()];
-    }
-    let cache = match (usage.cached_input_tokens, usage.cache_write_tokens) {
-        (0, 0) => String::new(),
-        (read, 0) => format!(", {read} of them read from the provider's cache"),
-        (0, written) => format!(", {written} of them written to the provider's cache"),
-        (read, written) => {
-            format!(", {read} of them read from the provider's cache and {written} written to it")
-        }
-    };
-    let lines = vec![
-        format!("calls      {}", usage.invocations),
-        format!("input      {} tokens{cache}", usage.sent_tokens()),
-        match usage.thinking_tokens {
-            0 => format!("output     {} tokens", usage.output_tokens),
-            thought => format!(
-                "output     {} tokens, {thought} of them thinking",
-                usage.output_tokens
-            ),
-        },
-        format!("reasoning  {} tokens", usage.reasoning_tokens),
-        match usage.cost_micros {
-            Some(micros) => format!("cost       {micros} micro-units"),
-            None => "cost       not priced".to_owned(),
-        },
-        match usage.cut_short {
-            0 => String::new(),
-            calls => format!(
-                "           and perhaps more: {calls} call(s) were cut short, and may have been billed \
-                 beyond what they told"
-            ),
-        },
-        if usage.provider_reported {
-            "as the provider reported them".to_owned()
-        } else {
-            "some of them the host's estimate".to_owned()
-        },
-    ];
-    lines.into_iter().filter(|line| !line.is_empty()).collect()
-}
-
-/// `:context`'s lines: the latest context budget, as `oath context budget`
-/// prints it.
-#[must_use]
-pub fn budget_lines(result: &oath_protocol::command::ContextInspectResult) -> Vec<String> {
-    let budget = &result.budget;
-    let mut lines = vec![
-        format!("manifest  {}", result.manifest_id),
-        format!("limit     {}", budget.context_limit),
-        format!("input     {}", budget.input_budget),
-        format!("reserve   {}", budget.output_reserve),
-        match budget.optional_budget {
-            Some(cap) => format!("optional  {cap}"),
-            None => "optional  not recorded".to_owned(),
-        },
-        format!("spent     {}", budget.spent),
-    ];
-    if let Some(fill) = budget
-        .spent
-        .saturating_mul(100)
-        .checked_div(budget.context_limit)
-    {
-        lines.push(format!("fill      {fill}% of the window"));
-    }
-    lines
-}
-
-/// `:status`'s lines: the session's state, its route, its pending
-/// questions, its processes and its usage, from a fresh snapshot.
-#[must_use]
-pub fn status_lines(snapshot: &SessionSnapshot) -> Vec<String> {
-    let word = |value: &dyn erased::Word| value.word();
-    let mut lines = vec![
-        format!(
-            "session   …{} {}",
-            oath_core::ids::short_form(&snapshot.session.session_id),
-            word(&snapshot.session.status)
-        ),
-        format!(
-            "folder    {}",
-            reveal(
-                snapshot
-                    .session
-                    .workspace
-                    .as_deref()
-                    .unwrap_or("no folder of this host")
-            )
-        ),
-        match &snapshot.current_turn_id {
-            Some(turn) => format!("turn      {turn} running or waiting"),
-            None => "turn      none running".to_owned(),
-        },
-    ];
-    if let Some(task) = &snapshot.root_task {
-        lines.push(format!(
-            "task      {} {}",
-            word(&task.status),
-            reveal(&task.objective)
-        ));
-    }
-    if let Some(held) = &snapshot.session.held {
-        lines.push(format!("held      {}", super::held_line(held)));
-    }
-    match &snapshot.route {
-        Some(route) => lines.push(format!(
-            "route     {} ({})",
-            reveal(&route.model),
-            word(&route.provider)
-        )),
-        None => lines.push("route     none chosen yet".to_owned()),
-    }
-    if snapshot.route_pin.is_some() {
-        lines.push("pinned    yes; `:unpin` lets routing choose again".to_owned());
-    }
-    lines.push(format!(
-        "reasoning {}",
-        reasoning_words(snapshot.reasoning.as_ref())
-    ));
-    lines.push(format!(
-        "waiting   {} approval(s), {} question(s), {} sign-in(s)",
-        snapshot.pending_approvals.len(),
-        snapshot.pending_questions.len(),
-        snapshot.pending_sign_ins.len()
-    ));
-    lines.push(format!("processes {} running", snapshot.processes.len()));
-    lines.extend(
-        snapshot
-            .program_tasks
-            .iter()
-            .flat_map(|task| oath_protocol::program_words::lines(task, super::TYPED)),
-    );
-    lines.extend(
-        usage_lines(&snapshot.usage)
-            .into_iter()
-            .map(|line| format!("usage     {line}")),
-    );
-    lines
-}
-
-/// What `:pin` prints with no model named: each model the host lists as
-/// one a pin can route to (`model.list`), one a line, its name beside its
-/// The reasoning level a session's turns prefer and where it comes from,
-/// in words: `high, this session's` or `medium, the host's default`.
-#[must_use]
-pub fn reasoning_words(reasoning: Option<&oath_protocol::dto::ReasoningSummary>) -> String {
-    use oath_protocol::dto::ReasoningSource;
-    match reasoning {
-        Some(shown) => match shown.source {
-            ReasoningSource::Session => format!("{}, this session's", shown.level.word()),
-            ReasoningSource::Host => format!("{}, the host's default", shown.level.word()),
-        },
-        None => "the least each model offers".to_owned(),
-    }
-}
-
 /// `:reasoning`'s lines with no level named: the level the session's turns
 /// prefer, where it comes from, and how to change it.
 #[must_use]
 pub fn reasoning_lines(reasoning: Option<&oath_protocol::dto::ReasoningSummary>) -> Vec<String> {
     vec![
-        format!("Reasoning: {}.", reasoning_words(reasoning)),
+        format!(
+            "Reasoning: {}.",
+            oath_protocol::state_words::reasoning(reasoning)
+        ),
         "A model without the level is asked for the nearest one it offers.".to_owned(),
         "`:reasoning <off|minimal|low|medium|high|xhigh|max>` sets it for this session; \
          `:reasoning default` returns it to the host's"
@@ -405,7 +249,7 @@ pub fn speed_set_lines(result: &oath_protocol::command::SessionSetSpeedResult) -
 pub fn reasoning_set_lines(
     result: &oath_protocol::command::SessionSetReasoningResult,
 ) -> Vec<String> {
-    let words = reasoning_words(result.reasoning.as_ref());
+    let words = oath_protocol::state_words::reasoning(result.reasoning.as_ref());
     vec![if result.changed {
         format!("(reasoning: {words}, from the next model call)")
     } else {
@@ -449,6 +293,9 @@ pub fn model_choices(
     }
 }
 
+/// What `:pin` prints with no model named: each model the host lists as
+/// one a pin can route to (`model.list`), one a line, its name beside its
+/// family and version, the one pinned now marked, and how to pin one. Every
 /// character no person can see is written as its escape.
 #[must_use]
 pub fn model_lines(
@@ -510,22 +357,6 @@ pub fn model_lines(
         lines.push("`:unpin` lets routing choose again".to_owned());
     }
     lines
-}
-
-/// A wire vocabulary's member as the wire spells it.
-mod erased {
-    pub(super) trait Word {
-        fn word(&self) -> String;
-    }
-
-    impl<T: serde::Serialize> Word for T {
-        fn word(&self) -> String {
-            match serde_json::to_value(self) {
-                Ok(serde_json::Value::String(word)) => word,
-                _ => "?".to_owned(),
-            }
-        }
-    }
 }
 
 #[cfg(test)]
@@ -637,6 +468,9 @@ mod tests {
     fn a_pin_the_model_listing_cannot_mark_is_said_beneath_it() {
         use oath_protocol::dto::{RouteProvider, RouteTarget};
         let box_model = oath_protocol::command::ModelEntry {
+            reasoning: Vec::new(),
+            speeds: Vec::new(),
+            providers: Vec::new(),
             name: "box".to_owned(),
             family: "llama\u{1b}[2J".to_owned(),
             version: "3.1".to_owned(),
@@ -681,21 +515,24 @@ mod tests {
             provider_reported: true,
             ..oath_protocol::dto::UsageSummary::default()
         };
-        assert_eq!(usage_lines(&usage)[1], "input      127 tokens");
+        assert_eq!(
+            oath_protocol::state_words::usage(&usage)[1],
+            "input      127 tokens"
+        );
         usage.cache_write_tokens = 9_800;
         assert_eq!(
-            usage_lines(&usage)[1],
+            oath_protocol::state_words::usage(&usage)[1],
             "input      9927 tokens, 9800 of them written to the provider's cache"
         );
         usage.cached_input_tokens = 9_800;
         assert_eq!(
-            usage_lines(&usage)[1],
+            oath_protocol::state_words::usage(&usage)[1],
             "input      19727 tokens, 9800 of them read from the provider's cache and 9800 \
              written to it"
         );
         usage.cache_write_tokens = 0;
         assert_eq!(
-            usage_lines(&usage)[1],
+            oath_protocol::state_words::usage(&usage)[1],
             "input      9927 tokens, 9800 of them read from the provider's cache"
         );
     }

@@ -2016,6 +2016,24 @@ enum SessionCommand {
         #[arg(value_name = "SPEED")]
         speed: String,
     },
+    /// Call a session something, in every list of sessions.
+    ///
+    /// Its agent calls it something as it works; what you call it stands
+    /// whatever its agent does after, until you call it something else or
+    /// `--default` leaves it to its agent again. An ended session and an
+    /// archived one may be named too.
+    Title {
+        /// The session.
+        session: SessionRef,
+
+        /// What to call it: a line, of up to a hundred characters.
+        #[arg(value_name = "TITLE", required_unless_present = "default")]
+        title: Option<String>,
+
+        /// Take back what you called it.
+        #[arg(long, conflicts_with = "title")]
+        default: bool,
+    },
     /// Show a session, its task, and its execution state.
     Show {
         /// The session.
@@ -2587,7 +2605,8 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             SessionCommand::Pin { .. }
             | SessionCommand::Unpin { .. }
             | SessionCommand::Reasoning { .. }
-            | SessionCommand::Speed { .. },
+            | SessionCommand::Speed { .. }
+            | SessionCommand::Title { .. },
         ) => {
             let (request, reload) = authority_request(&cli.command)?;
             let response = match &remote {
@@ -2979,10 +2998,10 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                 archived: *archived,
                 ..oath_protocol::command::SessionListParams::default()
             };
-            let mut sessions = Vec::new();
+            let (mut sessions, mut more) = (Vec::new(), false);
             let mut filtered = None;
             if !*all && let Some(folder) = reference::current_folder() {
-                sessions = reference::list_sessions(
+                (sessions, more) = reference::list_some(
                     cli,
                     remote.as_ref(),
                     oath_protocol::command::SessionListParams {
@@ -2995,7 +3014,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                 }
             }
             if filtered.is_none() {
-                sessions = reference::list_sessions(cli, remote.as_ref(), every)?;
+                (sessions, more) = reference::list_some(cli, remote.as_ref(), every)?;
             }
             if let Some(folder) = &filtered {
                 println!(
@@ -3008,6 +3027,9 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             }
             for session in &sessions {
                 println!("{}", oath_tui::render::session_line(session));
+            }
+            if more {
+                println!("and more: `--limit {}`", limit.saturating_mul(2).max(100));
             }
             Ok(())
         }
@@ -4711,6 +4733,9 @@ fn allocation_line(allocation: &oath_protocol::dto::TurnAllocationSummary) -> St
 
 fn print_snapshot(snapshot: &oath_protocol::dto::SessionSnapshot) {
     println!("session   {}", snapshot.session.session_id);
+    if let Some(title) = &snapshot.session.title {
+        println!("called    {}", oath_core::text::reveal(title));
+    }
     println!("principal {}", snapshot.session.principal_id);
     println!("status    {:?}", snapshot.session.status);
     if let (Some(parent), Some(cut)) = (snapshot.session.forked_from, snapshot.session.forked_at) {
@@ -4745,7 +4770,10 @@ fn print_snapshot(snapshot: &oath_protocol::dto::SessionSnapshot) {
         }
     }
     match snapshot.current_turn_id {
-        Some(turn) => println!("turn      {turn} running"),
+        Some(turn) => println!(
+            "turn      {turn} {}",
+            oath_protocol::state_words::turn_is(snapshot)
+        ),
         None => println!("turn      none running"),
     }
     // What the latest turn was admitted with, and what it has spent.
@@ -4929,6 +4957,7 @@ fn references_of(command: &Command) -> reference::References<'_> {
             | SessionCommand::Unpin { session }
             | SessionCommand::Reasoning { session, .. }
             | SessionCommand::Speed { session, .. }
+            | SessionCommand::Title { session, .. }
             | SessionCommand::Show { session }
             | SessionCommand::Attach { session, .. },
         ) => Some(session),
@@ -6803,6 +6832,13 @@ fn authority_request(command: &Command) -> Result<(Request, Option<PathBuf>), Cl
                 None,
             )
         }
+        Command::Session(SessionCommand::Title { session, title, .. }) => (
+            Request::SessionSetTitle(oath_protocol::command::SessionSetTitleParams {
+                session_id: session.id(),
+                title: title.clone(),
+            }),
+            None,
+        ),
         Command::Operation(OperationCommand::Resolve {
             operation,
             happened,
@@ -6903,6 +6939,18 @@ fn print_authority_response(response: &Response) {
             );
             if !result.changed {
                 println!("unchanged: the session already had it");
+            }
+        }
+        Response::SessionSetTitle(result) => {
+            println!(
+                "title    {}",
+                result.title.as_deref().map_or_else(
+                    || "none yet: its agent gives one as it works".to_owned(),
+                    |title| oath_core::text::reveal(title).into_owned()
+                )
+            );
+            if !result.changed {
+                println!("unchanged: it was called so already");
             }
         }
         Response::SessionSetReasoning(result) => {

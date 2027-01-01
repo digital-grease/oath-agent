@@ -62,7 +62,7 @@ pub use payload::{
     InferenceCapabilityRecorded, InferenceCapabilityWithdrawn, InferenceDeploymentRecorded,
     InferenceDeploymentUnavailable, InferenceModelRecorded, InstallCause, IntegrationCardRecorded,
     IntegrationCatalogUpdated, RouteLeaseEnded, RouteLeaseStarted, SessionReasoningSet,
-    SessionRoutePinned, SessionRouteUnpinned, SessionSpeedSet, SkillActivated,
+    SessionRoutePinned, SessionRouteUnpinned, SessionSpeedSet, SessionTitleSet, SkillActivated,
     SkillReferenceLoaded,
 };
 pub use payload::{

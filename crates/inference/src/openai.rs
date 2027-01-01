@@ -677,6 +677,7 @@ impl OpenaiAdapter {
                 ..Takes::ALL
             }),
             server: Some(Server { reach, request }),
+            asks: crate::serving::Asks::default().at_one_speed(true),
             ..Self::reached_by(deployment, access, transport)
         }
     }
@@ -716,7 +717,7 @@ impl OpenaiAdapter {
     /// the settings beside it.
     #[must_use]
     pub fn served_as(mut self, serving: crate::serving::Serving) -> Self {
-        self.asks = crate::serving::Asks::of(serving);
+        self.asks = crate::serving::Asks::of(serving).at_one_speed(self.server.is_some());
         self
     }
 
@@ -2291,6 +2292,10 @@ impl ProviderAdapter for OpenaiAdapter {
             return 100;
         }
         self.asks.costs_at_most(speed, crate::serving::Wire::Openai)
+    }
+
+    fn speeds(&self) -> &'static [oath_core::inference::Speed] {
+        self.asks.speeds(crate::serving::Wire::Openai)
     }
 
     fn searches(&self) -> crate::search::Searches {

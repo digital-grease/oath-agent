@@ -1757,6 +1757,10 @@ impl ProviderAdapter for GoogleAdapter {
         self.asks.costs_at_most(speed, crate::serving::Wire::Google)
     }
 
+    fn speeds(&self) -> &'static [oath_core::inference::Speed] {
+        self.asks.speeds(crate::serving::Wire::Google)
+    }
+
     fn files_taken(&self) -> crate::files::FilesTaken {
         let most = |kinds, tokens| crate::files::Most {
             kinds,

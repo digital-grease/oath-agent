@@ -219,7 +219,7 @@ pub const CLIENT_COMMANDS: &[ClientCommand] = &[
         help: "pause the session: its turn stops at the next step, until `:resume`",
         line_shell: SHELL,
         client: CLIENT,
-        editor: NO_ACP,
+        editor: EDITOR,
         example: ":pause",
     },
     ClientCommand {
@@ -229,7 +229,7 @@ pub const CLIENT_COMMANDS: &[ClientCommand] = &[
         help: "resume a paused session, or continue a task the daemon held for you",
         line_shell: SHELL,
         client: CLIENT,
-        editor: NO_ACP,
+        editor: EDITOR,
         example: ":resume",
     },
     ClientCommand {
@@ -239,7 +239,7 @@ pub const CLIENT_COMMANDS: &[ClientCommand] = &[
         help: "the session's state, route, pending questions, processes, usage and context",
         line_shell: SHELL,
         client: CLIENT,
-        editor: NO_ACP,
+        editor: EDITOR,
         example: ":status",
     },
     ClientCommand {
@@ -249,7 +249,7 @@ pub const CLIENT_COMMANDS: &[ClientCommand] = &[
         help: "the session's tokens and calls so far",
         line_shell: SHELL,
         client: CLIENT,
-        editor: NO_ACP,
+        editor: EDITOR,
         example: ":usage",
     },
     ClientCommand {
@@ -259,7 +259,7 @@ pub const CLIENT_COMMANDS: &[ClientCommand] = &[
         help: "the latest context budget, as `oath context budget` shows it",
         line_shell: SHELL,
         client: CLIENT,
-        editor: NO_ACP,
+        editor: EDITOR,
         example: ":context",
     },
     ClientCommand {
@@ -314,7 +314,7 @@ pub const CLIENT_COMMANDS: &[ClientCommand] = &[
                full-screen client the levels to pick from",
         line_shell: SHELL,
         client: CLIENT,
-        editor: Offered::No("`oath session reasoning` sets it for an editor's session"),
+        editor: Offered::No("the editor sets it with its own reasoning option"),
         example: ":reasoning high",
     },
     ClientCommand {
@@ -327,8 +327,40 @@ pub const CLIENT_COMMANDS: &[ClientCommand] = &[
                client the speeds to pick from",
         line_shell: SHELL,
         client: CLIENT,
-        editor: Offered::No("`oath session speed` sets it for an editor's session"),
+        editor: Offered::No("the editor sets it with its own speed option"),
         example: ":speed fast",
+    },
+    ClientCommand {
+        name: ":title",
+        aliases: &[],
+        arguments: "[<words>|default]",
+        help: "what the session is called in every list of sessions; with words, what you call it \
+               from now on, whatever its agent does; `default` for its agent's own title again",
+        line_shell: SHELL,
+        client: CLIENT,
+        editor: EDITOR,
+        example: ":title the sign-in's timeouts",
+    },
+    ClientCommand {
+        name: ":fork",
+        aliases: &[],
+        arguments: "",
+        help: "a new session that goes on from where this one is, beside it: each goes its own way",
+        line_shell: SHELL,
+        client: CLIENT,
+        editor: EDITOR,
+        example: ":fork",
+    },
+    ClientCommand {
+        name: ":archive",
+        aliases: &[],
+        arguments: "",
+        help: "put the session away: it takes no more prompts and is left out of the lists until \
+               `oath session unarchive` brings it back",
+        line_shell: SHELL,
+        client: CLIENT,
+        editor: EDITOR,
+        example: ":archive",
     },
     ClientCommand {
         name: ":sessions",

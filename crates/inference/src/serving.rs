@@ -136,6 +136,8 @@ pub(crate) struct Asks {
     serving: Serving,
     /// Which person its calls are for, as nobody but this machine knows them.
     person: Option<String>,
+    /// Whether its server has the one speed, so that none is ever asked for.
+    has_one_speed: bool,
     refused: Mutex<Refused>,
 }
 
@@ -155,6 +157,25 @@ impl Asks {
         }
     }
 
+    /// The same, its server having the one speed where `so`.
+    pub(crate) const fn at_one_speed(mut self, so: bool) -> Self {
+        self.has_one_speed = so;
+        self
+    }
+
+    /// The speeds a call may be asked for at, in `wire`'s words, slowest first: none where there
+    /// is the one, its server having said so among them.
+    pub(crate) fn speeds(&self, wire: Wire) -> &'static [Speed] {
+        const TWO: [Speed; 2] = [Speed::Standard, Speed::Fast];
+        if self.has_one_speed || self.refused().speed {
+            return &[];
+        }
+        match wire {
+            Wire::Openai => &Speed::ALL,
+            Wire::Anthropic | Wire::Google => &TWO,
+        }
+    }
+
     /// The same, each call said to be for `person`.
     pub(crate) fn known_as(&mut self, person: Option<String>) {
         self.person = person;
@@ -169,7 +190,7 @@ impl Asks {
     fn speed(&self, own: Option<Speed>) -> Option<Speed> {
         let asked = own.or(self.serving.speed)?;
         let refused = self.refused();
-        if refused.speed {
+        if refused.speed || self.has_one_speed {
             return None;
         }
         let waits = refused
@@ -492,6 +513,26 @@ mod tests {
         assert!(asks.again(&one, &unknown));
         assert_eq!(asks.learned(&one), None);
         assert_eq!(body(&asks, &one, Wire::Anthropic), json!({}));
+    }
+
+    // What a person may choose among is what their server has: its speeds in order, none where it
+    // has the one or has said that it has, and then none is asked of it whatever a session asks.
+    #[test]
+    fn the_speeds_offered_are_the_speeds_a_server_has() {
+        let asks = Asks::default();
+        assert_eq!(asks.speeds(Wire::Openai), Speed::ALL);
+        for wire in [Wire::Anthropic, Wire::Google] {
+            assert_eq!(asks.speeds(wire), [Speed::Standard, Speed::Fast]);
+        }
+        let one = Asks::of(Serving::default()).at_one_speed(true);
+        assert!(one.speeds(Wire::Anthropic).is_empty());
+        let fast = request(Some(Speed::Fast));
+        assert_eq!(body(&one, &fast, Wire::Anthropic), json!({}));
+        assert_eq!(one.costs_at_most(Some(Speed::Fast), Wire::Anthropic), 100);
+        assert_eq!(
+            body(&asks, &fast, Wire::Anthropic),
+            json!({ "speed": "fast" })
+        );
     }
 
     // Where a call runs is never given up for an answer, and an answer that says it ran

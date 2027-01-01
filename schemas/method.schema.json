@@ -114,6 +114,11 @@
       "const": "session.set_speed"
     },
     {
+      "description": "Call a session something, or take back what its person called it: the\nperson's act.",
+      "type": "string",
+      "const": "session.set_title"
+    },
+    {
       "description": "Answer a pending approval.",
       "type": "string",
       "const": "approval.resolve"

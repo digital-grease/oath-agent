@@ -444,6 +444,7 @@ mod tests {
     fn summary(status: SessionState, at: i128, unreadable: bool) -> SessionSummary {
         let now = oath_core::Timestamp::from_unix_nanos(at * 1_000_000_000).unwrap();
         SessionSummary {
+            title: None,
             session_id: SessionId::generate(),
             principal_id: oath_core::principal::LOCAL_USER,
             status,

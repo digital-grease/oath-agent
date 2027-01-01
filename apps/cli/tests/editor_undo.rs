@@ -27,7 +27,7 @@ fn respond(said: &str) -> Value {
 }
 
 /// A turn that patches `notes.txt` to say goodbye, then answers.
-fn patching() -> [Value; 2] {
+pub(crate) fn patching() -> [Value; 2] {
     [
         json!({ "kind": "RESPOND", "finish_reason": "TOOL_CALL",
                 "items": [{ "kind": "TOOL_CALL", "call_id": "1", "name": "patch",
@@ -44,7 +44,7 @@ fn prompt(session: &str, text: &str) -> Value {
     json!({ "sessionId": session, "prompt": [{ "type": "text", "text": text }] })
 }
 
-async fn listing(person: &Client, session_id: SessionId) -> RestorePointListing {
+pub(crate) async fn listing(person: &Client, session_id: SessionId) -> RestorePointListing {
     match person
         .call(Request::SessionRestorePoints(SessionRestorePointsParams {
             session_id,
@@ -542,7 +542,7 @@ async fn an_editor_follows_its_session_again_for_each_prompt_and_when_it_connect
 
 /// A restore another client makes of `session_id`: its plan, then the
 /// plan made at its digest.
-async fn made(person: &Client, session_id: SessionId, target: UndoTarget) {
+pub(crate) async fn made(person: &Client, session_id: SessionId, target: UndoTarget) {
     let mut asked = SessionUndoParams {
         session_id,
         target,

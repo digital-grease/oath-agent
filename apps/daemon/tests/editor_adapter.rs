@@ -263,7 +263,13 @@ async fn the_models_a_session_may_be_pinned_to_are_listed_by_name() {
         .keys()
         .map(String::as_str)
         .collect();
-    assert_eq!(keys, ["name", "family", "version"]);
+    // What it takes, and whose it is, beside its name; a speed only where it has more than one.
+    assert_eq!(
+        keys,
+        ["name", "family", "version", "reasoning", "providers"]
+    );
+    assert_eq!(wire["reasoning"][0], "OFF", "lowest first: {wire}");
+    assert_eq!(wire["providers"], serde_json::json!(["SCRIPTED"]));
     harness.stop().await;
 }
 

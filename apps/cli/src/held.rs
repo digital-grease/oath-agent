@@ -81,6 +81,7 @@ mod tests {
         assert_eq!(lines(&[]), vec!["held      none".to_owned()]);
         let at = oath_core::time::Timestamp::UNIX_EPOCH;
         let mut session = SessionSummary {
+            title: None,
             session_id: "session_01920000-0000-7000-8000-00004f2a1c9b"
                 .parse()
                 .unwrap(),
@@ -128,6 +129,7 @@ mod tests {
     fn a_task_held_by_a_restore_is_listed_naming_the_backup_and_how_to_continue_it() {
         let at = oath_core::time::Timestamp::UNIX_EPOCH;
         let session = SessionSummary {
+            title: None,
             session_id: "session_01920000-0000-7000-8000-00004f2a1c9b"
                 .parse()
                 .unwrap(),

@@ -98,7 +98,8 @@ pub(crate) fn commands() -> Vec<AvailableCommand> {
         .filter(|command| command.editor.yes() && !command.name.starts_with("/mcp."))
         .map(|command| AvailableCommand {
             name: command.bare().to_owned(),
-            description: command.help.replace('`', ""),
+            // A command it names is typed here with the sigil an editor's commands have.
+            description: command.help.replace("`:", "/").replace('`', ""),
             input: (!command.arguments.is_empty()).then(|| CommandInput {
                 hint: command.arguments.to_owned(),
             }),
@@ -439,15 +440,23 @@ mod tests {
         assert_eq!(
             offered,
             [
+                "archive",
                 "browser",
+                "context",
+                "fork",
                 "next",
                 "now",
+                "pause",
                 "programs",
                 "proposals",
                 "redo",
+                "resume",
                 "servers",
+                "status",
                 "tell",
+                "title",
                 "undo",
+                "usage",
                 "waiting"
             ]
         );
@@ -480,7 +489,9 @@ mod tests {
                 .iter()
                 .find(|available| available.name == command.bare())
                 .unwrap_or_else(|| panic!("{} is not offered", command.name));
-            assert_eq!(shown.description, command.help.replace('`', ""));
+            let as_typed = command.help.replace("`:", "/").replace('`', "");
+            assert_eq!(shown.description, as_typed);
+            assert!(!shown.description.contains(" :"), "{}", shown.description);
             assert_eq!(
                 shown.input.as_ref().map(|input| input.hint.as_str()),
                 (!command.arguments.is_empty()).then_some(command.arguments)
@@ -492,6 +503,7 @@ mod tests {
                     || after(&typed, "/proposals").is_some()
                     || after(&typed, "/waiting").is_some()
                     || after(&typed, "/servers").is_some()
+                    || matches!(crate::commands::of_session(&typed), Some(Ok(_)))
                     || crate::adapter::saying(&typed).is_ok_and(|(words, _)| words != typed),
                 "{typed} is not read as a command"
             );
@@ -508,7 +520,9 @@ mod tests {
         {
             let typed = format!("/{}", command.bare());
             assert!(
-                command_of(&typed).is_none() && !of_programs(&typed),
+                command_of(&typed).is_none()
+                    && !of_programs(&typed)
+                    && crate::commands::of_session(&typed).is_none(),
                 "{typed} is read as a command"
             );
         }

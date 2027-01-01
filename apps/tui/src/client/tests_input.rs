@@ -22,6 +22,7 @@ pub(super) fn snapshot(running: bool) -> oath_protocol::dto::SessionSnapshot {
     let now = oath_core::time::Timestamp::UNIX_EPOCH;
     oath_protocol::dto::SessionSnapshot {
         session: oath_protocol::dto::SessionSummary {
+            title: None,
             session_id: SESSION.parse().unwrap(),
             principal_id: oath_core::principal::LOCAL_USER,
             status: oath_protocol::dto::SessionState::Active,
@@ -38,6 +39,7 @@ pub(super) fn snapshot(running: bool) -> oath_protocol::dto::SessionSnapshot {
         active_tasks: Vec::new(),
         agents: Vec::new(),
         current_turn_id: running.then(oath_core::ids::TurnId::generate),
+        turn_waits: running.then_some(false),
         turn_allocation: None,
         usage: oath_protocol::dto::UsageSummary::default(),
         pending_approvals: Vec::new(),

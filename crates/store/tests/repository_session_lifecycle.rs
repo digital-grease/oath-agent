@@ -255,6 +255,7 @@ fn another_session(h: &Harness, b: &common::Bootstrap) -> SessionId {
         archived_from: None,
         version: 1,
         speed: None,
+        title: None,
     };
     h.writer
         .commit(
@@ -923,4 +924,87 @@ fn a_listing_hides_archived_sessions_unless_asked() {
     assert_eq!(listed(false, false), without);
     assert_eq!(listed(false, true), with);
     assert_eq!(listed(true, true), without);
+}
+
+// A list read in parts holds every session once, newest first, whatever was made meanwhile; and two made in the
+// same moment are told apart.
+#[test]
+fn a_list_read_in_parts_holds_every_session_once() {
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let mut all: Vec<SessionId> = (0..7).map(|_| another_session(&h, &b)).collect();
+    all.push(b.session_id);
+    let part = |after: Option<(oath_core::time::Timestamp, SessionId)>, limit: u32| {
+        let reader = h.db.reader().unwrap();
+        let (listed, left_out) = oath_store::repository::session::list_tolerating(
+            &reader, None, None, false, false, after, limit,
+        )
+        .unwrap();
+        assert_eq!(left_out, 0);
+        listed
+    };
+    let whole: Vec<SessionId> = part(None, 50).iter().map(|one| one.id).collect();
+    assert_eq!(whole.len(), all.len());
+    let (mut read, mut after) = (Vec::new(), None);
+    loop {
+        let listed = part(after, 3);
+        let Some(last) = listed.last() else { break };
+        after = Some((last.created_at, last.id));
+        read.extend(listed.iter().map(|one| one.id));
+        // One that comes meanwhile is before where the list goes on from.
+        another_session(&h, &b);
+    }
+    assert_eq!(read, whole);
+}
+
+// What a session is called is kept by each who calls it something, and called nothing by anybody it has no title:
+// its row is as one from before titles were.
+#[test]
+fn a_title_is_kept_by_each_who_gives_one_and_none_is_none() {
+    use oath_core::session::{SessionTitle, TitleGiver};
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let given = |session_id: SessionId, title: SessionTitle| {
+        let set = oath_core::event::SessionTitleSet {
+            session_id,
+            given_by: TitleGiver::Agent,
+            title: title.agent.clone(),
+            called: title.called().map(str::to_owned),
+        };
+        h.writer.commit(
+            NewEvent::builder(
+                StreamRef::session(b.session_id),
+                h.now(),
+                DomainEvent::SessionTitleSet(set),
+            )
+            .id(h.world.next_id())
+            .principal(b.principal_id)
+            .session(b.session_id)
+            .build(),
+            vec![StateMutation::SetSessionTitle {
+                session_id,
+                title: Box::new(title),
+            }],
+        )
+    };
+    let now = || {
+        let reader = h.db.reader().unwrap();
+        let session = oath_store::repository::session::get(&reader, b.session_id);
+        session.unwrap().unwrap().title
+    };
+    assert_eq!(now(), None);
+    let both = SessionTitle {
+        person: Some("Mine".to_owned()),
+        agent: Some("the log".to_owned()),
+        prompt: None,
+    };
+    given(b.session_id, both.clone()).unwrap();
+    assert_eq!(now(), Some(both));
+    given(b.session_id, SessionTitle::default()).unwrap();
+    assert_eq!(now(), None);
+    let nowhere = given(h.world.next_id(), SessionTitle::default());
+    assert!(
+        matches!(nowhere, Err(StoreError::NotFound { .. })),
+        "{nowhere:?}"
+    );
 }

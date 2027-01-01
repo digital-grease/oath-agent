@@ -21,7 +21,7 @@ use oath_core::ids::{
 use oath_protocol::cursor::EventCursor;
 use oath_protocol::dto::{
     ApprovalRiskLevel, OperationResolution, OperationState, PendingApproval, PendingSignIn,
-    TurnEndingSummary, TurnOutcome,
+    SessionSnapshot, TurnEndingSummary, TurnOutcome,
 };
 use oath_protocol::envelope::EventFrame;
 use oath_protocol::event_name::PublicEvent;
@@ -117,6 +117,20 @@ pub(crate) struct Session {
     pub(crate) person_asked: HashMap<PersonQuestionId, Option<i64>>,
     /// What it has used, as far as its editor shows it.
     pub(crate) spent: Spent,
+    /// What its person set of it.
+    pub(crate) chosen: crate::options::Chosen,
+    /// How many answers that tell of its options are not sent yet: nothing else tells of them until then.
+    pub(crate) answering: u32,
+    /// Its options as the editor was last told them.
+    pub(crate) told_options: Option<Value>,
+    /// The commands the editor was last offered for it.
+    pub(crate) told_commands: Option<Value>,
+    /// What it is called.
+    pub(crate) title: Option<String>,
+    /// Where in its history each of these was last set, as far as this knows.
+    set_at: SetAt,
+    /// What the editor was last told it is called, where it was told.
+    pub(crate) told_title: Option<Option<String>>,
     /// Those answered or withdrawn while it was open here, which are put to nobody again.
     pub(crate) questions_over: HashSet<PersonQuestionId>,
     /// The form that asks whether a page of the browser's is its person's, while it stands.
@@ -242,6 +256,39 @@ pub(crate) struct Replay {
     pub(crate) done: Option<oneshot::Sender<()>>,
 }
 
+/// Where in a session's history each of what its person set was last set, or read of the host: nothing older takes
+/// its place, whichever comes last.
+#[derive(Debug, Clone, Copy, Default)]
+struct SetAt {
+    pin: Option<EventCursor>,
+    level: Option<EventCursor>,
+    speed: Option<EventCursor>,
+    title: Option<EventCursor>,
+}
+
+/// Whether what was so at `cursor` is as new as what was known since `known`, which it is from now on.
+fn is_as_new(known: &mut Option<EventCursor>, cursor: Option<EventCursor>) -> bool {
+    let Some(cursor) = cursor else {
+        return true;
+    };
+    let is = known.is_none_or(|known| !cursor.is_before(known));
+    if is {
+        *known = Some(cursor);
+    }
+    is
+}
+
+/// How far a prompt has come that says nothing, and has its session go on instead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GoesOn {
+    /// The host is not asked yet.
+    ToAsk,
+    /// It is asked: what is said to the session meanwhile would be refused.
+    Asked,
+    /// The session goes on.
+    Does,
+}
+
 /// A prompt the editor sent, until its turn ends.
 #[derive(Debug)]
 pub(crate) struct Prompt {
@@ -258,6 +305,8 @@ pub(crate) struct Prompt {
     began: bool,
     /// Whether it waits for the turn at work to end, rather than be said to it.
     pub(crate) for_next: bool,
+    /// How far it has come, where it says nothing and has the session go on: the turn that does is then its own.
+    goes_on: Option<GoesOn>,
     /// Whether the editor cancelled it, which is how it ends however the
     /// turn records its ending (ACP's `session/cancel`).
     pub(crate) cancelled: bool,
@@ -276,9 +325,26 @@ impl Prompt {
             turn: None,
             began: false,
             for_next: false,
+            goes_on: None,
             cancelled: false,
             done: Some(done),
         }
+    }
+
+    /// The prompt `serial`, that says nothing and has its session go on, whose ending goes to `done`.
+    pub(crate) fn going_on(serial: u64, done: oneshot::Sender<Ending>) -> Self {
+        Self {
+            serial,
+            goes_on: Some(GoesOn::ToAsk),
+            ..Self::new(String::new(), done)
+        }
+    }
+
+    /// The turn it had go on, once the host was asked to.
+    fn resumed(&self) -> Option<TurnId> {
+        self.goes_on
+            .filter(|at| *at != GoesOn::ToAsk)
+            .and(self.turn)
     }
 
     /// End it with `ending`, or as cancelled where the editor cancelled it.
@@ -639,6 +705,12 @@ impl Spent {
             .fold(told, |so_far, (_, call)| so_far.and(*call));
     }
 
+    /// The host's next account of it is the one that holds, wherever in the history it is.
+    fn is_told_anew(&mut self) {
+        self.through = None;
+        self.recent.clear();
+    }
+
     /// With a call that ended, `body`, at `at`, the session's own agent's where `own`.
     fn with(&mut self, at: EventCursor, body: &bodies::Invocation, own: bool) {
         let Some(usage) = &body.usage else { return };
@@ -841,6 +913,8 @@ pub(crate) enum Effect {
     Stop(TurnId),
     /// See again what waits for the session's person, its agent having stopped.
     Look,
+    /// Tell the editor what was set of the session, or what it is called, where that is news to it.
+    Settings,
     /// Put the agent's own question to its person as a form.
     Ask(PersonAsk),
     /// Tell its person what is so, which asks nothing of them.
@@ -931,6 +1005,13 @@ impl Session {
             forms: false,
             person_asked: HashMap::new(),
             spent: Spent::default(),
+            chosen: crate::options::Chosen::default(),
+            answering: 0,
+            told_options: None,
+            told_commands: None,
+            title: None,
+            set_at: SetAt::default(),
+            told_title: None,
             questions_over: HashSet::new(),
             door: None,
             calls: HashMap::new(),
@@ -1063,6 +1144,11 @@ impl Session {
         next.host = host;
         next.servers.clone_from(&self.servers);
         next.forms = self.forms;
+        // What its editor was told of it is still what it shows.
+        next.told_options.clone_from(&self.told_options);
+        next.told_commands.clone_from(&self.told_commands);
+        next.told_title.clone_from(&self.told_title);
+        next.answering = self.answering;
         if self.untold.is_none() {
             next.untold = None;
         }
@@ -1212,6 +1298,19 @@ impl Session {
             self.ancestors.insert(before);
         }
         self.root = root.or(self.root);
+    }
+
+    /// The session is another connection's from now on: whichever host that reaches may have put its history back
+    /// to an earlier time since, and then says again under the same places what is new.
+    pub(crate) fn meets_a_host(&mut self) {
+        self.set_at = SetAt::default();
+        self.spent.is_told_anew();
+        self.read = None;
+        self.awaiting_turn = None;
+        self.message_turns.clear();
+        self.said.clear();
+        self.taken_back.clear();
+        self.owed.clear();
     }
 
     /// Forget what the editor has been shown, as a load shows the whole
@@ -1377,6 +1476,66 @@ impl Session {
         } else if let Some(prompt) = self.beside.iter().find(|p| p.serial == serial && p.began) {
             self.stopping = prompt.turn.or(self.stopping);
             self.stopped_alone = prompt.turn;
+        } else if let Some(prompt) = self.beside.iter().find(|p| p.serial == serial) {
+            self.stopping = prompt.resumed().or(self.stopping);
+        }
+    }
+
+    /// The turn that a cancel of the prompt `serial` alone is to stop: the one it began, or had go on.
+    pub(crate) fn turn_of(&self, serial: u64) -> Option<TurnId> {
+        match &self.prompt {
+            Some(prompt) if prompt.serial == serial => prompt.turn,
+            _ => (self.beside.iter().find(|p| p.serial == serial)).and_then(Prompt::resumed),
+        }
+    }
+
+    /// Take `prompt`, which has the session go on: beside the one in flight, whose turn may be what waits.
+    pub(crate) fn is_to_go_on(&mut self, prompt: Prompt) {
+        if self.prompt.is_some() {
+            self.beside.push(prompt);
+        } else {
+            self.prompt = Some(prompt);
+        }
+    }
+
+    /// The host is asked now to have the session go on for the prompt `serial`, and with it `turn`, the one that
+    /// waits, where one does. Not where the editor cancelled it, or it is over.
+    pub(crate) fn asks_to_go_on(&mut self, serial: u64, turn: Option<TurnId>) -> bool {
+        let turn = turn.filter(|turn| !self.is_over(*turn));
+        let Some(prompt) = self.prompt_named(serial).filter(|p| !p.cancelled) else {
+            return false;
+        };
+        prompt.turn = turn;
+        prompt.goes_on = Some(GoesOn::Asked);
+        true
+    }
+
+    /// The prompts that have the session go on, the host being asked.
+    fn going_on(&mut self) -> impl Iterator<Item = &mut Prompt> {
+        (self.prompt.iter_mut().chain(&mut self.beside))
+            .filter(|prompt| matches!(prompt.goes_on, Some(GoesOn::Asked | GoesOn::Does)))
+    }
+
+    /// Whether the turn the prompt `serial` had go on is `turn`.
+    pub(crate) fn goes_on_with(&mut self, serial: u64, turn: Option<TurnId>) -> bool {
+        turn.is_some() && self.prompt_named(serial).is_some_and(|p| p.turn == turn)
+    }
+
+    /// Take in what the host says was set of the session, but where something newer is known.
+    pub(crate) fn settle(&mut self, snapshot: &SessionSnapshot) {
+        let now = crate::options::Chosen::of(snapshot);
+        let at = Some(snapshot.cursor);
+        if is_as_new(&mut self.set_at.pin, at) {
+            self.chosen.pin = now.pin;
+        }
+        if is_as_new(&mut self.set_at.level, at) {
+            self.chosen.level = now.level;
+        }
+        if is_as_new(&mut self.set_at.speed, at) {
+            self.chosen.speed = now.speed;
+        }
+        if is_as_new(&mut self.set_at.title, at) {
+            self.title.clone_from(&snapshot.session.title);
         }
     }
 
@@ -1397,7 +1556,12 @@ impl Session {
 
     /// Take back the prompt `serial`, said to a turn at work or waiting for one to end, which ends as
     /// cancelled: where what it said is recorded, where it was said.
+    ///
+    /// Not one that the host was asked to have the session go on for, which ends as what does is stopped.
     pub(crate) fn take_back(&mut self, serial: u64) -> Option<EventCursor> {
+        if self.going_on().any(|prompt| prompt.serial == serial) {
+            return None;
+        }
         let prompt = self.take_beside(serial)?;
         let message = prompt.message;
         if let Some(message) = message {
@@ -1435,6 +1599,11 @@ impl Session {
         }
     }
 
+    /// The editor shows nothing of its options, its title or its commands yet.
+    pub(crate) fn nothing_is_told(&mut self) {
+        (self.told_options, self.told_commands, self.told_title) = (None, None, None);
+    }
+
     /// End what was said to a turn, as cancelled.
     fn end_said(&mut self) {
         let (said, waiting) = std::mem::take(&mut self.beside)
@@ -1449,12 +1618,13 @@ impl Session {
     /// The turn at work, `turn`, as an attach's snapshot says, but where its end
     /// was shown before the snapshot was.
     pub(crate) fn seed_turn(&mut self, turn: Option<TurnId>) {
-        let over = |turn: TurnId| {
-            self.endings
-                .iter()
-                .any(|ended| ended.turn == turn && ended.outcome != TurnOutcome::Waiting)
-        };
-        self.at_work = turn.filter(|turn| !over(*turn)).or(self.at_work);
+        self.at_work = turn.filter(|turn| !self.is_over(*turn)).or(self.at_work);
+    }
+
+    /// Whether the end of `turn` was shown.
+    fn is_over(&self, turn: TurnId) -> bool {
+        (self.endings.iter())
+            .any(|ended| ended.turn == turn && ended.outcome != TurnOutcome::Waiting)
     }
 
     /// The host says that no turn is at work. One that a prompt in flight is to
@@ -1477,6 +1647,11 @@ impl Session {
         if self.beside[at].cancelled {
             self.beside.remove(at).ends(Ok(StopReason::Cancelled));
             return Step::Over;
+        }
+        // A session that is to go on hears nothing until it does.
+        let halts = |prompt: &Prompt| matches!(prompt.goes_on, Some(GoesOn::ToAsk | GoesOn::Asked));
+        if (self.prompt.iter().chain(&self.beside[..at])).any(halts) {
+            return Step::Wait;
         }
         let said = |prompt: &Prompt| prompt.message.is_some() || prompt.turn.is_some();
         // In the order the person sent them.
@@ -1688,6 +1863,7 @@ impl Session {
                     let ours = prompt.message == Some(cursor)
                         || (live
                             && prompt.message.is_none()
+                            && prompt.goes_on.is_none()
                             && says(&prompt.text, &text, body.content.preview.as_deref()));
                     if ours {
                         prompt.message = Some(cursor);
@@ -1800,6 +1976,21 @@ impl Session {
                         }
                     }
                 }
+                // A turn that no message began is the one the session was asked to go on with, by however many
+                // prompts.
+                if let (true, None, Some(body)) =
+                    (from_root, self.awaiting_turn, body::<bodies::Turn>(frame))
+                {
+                    let mut stops = false;
+                    for prompt in self.going_on() {
+                        prompt.goes_on = Some(GoesOn::Does);
+                        prompt.turn = prompt.turn.or(Some(body.turn_id));
+                        stops |= prompt.cancelled && prompt.turn == Some(body.turn_id);
+                    }
+                    if live && stops {
+                        effects.push(Effect::Stop(body.turn_id));
+                    }
+                }
                 if let (true, Some(body)) = (from_root, body::<bodies::Turn>(frame))
                     && let Some(message) = self.awaiting_turn.take()
                 {
@@ -1829,6 +2020,13 @@ impl Session {
                 if let (true, Some(body)) = (from_root, body::<bodies::TurnEnded>(frame)) {
                     if live {
                         self.turn_ended = Some(std::time::Instant::now());
+                        // When it was last worked in, by which a list of sessions is read.
+                        effects.extend(frame.recorded_at.map(|at| {
+                            Effect::Update(SessionUpdate::SessionInfoUpdate {
+                                title: None,
+                                updated_at: Some(at.to_rfc3339()),
+                            })
+                        }));
                     }
                     if body.outcome != TurnOutcome::Waiting {
                         self.at_work = None;
@@ -2093,12 +2291,54 @@ impl Session {
                     effects.push(Effect::Tell(said));
                 }
             }
-            PublicEvent::SessionPaused if live => effects.push(Effect::Tell(format!(
-                "This session is paused: nothing of it goes on, and it takes no prompt, until `oath \
-                 session resume {}`",
-                oath_core::ids::short_form(&self.host)
-            ))),
+            // What is read of a history was so before the host said how it is now, or came since: whoever reads
+            // it tells of it once it is read.
+            PublicEvent::SessionTitleSet => {
+                if let Some(body) = body::<bodies::Titled>(frame)
+                    && is_as_new(&mut self.set_at.title, frame.cursor)
+                {
+                    self.title = body.title;
+                    effects.extend(live.then_some(Effect::Settings));
+                }
+            }
+            PublicEvent::SessionRoutePinned | PublicEvent::SessionRouteUnpinned => {
+                if let Some(body) = body::<bodies::Pinned>(frame)
+                    && is_as_new(&mut self.set_at.pin, frame.cursor)
+                {
+                    self.chosen.pin = body.route_pin.map(|pin| pin.target);
+                    effects.extend(live.then_some(Effect::Settings));
+                }
+            }
+            PublicEvent::SessionReasoningSet => {
+                if let Some(body) = body::<bodies::ReasoningSet>(frame)
+                    && is_as_new(&mut self.set_at.level, frame.cursor)
+                {
+                    self.chosen.level = body.level;
+                    effects.extend(live.then_some(Effect::Settings));
+                }
+            }
+            PublicEvent::SessionSpeedSet => {
+                if let Some(body) = body::<bodies::SpeedSet>(frame)
+                    && is_as_new(&mut self.set_at.speed, frame.cursor)
+                {
+                    self.chosen.speed = body.speed;
+                    effects.extend(live.then_some(Effect::Settings));
+                }
+            }
+            PublicEvent::SessionPaused if live => effects.push(Effect::Tell(
+                "This session is paused: nothing of it goes on, and it takes no prompt, until you \
+                 write `/resume`"
+                    .to_owned(),
+            )),
             PublicEvent::SessionResumed if live => {
+                // A cancel that came as the host still saw to what the turn did before it waited reached that
+                // alone: it goes on now, and is stopped.
+                let mut stops = None;
+                for prompt in self.going_on() {
+                    prompt.goes_on = Some(GoesOn::Does);
+                    stops = stops.or(prompt.turn.filter(|_| prompt.cancelled));
+                }
+                effects.extend(stops.map(Effect::Stop));
                 effects.push(Effect::Tell("This session goes on".to_owned()));
             }
             PublicEvent::TaskTainted if live && from_root => {
@@ -2230,12 +2470,8 @@ impl Session {
                     if show && !self.calls.contains_key(&body.operation_id) {
                         // A call of a program's is under its name.
                         let whose = oath_protocol::program_words::whose(frame);
-                        let call = self.describe(
-                            body.operation_id,
-                            &body.tool_name,
-                            arguments,
-                            &whose,
-                        );
+                        let call =
+                            self.describe(body.operation_id, &body.tool_name, arguments, &whose);
                         // Long arguments are kept apart, and say what it does as much as short ones.
                         effects.push(match body.arguments.artifact_id {
                             Some(arguments) => Effect::Called {
@@ -2661,6 +2897,30 @@ mod bodies {
     }
 
     #[derive(Debug, Deserialize)]
+    pub(super) struct Titled {
+        #[serde(default)]
+        pub(super) title: Option<String>,
+    }
+
+    #[derive(Debug, Deserialize)]
+    pub(super) struct Pinned {
+        #[serde(default)]
+        pub(super) route_pin: Option<oath_protocol::dto::RoutePinSummary>,
+    }
+
+    #[derive(Debug, Deserialize)]
+    pub(super) struct ReasoningSet {
+        #[serde(default)]
+        pub(super) level: Option<oath_protocol::dto::ReasoningEffort>,
+    }
+
+    #[derive(Debug, Deserialize)]
+    pub(super) struct SpeedSet {
+        #[serde(default)]
+        pub(super) speed: Option<oath_protocol::dto::CallSpeed>,
+    }
+
+    #[derive(Debug, Deserialize)]
     pub(super) struct Tainted {
         #[serde(default)]
         pub(super) site: Option<String>,
@@ -2968,6 +3228,197 @@ mod tests {
             context_limit: 1000,
         });
         snapshot
+    }
+
+    fn turn_of_root(event: PublicEvent, at: u64, root: AgentId, turn: TurnId) -> EventFrame {
+        let data = match event {
+            PublicEvent::TurnCompleted => json!({ "turn_id": turn, "outcome": "WAITING" }),
+            _ => json!({ "turn_id": turn }),
+        };
+        frame(event, Some(at), Some(root), data)
+    }
+
+    // What an editor is told was set of a session is the newest this knows of it, each by itself, whether its event
+    // comes before what the host says of it all or after, and whether it is read of a history or as it happens.
+    #[test]
+    fn nothing_older_takes_the_place_of_what_was_set_since() {
+        let replay = || Replay {
+            by: 0,
+            show: true,
+            done: None,
+        };
+        let said = |at: u64, title: &str, level: &str| {
+            let mut snapshot = accounted(at, 0, None);
+            snapshot.session.title = Some(title.to_owned());
+            snapshot.reasoning = serde_json::from_value(
+                json!({ "level": level.to_uppercase(), "source": "SESSION" }),
+            )
+            .unwrap();
+            snapshot
+        };
+        let titled = |at: u64, title: &str| {
+            frame(
+                PublicEvent::SessionTitleSet,
+                Some(at),
+                None,
+                json!({ "given_by": "PERSON", "title": title, "called": title }),
+            )
+        };
+        let word = |session: &Session| {
+            (
+                session.title.clone().unwrap(),
+                session.chosen.level.unwrap().word().to_owned(),
+            )
+        };
+        let is = |title: &str, level: &str| (title.to_owned(), level.to_owned());
+        for reads in [false, true] {
+            // Its event before the older answer, which says what else was set.
+            let (mut session, _) = session();
+            session.replay = reads.then(replay);
+            let told = session.observe(&titled(9, "newest"));
+            assert_eq!(
+                matches!(told.as_slice(), [Effect::Settings]),
+                !reads,
+                "told as it happens, and of a history once it is read"
+            );
+            session.settle(&said(7, "older", "low"));
+            assert_eq!(word(&session), is("newest", "low"));
+            // An answer that is older than the last, and one that is newer.
+            session.settle(&said(12, "later", "high"));
+            session.settle(&said(8, "older", "low"));
+            assert_eq!(word(&session), is("later", "high"));
+            // What a history says of before then, and what came since.
+            assert!(session.observe(&titled(3, "first")).is_empty());
+            assert_eq!(word(&session), is("later", "high"));
+            session.observe(&titled(13, "last"));
+            assert_eq!(word(&session), is("last", "high"));
+            // A host whose store was put back to an earlier time says how it is there, and what is set since.
+            session.meets_a_host();
+            session.settle(&said(5, "as it was", "low"));
+            assert_eq!(word(&session), is("as it was", "low"));
+            session.observe(&titled(6, "since"));
+            assert_eq!(word(&session), is("since", "low"));
+        }
+    }
+
+    // What a session cost and how full its window is are the host's to say anew where its history was put back.
+    #[test]
+    fn what_a_session_used_is_as_a_host_that_is_met_anew_has_it() {
+        let (mut session, _) = session();
+        session.spent.take(&accounted(450, 2_000_000, None));
+        assert_eq!(told(&mut session.spent), Some((10, Some(2.0))));
+        session.spent.take(&accounted(300, 1_000_000, None));
+        assert_eq!(told(&mut session.spent), None, "an older account");
+        session.meets_a_host();
+        session.spent.take(&accounted(300, 1_000_000, None));
+        assert_eq!(told(&mut session.spent), Some((10, Some(1.0))));
+    }
+
+    // `/resume` is a prompt whose turn is the one that goes on: cancelled alone it stops that one, once the host was
+    // asked and not before, nothing is said to the session until it goes on, and another's turn is not its own.
+    #[test]
+    fn a_prompt_that_has_its_session_go_on_owns_that_turn_and_no_other() {
+        let ends = |serial: u64| {
+            let (done, ended) = oneshot::channel();
+            (Prompt::going_on(serial, done), ended)
+        };
+        // The prompt that began the turn is in flight, and the turn waits.
+        let (mut waiting, root) = session();
+        let turn = TurnId::generate();
+        waiting.observe(&turn_of_root(PublicEvent::TurnStarted, 1, root, turn));
+        let mut began = Prompt::new("go".to_owned(), oneshot::channel().0);
+        began.turn = Some(turn);
+        waiting.prompt = Some(began);
+        waiting.observe(&turn_of_root(PublicEvent::TurnCompleted, 2, root, turn));
+        let (resumes, mut ended) = ends(900);
+        waiting.is_to_go_on(resumes);
+        let mut next = Prompt::new("and then".to_owned(), oneshot::channel().0);
+        next.serial = 901;
+        waiting.beside.push(next);
+        assert_eq!(waiting.turn_of(900), None, "nothing is stopped for it yet");
+        assert!(waiting.asks_to_go_on(900, Some(turn)));
+        assert_eq!(waiting.turn_of(900), Some(turn));
+        assert_eq!(waiting.step(901), Step::Wait, "it would be refused");
+        waiting.observe(&frame(
+            PublicEvent::SessionResumed,
+            Some(3),
+            None,
+            json!({}),
+        ));
+        assert_eq!(waiting.step(901), Step::Say);
+        waiting.is_to_stop_for(900);
+        assert_eq!(
+            waiting.step(901),
+            Step::Wait,
+            "what is stopped hears nothing"
+        );
+        assert_eq!(waiting.take_back(900), None);
+        assert!(
+            ended.try_recv().is_err(),
+            "it ends as its turn is stopped, and not before"
+        );
+
+        // Cancelled as the host still saw to what the turn did before it waited, which that cancel reached alone:
+        // it is stopped as it goes on.
+        let (mut late, root) = session();
+        late.observe(&turn_of_root(PublicEvent::TurnStarted, 1, root, turn));
+        late.observe(&turn_of_root(PublicEvent::TurnCompleted, 2, root, turn));
+        let (resumes, _ended) = ends(903);
+        late.is_to_go_on(resumes);
+        assert!(late.asks_to_go_on(903, Some(turn)));
+        late.prompt_named(903).unwrap().cancelled = true;
+        let goes_on = late.observe(&frame(
+            PublicEvent::SessionResumed,
+            Some(3),
+            None,
+            json!({}),
+        ));
+        assert!(
+            (goes_on.iter()).any(|effect| matches!(effect, Effect::Stop(stops) if *stops == turn)),
+            "{goes_on:?}"
+        );
+
+        // One cancelled before the host was asked has nothing asked.
+        let (mut idle, root) = session();
+        let (resumes, mut ended) = ends(900);
+        idle.is_to_go_on(resumes);
+        idle.prompt_named(900).unwrap().cancelled = true;
+        assert!(!idle.asks_to_go_on(900, None));
+        idle.finish_prompt(Ok(StopReason::EndTurn));
+        assert!(matches!(ended.try_recv(), Ok(Ok(StopReason::Cancelled))));
+
+        // Work that was held goes on in a turn of its own, which a message began none of.
+        let (resumes, _ended) = ends(902);
+        idle.is_to_go_on(resumes);
+        assert!(idle.asks_to_go_on(902, None));
+        idle.observe(&frame(
+            PublicEvent::UserMessageReceived,
+            Some(4),
+            Some(root),
+            json!({ "content": { "text": "" } }),
+        ));
+        let anothers = TurnId::generate();
+        idle.observe(&turn_of_root(PublicEvent::TurnStarted, 5, root, anothers));
+        assert_eq!(idle.turn_of(902), None, "another client's prompt began it");
+        // Asked twice: both are of the turn that goes on, and nothing said after them waits for the second.
+        let (again, _again) = ends(904);
+        idle.is_to_go_on(again);
+        assert!(idle.asks_to_go_on(904, None));
+        let mut next = Prompt::new("and then".to_owned(), oneshot::channel().0);
+        next.serial = 905;
+        idle.beside.push(next);
+        assert_eq!(idle.step(905), Step::Wait);
+        idle.prompt_named(902).unwrap().cancelled = true;
+        let held = TurnId::generate();
+        let stops = idle.observe(&turn_of_root(PublicEvent::TurnStarted, 6, root, held));
+        assert_eq!(idle.turn_of(902), Some(held));
+        assert!(
+            matches!(stops.as_slice(), [Effect::Stop(turn)] if *turn == held),
+            "cancelled before it began: {stops:?}"
+        );
+        assert_eq!(idle.turn_of(904), Some(held));
+        idle.prompt_named(902).unwrap().cancelled = false;
+        assert_eq!(idle.step(905), Step::Say);
     }
 
     fn spending(used: u64, cost: Option<u64>, priced: &str) -> bodies::Invocation {

@@ -99,6 +99,10 @@
 //!   ([`dto::ContinuationHeldReason`]). A hold for a store restored from a backup
 //!   gives the backup's time, `backup_taken_at?`; `store.restored` itself is
 //!   withheld from clients as `recovery.started` is.
+//! * **Titles, options and long lists.** `session.set_title`, `SessionSummary`'s `title?` and
+//!   `session.title.set` ([`dto::TitledBy`]); the events of a session's pin, reasoning level and
+//!   speed, which a client shows as they are wherever they were set; what `model.list` says each
+//!   model takes, and the host's own level; and `session.list`'s `cursor` and `next_cursor`.
 //! * **Browsers.** `browser.list`, `browser.look`, `browser.take_over`, `browser.give_back`,
 //!   `browser.input` and `browser.end` ([`watching`]): a person sees an agent's browser as it is,
 //!   takes it over, and gives it back.
@@ -132,6 +136,7 @@ pub mod program_words;
 pub mod prompt_command;
 pub mod proposal_words;
 pub mod schema;
+pub mod state_words;
 pub mod transport;
 pub mod watching;
 

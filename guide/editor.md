@@ -86,8 +86,12 @@ CodeCompanion.nvim, and any other ACP client, can run the same command,
 ### In the editor
 
 - **Sessions.** A session the editor opens works in the folder it names.
-  The list shows each session's objective as its title. Loading one shows
-  its history; a session can only be loaded in the folder it works in.
+  Your agent gives each a title as it works, and your editor's list shows it;
+  until then it is the first line of your first prompt. Give one yourself, with
+  your editor's own rename or `/title <words>`, and it stands whatever your agent
+  does after; `/title default` leaves it to your agent again. Loading a session
+  shows its history; it can only be loaded in the folder it works in. `/fork`
+  makes one that goes on from here beside it, and `/archive` puts one away.
 - **A folder that is gone.** A session whose folder was moved or deleted
   still loads at its old path, read only: its history is shown, the list
   marks it "its folder no longer exists", and a prompt is refused saying
@@ -170,9 +174,17 @@ CodeCompanion.nvim, and any other ACP client, can run the same command,
   is said as it comes: `/proposals` lists them, `/proposals 3` shows one, and
   `/proposals yes 3` or `no 3` answers it, which works everywhere. oath never puts
   it to you as one of your editor's own permission questions.
-- **Commands.** `/undo`, `/undo <turn>`, `/undo before <turn>`, `/redo`,
-  `/tell`, `/programs`, `/browser`, `/servers`, `/proposals`, `/waiting`, `/now` and `/next`, and each MCP prompt as `/mcp.<integration>.<prompt>`, are offered as
-  the editor's commands.
+- **Model, reasoning and speed.** Each is an option of your editor's, where it shows
+  them: which model the session is held to, how hard it thinks, and how fast it is
+  served, a faster one at more. Each lists what the model you chose takes, or, with
+  "Automatic", what any of yours takes, the nearest being used where the one that
+  answers has it not. One you change in a terminal changes in your editor too.
+- **Commands.** `/undo`, `/undo <turn>`, `/undo before <turn>`, `/redo`, `/pause`,
+  `/resume`, `/status`, `/usage`, `/context`, `/title`, `/fork`, `/archive`, `/tell`,
+  `/programs`, `/browser`, `/servers`, `/proposals`, `/waiting`, `/now` and `/next`,
+  and each MCP prompt as `/mcp.<integration>.<prompt>`, are offered as the editor's
+  commands. One that takes no file is refused with a file attached, so that it is
+  never left out without your knowing.
 - **Files.** A picture, a recording or a file you put in a prompt is given to
   the agent, a file you link from outside the folder too
   ([Files](files.md#a-file-of-yours)). One that looks like it holds a secret is

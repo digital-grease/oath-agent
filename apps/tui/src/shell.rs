@@ -1076,6 +1076,42 @@ impl Shell {
                                 });
                                 continue;
                             }
+                            // What the session is called, with nothing after it, and
+                            // otherwise what its person calls it from now on.
+                            Some(":title") if rest.is_empty() => {
+                                quiet_caught_up += 1;
+                                let client = Arc::clone(&self.client);
+                                let said = said_tx.clone();
+                                tokio::spawn(async move {
+                                    let lines = title_now(&client, session_id).await;
+                                    let _ = said.send(lines).await;
+                                });
+                                continue;
+                            }
+                            Some(name @ (":title" | ":fork" | ":archive")) => {
+                                let request = match name {
+                                    ":title" => Request::SessionSetTitle(
+                                        oath_protocol::command::SessionSetTitleParams {
+                                            session_id,
+                                            title: (!rest.eq_ignore_ascii_case("default"))
+                                                .then(|| rest.to_owned()),
+                                        },
+                                    ),
+                                    ":fork" => Request::SessionFork(
+                                        oath_protocol::command::SessionForkParams { session_id },
+                                    ),
+                                    _ => Request::SessionArchive(
+                                        oath_protocol::command::SessionArchiveParams { session_id },
+                                    ),
+                                };
+                                let client = Arc::clone(&self.client);
+                                let said = said_tx.clone();
+                                tokio::spawn(async move {
+                                    let lines = session_act(&client, request).await;
+                                    let _ = said.send(lines).await;
+                                });
+                                continue;
+                            }
                             Some(name @ (":pause" | ":pin" | ":unpin")) => {
                                 let request = match name {
                                     ":pause" => Request::SessionPause(
@@ -1500,8 +1536,8 @@ async fn folder_sessions(
             },
         ))
         .await;
-    let sessions = match listed {
-        Ok(Response::SessionList(result)) => result.sessions,
+    let (sessions, more) = match listed {
+        Ok(Response::SessionList(result)) => (result.sessions, result.next_cursor.is_some()),
         Ok(_) => return vec!["(the host answered something else)".to_owned()],
         Err(error) => return vec![format!("(refused: {})", said_by_host(&error))],
     };
@@ -1522,6 +1558,9 @@ async fn folder_sessions(
             "  "
         };
         lines.push(format!("{mark}{}", crate::render::session_line(session)));
+    }
+    if more {
+        lines.push("  and more: `oath session list --limit 500` lists them".to_owned());
     }
     lines
 }
@@ -2576,9 +2615,13 @@ async fn state_lines(client: &Client, session_id: SessionId, usage: bool) -> Vec
         Err(error) => return vec![format!("(not read: {})", said_by_host(&error))],
     };
     if usage {
-        return crate::render::usage_lines(&snapshot.usage);
+        return oath_protocol::state_words::usage(&snapshot.usage);
     }
-    let mut lines = crate::render::status_lines(&snapshot);
+    let mut lines = oath_protocol::state_words::status(
+        &snapshot,
+        crate::render::TYPED,
+        (snapshot.session.held.as_ref()).map(crate::render::held_line),
+    );
     if let Ok(Response::ContextInspect(result)) = client
         .call(Request::ContextInspect(
             oath_protocol::command::ContextInspectParams {
@@ -2613,7 +2656,7 @@ async fn context_lines(client: &Client, session_id: SessionId) -> Vec<String> {
         ))
         .await
     {
-        Ok(Response::ContextInspect(result)) => crate::render::budget_lines(&result),
+        Ok(Response::ContextInspect(result)) => oath_protocol::state_words::budget(&result),
         Ok(_) => vec!["(the host answered something else)".to_owned()],
         Err(error) => vec![format!("(no context yet: {})", said_by_host(&error))],
     }
@@ -2740,7 +2783,7 @@ struct Heading {
 
 /// Whether `frame` is one after which the header's model and level are
 /// read again: a turn's first completed model call, which chose its
-/// route, and its end; `headed` says whether this turn's were read.
+/// route, its end, and what its person set of either; `headed` says whether this turn's were read.
 fn heading_due(frame: &EventFrame, headed: &mut bool) -> bool {
     match frame.event.as_str() {
         "turn.started" => {
@@ -2752,6 +2795,8 @@ fn heading_due(frame: &EventFrame, headed: &mut bool) -> bool {
             true
         }
         "turn.completed" => true,
+        // Set by its person, in whichever client.
+        "session.reasoning.set" | "session.route.pinned" | "session.route.unpinned" => true,
         _ => false,
     }
 }
@@ -2778,6 +2823,34 @@ async fn heading_now(client: &Client, session_id: SessionId) -> Option<Heading> 
     }
 }
 
+/// What a session is called, as `:title` says it.
+fn titled(title: Option<&str>) -> String {
+    match title {
+        Some(title) => format!("(called {})", oath_core::text::quoted(title)),
+        None => "(nobody has called it anything yet)".to_owned(),
+    }
+}
+
+/// `:title`'s lines with nothing after it, read as [`reasoning_now`] reads the
+/// level.
+async fn title_now(client: &Client, session_id: SessionId) -> Vec<String> {
+    match client
+        .call(Request::SessionAttach(SessionAttachParams {
+            session_id,
+            cursor: None,
+        }))
+        .await
+    {
+        Ok(Response::SessionAttach(result)) => vec![
+            titled(result.snapshot.session.title.as_deref()),
+            "(`:title <words>` calls it what you say; `:title default` leaves it to its agent)"
+                .to_owned(),
+        ],
+        Ok(_) => vec!["(the host answered something else)".to_owned()],
+        Err(error) => vec![format!("(not read: {})", said_by_host(&error))],
+    }
+}
+
 /// `:pause`, `:pin <model>`, `:unpin` and `:reasoning <level>`: the
 /// person's act on their session, and what came of it; the session's
 /// frames say the rest.
@@ -2795,6 +2868,22 @@ async fn session_act(client: &Client, request: Request) -> Vec<String> {
         }
         Ok(Response::SessionSetReasoning(result)) => crate::render::reasoning_set_lines(&result),
         Ok(Response::SessionSetSpeed(result)) => crate::render::speed_set_lines(&result),
+        Ok(Response::SessionSetTitle(result)) => vec![titled(result.title.as_deref())],
+        Ok(Response::SessionFork(result)) => {
+            let id = oath_core::ids::short_form(&result.session.session_id);
+            vec![match result.session.called() {
+                Some(title) => format!(
+                    "(forked as {}; `oath {id}` opens it)",
+                    oath_core::text::quoted(title)
+                ),
+                None => format!("(forked; `oath {id}` opens it)"),
+            }]
+        }
+        Ok(Response::SessionArchive(_)) => vec![
+            "(archived: it takes no more prompts and is left out of the lists; `oath session \
+             unarchive` with its name brings it back)"
+                .to_owned(),
+        ],
         Ok(_) => vec!["(the host answered something else)".to_owned()],
         Err(error) => vec![format!("({what} refused: {})", said_by_host(&error))],
     }
@@ -3645,6 +3734,9 @@ mod tests {
 
     fn model(name: &str, family: &str, version: &str) -> oath_protocol::command::ModelEntry {
         oath_protocol::command::ModelEntry {
+            reasoning: Vec::new(),
+            speeds: Vec::new(),
+            providers: Vec::new(),
             name: name.to_owned(),
             family: family.to_owned(),
             version: version.to_owned(),
@@ -3653,7 +3745,10 @@ mod tests {
 
     fn listed(models: Vec<oath_protocol::command::ModelEntry>) -> crate::test_host::Answer {
         Ok(Response::ModelList(
-            oath_protocol::command::ModelListResult { models },
+            oath_protocol::command::ModelListResult {
+                default_reasoning: None,
+                models,
+            },
         ))
     }
 

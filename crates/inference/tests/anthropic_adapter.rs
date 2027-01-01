@@ -2831,6 +2831,18 @@ async fn a_faster_speed_at_its_limit_gives_way_and_where_a_call_runs_never_does(
     assert_eq!(speeds, [true, false, true, false, false]);
     assert!(sent.iter().all(|one| one.body["inference_geo"] == "us"));
     assert_eq!(adapter.costs_at_most(None), 110);
+
+    // What a person may choose: two speeds of Anthropic's own, and none where a place has the one, which then is
+    // asked for no other whatever a session says.
+    assert_eq!(adapter.speeds(), [Speed::Standard, Speed::Fast]);
+    let elsewhere = "https://mine.services.ai.azure.com/anthropic/v1/messages";
+    for one in [
+        adapter_at(elsewhere, Some(KEY)),
+        adapter_at(elsewhere, Some(KEY)).served_as(Serving::default()),
+    ] {
+        assert!(one.speeds().is_empty());
+        assert_eq!(one.costs_at_most(Some(Speed::Fast)), 100);
+    }
 }
 
 // A model that takes a number of tokens for its thinking and no level is given what its level
