@@ -24,11 +24,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::sandbox_adversarial::test_landlock_step;
 use common::World;
 use oath_core::process::{CommandLine, ProcessStatus};
 use oath_execution::egress::EgressHost;
 use oath_execution::egress::forwarder::Forwarder;
 use oath_execution::reserved::ReservedDirectories;
+use oath_execution::sandbox::landlock::{Landlock, probe};
 use oath_execution::sandbox::toolchain::{
     DEFAULT_CACHE_ENVIRONMENT, Toolchain, ToolchainDeclaration,
 };
@@ -131,6 +133,9 @@ fn a_crate_with_a_dependency_builds_with_the_persons_toolchain_and_again_with_no
     )
     .with_reserved(reserved)
     .with_toolchain(toolchain)
+    // As an installed host has it: what the kernel refuses a sandbox so restricted, a build may
+    // need.
+    .with_landlock(Landlock::new(probe(), Some(test_landlock_step())))
     .with_egress(Arc::new(EgressHost::new(
         world.dir.path().join("egress"),
         forwarder(),
