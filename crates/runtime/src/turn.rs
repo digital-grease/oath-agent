@@ -5088,6 +5088,9 @@ impl<'a> TurnRunner<'a> {
         if self.catalog.offers_history() {
             tools.extend(crate::history_tools::descriptors());
         }
+        if self.catalog.offers_about() {
+            tools.push(crate::about_oath::descriptor());
+        }
         if self.catalog.offers_mining() {
             tools.push(crate::eval::mining::MiningSource::descriptor());
         }

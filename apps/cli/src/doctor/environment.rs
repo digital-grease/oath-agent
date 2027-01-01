@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use oath_protocol::command::{Request, Response};
 use oath_protocol::dto::{ConfigFileEntry, ConfigFileState, ConfigLayer};
 use oath_protocol::transport::Endpoint;
+pub(super) use oath_runtime::doctor::environment::Redaction;
 use oath_runtime::doctor::environment::{self, Deployments, EnvironmentFinding, Ran};
 use oath_runtime::program_access::Standing;
 use oath_store::doctor::{FindingKind, Weight};
@@ -436,74 +437,6 @@ pub(super) fn json(machine: &Machine) -> serde_json::Value {
             Err(why) => serde_json::json!({"program": name, "ran": false, "why": why}),
         }).collect::<Vec<_>>(),
     })
-}
-
-/// How `--redact` rewrites a report for a bug report: each folder's path
-/// by a short digest of it, then the person's home by `~`, then every
-/// credential `oath_core::secret::redact` finds, in every string.
-#[derive(Debug, Default)]
-pub(super) struct Redaction {
-    /// Each folder and what replaces it, the longest first, so a folder
-    /// within another is replaced whole.
-    folders: Vec<(String, String)>,
-    home: Option<String>,
-}
-
-/// How many hexadecimal digits of a folder's digest stand for it.
-///
-/// **Provisional**: enough that two of a person's folders do not share
-/// one, short enough to read.
-const FOLDER_DIGEST_DIGITS: usize = 12;
-
-impl Redaction {
-    /// For `folders`, and `home` when it is a directory below the root.
-    pub(super) fn new(folders: impl IntoIterator<Item = String>, home: Option<PathBuf>) -> Self {
-        let mut folders: Vec<(String, String)> = folders
-            .into_iter()
-            .map(|folder| folder.trim_end_matches('/').to_owned())
-            .filter(|folder| folder.len() > 1)
-            .map(|folder| {
-                let digest = oath_store::artifact::content_digest(folder.as_bytes()).to_string();
-                let hex = digest.rsplit(':').next().unwrap_or(&digest);
-                let short: String = hex.chars().take(FOLDER_DIGEST_DIGITS).collect();
-                (folder, format!("<folder {short}>"))
-            })
-            .collect();
-        folders.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
-        folders.dedup_by(|a, b| a.0 == b.0);
-        let home = home
-            .map(|home| home.display().to_string().trim_end_matches('/').to_owned())
-            .filter(|home| home.len() > 1);
-        Self { folders, home }
-    }
-
-    /// `text`, redacted.
-    pub(super) fn text(&self, text: &str) -> String {
-        let mut out = text.to_owned();
-        for (folder, digest) in &self.folders {
-            out = out.replace(folder.as_str(), digest);
-        }
-        if let Some(home) = &self.home {
-            out = out.replace(home.as_str(), "~");
-        }
-        oath_core::secret::redact(&out).into_owned()
-    }
-
-    /// Every string in `value`, keys among them, redacted.
-    pub(super) fn apply(&self, value: &mut serde_json::Value) {
-        match value {
-            serde_json::Value::String(text) => *text = self.text(text),
-            serde_json::Value::Array(items) => items.iter_mut().for_each(|item| self.apply(item)),
-            serde_json::Value::Object(map) => {
-                let entries = std::mem::take(map);
-                for (key, mut item) in entries {
-                    self.apply(&mut item);
-                    map.insert(self.text(&key), item);
-                }
-            }
-            _ => {}
-        }
-    }
 }
 
 #[cfg(test)]

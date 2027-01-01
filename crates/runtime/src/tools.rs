@@ -222,6 +222,11 @@ pub struct ToolCatalog {
         Arc<dyn oath_execution::capability::history::HistoryCapability>,
         crate::history_tools::History,
     )>,
+    /// What oath is and how it is set up here, for a session's own agent.
+    about: Option<(
+        Arc<dyn oath_execution::capability::settings::SettingsCapability>,
+        crate::about_oath::AboutOath,
+    )>,
     /// Memory's authority and its host, when the host keeps memory.
     memory: Option<(
         Arc<dyn oath_execution::capability::memory::MemoryCapability>,
@@ -354,6 +359,7 @@ impl ToolCatalog {
             artifacts,
             output: None,
             history: None,
+            about: None,
             mining: None,
             memory: None,
             notes: None,
@@ -1053,6 +1059,24 @@ impl ToolCatalog {
     ) -> Self {
         self.history = Some((capability, history));
         self
+    }
+
+    /// The same catalogue, with `oath`, authorized by `capability` and reading
+    /// `about`.
+    #[must_use]
+    pub fn with_about(
+        mut self,
+        capability: Arc<dyn oath_execution::capability::settings::SettingsCapability>,
+        about: crate::about_oath::AboutOath,
+    ) -> Self {
+        self.about = Some((capability, about));
+        self
+    }
+
+    /// Whether this catalogue offers `oath`.
+    #[must_use]
+    pub const fn offers_about(&self) -> bool {
+        self.about.is_some()
     }
 
     /// The same catalogue, with `integrations.search_tools` and
@@ -2347,6 +2371,20 @@ impl ToolCatalog {
                     detail: "`history.mine` is not a tool this host offers".to_owned(),
                 }),
             },
+            crate::about_oath::TOOL => match &self.about {
+                Some((capability, _)) => crate::about_oath::Request::parse(&call.arguments)
+                    .and_then(|request| {
+                        Ok((
+                            capability.authorize_read(context)?,
+                            PreparedRequest::About(request),
+                        ))
+                    }),
+                None => Err(CapabilityError::UnsupportedOperation {
+                    detail: "`oath` is a session's own agent's to ask, on a host that reads its \
+                             person's configuration"
+                        .to_owned(),
+                }),
+            },
             name if name.starts_with("history.") => {
                 match (
                     &self.history,
@@ -3265,6 +3303,20 @@ impl ToolCatalog {
                     detail: "this host offers no mining".to_owned(),
                 }),
             },
+            PreparedRequest::About(request) => {
+                match &self.about {
+                    Some((_, about)) => about.run_tool(&authorization, &request).await.map(
+                        |(observation, value)| {
+                            Success::text(observation)
+                                .with_value(&value)
+                                .bounded_at(MAX_FILE_OBSERVATION_BYTES)
+                        },
+                    ),
+                    None => Err(CapabilityError::UnsupportedOperation {
+                        detail: "this host has nothing to say of itself".to_owned(),
+                    }),
+                }
+            }
             PreparedRequest::History(request) => match &self.history {
                 Some((_, history)) => history
                     .run_tool(&authorization, &request)
@@ -3901,6 +3953,7 @@ enum PreparedRequest {
     Skill(Box<crate::skills::SkillCall>),
     Memory(crate::memory_tools::MemoryToolRequest),
     History(crate::history_tools::HistoryToolRequest),
+    About(crate::about_oath::Request),
     /// `history.mine`, with its arguments.
     Mine(String),
     Extension(crate::extensions::ExtensionToolRequest),
@@ -4340,6 +4393,7 @@ pub(crate) fn recovery_for(tool: &str) -> RecoveryStrategy {
         | "history.read"
         | "history.event"
         | "history.mine"
+        | crate::about_oath::TOOL
         | "integrations.search_tools"
         | PROGRAM_SEARCH
         | crate::resources::TOOL => RecoveryStrategy::SafeRetry,

@@ -153,8 +153,9 @@ pub(crate) fn constraint_for(
     }
 }
 
-/// A resource in the words a constraint uses.
-pub(crate) fn describe_resource(resource: &ResourceScope) -> String {
+/// A resource in the words a constraint uses, and what tells an agent why it was refused.
+#[must_use]
+pub fn describe_resource(resource: &ResourceScope) -> String {
     match resource {
         ResourceScope::Workspace { workspace_id } => format!("workspace {workspace_id}"),
         ResourceScope::Task { task_id } => format!("task {task_id}"),

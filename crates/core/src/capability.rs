@@ -58,6 +58,8 @@ pub enum CapabilityNamespace {
     Web,
     /// Pages in a browser: reading them and working them.
     Browser,
+    /// How oath itself is set up.
+    Settings,
 }
 
 impl CapabilityNamespace {
@@ -80,6 +82,7 @@ impl CapabilityNamespace {
             Self::Resource => "resource",
             Self::Web => "web",
             Self::Browser => "browser",
+            Self::Settings => "settings",
         }
     }
 
@@ -102,6 +105,7 @@ impl CapabilityNamespace {
             Self::Resource,
             Self::Web,
             Self::Browser,
+            Self::Settings,
         ]
     }
 }

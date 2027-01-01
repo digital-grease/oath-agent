@@ -2,6 +2,7 @@
 //! since linking every file as a binary of its own took longer than
 //! running the tests in it. A file's tests are named `<file>::<test>`.
 
+mod about_oath;
 mod agent_inspection;
 mod agent_loop;
 mod agent_messages;

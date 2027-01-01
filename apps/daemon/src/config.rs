@@ -62,7 +62,7 @@ pub struct DaemonConfig {
     /// The watch of the files the host read at its start, which it looks
     /// at again and tells its clients: `None` for a daemon given no files, as a
     /// library's or a test's is.
-    pub watch: Option<oath_runtime::effective::Watch>,
+    pub watch: Option<oath_runtime::effective::Shared>,
     /// How often a serving daemon looks again, or `None` for only when a
     /// client asks: [`oath_runtime::effective::WATCH_EVERY`] by default.
     pub watch_every: Option<std::time::Duration>,

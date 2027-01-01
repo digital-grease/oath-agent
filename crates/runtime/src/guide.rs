@@ -304,6 +304,9 @@ const ALIKE: &[&[&str]] = &[
         "dollar",
         "expensive",
         "cheap",
+        "cheaper",
+        "cheapest",
+        "dearest",
     ],
     &[
         "limit", "cap", "most", "maximum", "max", "bound", "restrict",
@@ -611,8 +614,29 @@ fn anchor(heading: &str) -> String {
         .collect()
 }
 
+/// How much `asked` is said by each of `all`, texts as [`words`] has them: nothing where none of its
+/// words is, and more for a word that few of them say.
+pub(crate) fn how_said(asked: &str, all: &[Vec<String>]) -> Vec<f64> {
+    let mut asked: Vec<String> = spelled(asked);
+    if asked.iter().any(|w| !OF_A_QUESTION.contains(&w.as_str())) {
+        asked.retain(|word| !OF_A_QUESTION.contains(&word.as_str()));
+    }
+    let mut score = vec![0.0; all.len()];
+    let roots: std::collections::BTreeSet<String> = asked.iter().map(|w| root_of(w)).collect();
+    for word in roots.into_iter().map(Asked::of) {
+        let said: Vec<f64> = all.iter().map(|words| word.said_by(words)).collect();
+        let holding = said.iter().filter(|said| **said > 0.0).count();
+        #[allow(clippy::cast_precision_loss)] // Some hundreds of texts.
+        let weight = (1.0 + all.len() as f64 / holding.max(1) as f64).ln();
+        for (score, said) in score.iter_mut().zip(said) {
+            *score += weight * said;
+        }
+    }
+    score
+}
+
 /// The roots of `text`'s words.
-fn words(text: &str) -> Vec<String> {
+pub(crate) fn words(text: &str) -> Vec<String> {
     spelled(text).iter().map(|word| root_of(word)).collect()
 }
 

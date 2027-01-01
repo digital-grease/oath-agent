@@ -69,7 +69,7 @@
 //! as a pointer once a file it was read from has changed; [`checkpoint`] assembles what compaction leaves in place of
 //! the history that leaves the transcript tail, from records and never by a model, and reads the person's words it
 //! covers from the ledger for the fragment that keeps them whole within a budget at P2, its own request list a
-//! pointer to it. [`history_tools`] lets the agent page its own session's history back in under `history.read`, and
+//! pointer to it. [`about_oath`] lets a session's own agent say what oath is and how it is set up, under `settings.read`; [`history_tools`] lets the agent page its own session's history back in under `history.read`, and
 //! [`inspect`] is what a person reads to learn why a context held what it did, and to list and read their memory: the
 //! reads behind `context.inspect`, `memory.inspect` and `agent.inspect`.
 //!
@@ -529,6 +529,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod about_oath;
 pub mod accounts;
 pub mod action;
 pub mod agents;

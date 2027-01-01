@@ -2319,6 +2319,22 @@ impl InProcessSessionRuntime {
             )),
             self.working_memory(),
         );
+        // A session's own agent answers what its person asks of oath, on a
+        // host that reads their configuration.
+        if view.is_none() && self.config.own_files.is_some() {
+            catalog = catalog.with_about(
+                Arc::new(oath_execution::capability::settings::BrokeredSettings::new(
+                    broker.clone(),
+                )),
+                crate::about_oath::AboutOath {
+                    files: self.config.own_files.clone(),
+                    db: Arc::clone(&self.db),
+                    events: Arc::new(SqliteEventStore::from_writer(&self.writer)),
+                    directories: self.config.extension_directories.clone(),
+                    held: self.config.held.clone(),
+                },
+            );
+        }
         // `history.mine`, in the host's mining lab alone.
         if let Some(source) = &self.config.mining {
             catalog = catalog.with_mining(

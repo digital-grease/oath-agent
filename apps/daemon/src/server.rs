@@ -177,7 +177,7 @@ fn files_changed(
 /// clients were told.
 #[derive(Debug)]
 struct ConfigWatch {
-    watch: oath_runtime::effective::Watch,
+    watch: oath_runtime::effective::Shared,
     every: Option<std::time::Duration>,
     told: Told,
 }
@@ -681,10 +681,10 @@ impl Daemon {
     /// serving begins.
     pub fn watching(
         &self,
-        watch: oath_runtime::effective::Watch,
+        watch: oath_runtime::effective::Shared,
         every: Option<std::time::Duration>,
     ) {
-        self.configured(Arc::new(watch.started().clone()));
+        self.configured(Arc::new(watch.lock().started().clone()));
         *self
             .watch
             .lock()
@@ -728,7 +728,7 @@ impl Daemon {
                         .unwrap_or_else(std::sync::PoisonError::into_inner),
                 );
             };
-            let latest = Arc::new(watching.watch.look().clone());
+            let latest = Arc::new(watching.watch.lock().look().clone());
             let now = Told {
                 files: latest
                     .files
@@ -779,8 +779,9 @@ impl Daemon {
                 "this host reads no configuration files".to_owned(),
             ));
         };
-        let changed = files_changed(watching.watch.look());
-        let (differs, changes) = watching.watch.differs();
+        let mut watch = watching.watch.lock();
+        let changed = files_changed(watch.look());
+        let (differs, changes) = watch.differs();
         // A start goes on without some files it cannot read. Taken up so, a file that was read
         // would be as one that is not there.
         let unread = |file: &oath_protocol::dto::ConfigFileEntry| {
@@ -831,14 +832,15 @@ impl Daemon {
         result.taken = true;
         // Read while they were taken up, a file may have changed once more: it is then told as
         // changed since, as any other is.
-        watching.watch.look();
-        if watching.watch.differs().1 == changes {
-            watching.watch.hold();
+        watch.look();
+        if watch.differs().1 == changes {
+            watch.hold();
             // Another oath on disk is still not the one running.
             watching.told.files.clear();
         }
-        let latest = Arc::new(watching.watch.look().clone());
+        let latest = Arc::new(watch.look().clone());
         let still = watching.told.replaced;
+        drop(watch);
         drop(guard);
         self.configured(latest);
         self.tell_configuration(changed, still, "the daemon goes by them from now on", true);

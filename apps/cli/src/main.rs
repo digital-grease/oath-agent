@@ -4248,6 +4248,14 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             if let Some(curator) = curator_source(run)? {
                 runtime = runtime.with_curator(curator);
             }
+            // What `config.inspect` answers, and what an agent is told of its
+            // host's settings: the files as this start read them, the flags given
+            // over them, looked at again while it serves, each change told.
+            let watch = oath_runtime::effective::Shared::new(configuration::watch_here(
+                cli,
+                &flag_overrides(run, *idle_consolidation_minutes),
+            ));
+            runtime.own_files = Some(watch.clone());
             let mut config = oath_daemon::DaemonConfig::new(endpoint.clone(), data_dir, runtime);
             // The flag over `[memory] idle_consolidation_minutes`, read by
             // the function every host reads its settings through.
@@ -4259,12 +4267,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             );
             config.idle_consolidation =
                 (minutes > 0).then(|| std::time::Duration::from_secs(minutes.saturating_mul(60)));
-            // What `config.inspect` answers: the files as this start read
-            // them, the flags given over them, looked at again while it
-            // serves, each change told.
-            let watch =
-                configuration::watch_here(cli, &flag_overrides(run, *idle_consolidation_minutes));
-            config.configuration = std::sync::Arc::new(watch.started().clone());
+            config.configuration = std::sync::Arc::new(watch.lock().started().clone());
             config.watch = Some(watch);
             println!("serving {}", endpoint.describe());
             block_on_multi(async move {
@@ -5448,6 +5451,9 @@ fn build_host(
     if let Some(curator) = curator_source(run)? {
         config = config.with_curator(curator);
     }
+    config.own_files = Some(oath_runtime::effective::Shared::new(
+        configuration::watch_here(cli, &flag_overrides(run, None)),
+    ));
 
     // Before any session runs, as the daemon does, in the order a host
     // recovers; a command records its recovery only when it changes something.

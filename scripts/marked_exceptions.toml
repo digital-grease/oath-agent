@@ -559,6 +559,12 @@ count = 1
 reason = "a count or a size far below what a float holds exactly, for a score that is only compared"
 
 [[exception]]
+file = "crates/runtime/src/guide.rs"
+marker = "#[allow(clippy::cast_precision_loss)] // Some hundreds of texts."
+count = 1
+reason = "a count or a size far below what a float holds exactly, for a score that is only compared"
+
+[[exception]]
 file = "crates/runtime/src/instructions.rs"
 marker = "#[allow(clippy::too_many_arguments)]"
 count = 1

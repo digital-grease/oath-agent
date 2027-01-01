@@ -131,6 +131,9 @@ impl SupportedCapabilities {
             "memory.note",
             // Paging a session's own history in.
             "history.read",
+            // A session's own agent reading how oath is set up, and why
+            // something of its was refused.
+            "settings.read",
             // The eval agent's reading of every session's metadata, granted
             // only by the host.
             "history.mine",

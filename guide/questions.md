@@ -162,6 +162,16 @@ reload` shows what differs and, on your yes, has it go by that from the next tur
 on. `oath config show` says which file set each.
 [When a change takes effect](configuration.md#when-a-change-takes-effect)
 
+### Can I ask my agent about oath itself?
+
+Yes: "why can't you reach github.com", "what is my spending limit", "how do I
+add another model". It reads this guide, what is set on your machine and what
+set it, what was refused in your session and why, and what `oath doctor` finds.
+It cannot change a setting, and is told only that one is set where its value is
+private: a program's arguments, headers, an address on your own network. Leave
+`settings.read` out of `[grants] default` for an agent that should not know.
+[Configuration](configuration.md)
+
 ### Something is wrong. Where do I look?
 
 `oath doctor` checks this machine and what oath keeps, and says what to do about

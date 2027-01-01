@@ -221,6 +221,9 @@ pub struct RuntimeConfig {
     /// The person's and the system's `config.toml`, where the host reads them and may be told to
     /// again. `None` for a runtime given none.
     pub config_files: Option<crate::instructions::ConfigFiles>,
+    /// Every file of its person's configuration as it holds them, and what has become of each
+    /// since, for its agent to be told of. `None` for a runtime given none.
+    pub own_files: Option<crate::effective::Shared>,
     /// The person's and the system's `harness.toml`, the same way.
     pub harness_files: Option<crate::harness::HarnessDirectories>,
     /// Which of its settings a command's flags set, which no file changes while it runs.
@@ -473,6 +476,7 @@ impl RuntimeConfig {
         Self {
             held: crate::held::Held::default(),
             config_files: None,
+            own_files: None,
             harness_files: None,
             flagged: crate::held::Flagged::default(),
             workspace_root: workspace_root.into(),
@@ -1141,6 +1145,8 @@ pub fn tool_capabilities() -> Vec<&'static str> {
         // The agent's own working memory.
         "memory.note",
         "history.read",
+        // What oath is and how it is set up here, for what its person asks.
+        "settings.read",
         // Pages: what an agent serves itself, and sites each asked about.
         "browser.read",
         "browser.act",
@@ -1246,7 +1252,7 @@ mod tests {
     #[test]
     fn the_named_tool_set_parses_and_covers_every_tool() {
         let config = config().granting(tool_capabilities()).unwrap();
-        assert_eq!(config.held.now().granted.len(), 18);
+        assert_eq!(config.held.now().granted.len(), 19);
         // Every namespace the tools reach, and nothing else: no network and
         // no secrets. Agents, to delegate, join and cancel, and to message.
         for capability in &config.held.now().granted {
@@ -1259,6 +1265,7 @@ mod tests {
                     | oath_core::capability::CapabilityNamespace::Memory
                     | oath_core::capability::CapabilityNamespace::History
                     | oath_core::capability::CapabilityNamespace::Agents
+                    | oath_core::capability::CapabilityNamespace::Settings
             ));
         }
         // Of memory, only reading, proposing and its own notes: curating,

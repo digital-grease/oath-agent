@@ -749,6 +749,26 @@ fn text_of(path: &Path) -> Option<String> {
     Some(text)
 }
 
+/// A host's one [`Watch`], held by whatever looks again at the files and by what tells a
+/// session's agent what holds.
+#[derive(Debug, Clone)]
+pub struct Shared(std::sync::Arc<std::sync::Mutex<Watch>>);
+
+impl Shared {
+    /// `watch`, from now on shared.
+    #[must_use]
+    pub fn new(watch: Watch) -> Self {
+        Self(std::sync::Arc::new(std::sync::Mutex::new(watch)))
+    }
+
+    /// The watch, nobody else's while this is held.
+    pub fn lock(&self) -> std::sync::MutexGuard<'_, Watch> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
 impl Watch {
     /// Read what `sources` name, as [`inspect`] does, and remember it as
     /// the host's start read it.
@@ -979,6 +999,29 @@ impl Watch {
         }
         let digest = oath_store::artifact::content_digest(whole.as_bytes());
         (out, digest)
+    }
+
+    /// What the host's command line decides, whatever a file says: by key, with its value.
+    #[must_use]
+    pub fn flags(&self) -> &[(String, serde_json::Value)] {
+        &self.overrides.0
+    }
+
+    /// Each file of `kind` that is held: its path, whose it is and what it says, the person's
+    /// before the system's, since a deployment, a model or the routing that both have is the
+    /// person's.
+    pub fn held_files(&self, kind: FileKind) -> impl Iterator<Item = (&Path, ConfigLayer, &str)> {
+        let of = move |system: bool| {
+            (self.started.files.iter())
+                .filter(move |file| {
+                    file.kind == kind && (file.layer == ConfigLayer::System) == system
+                })
+                .filter_map(|file| {
+                    let text = self.held.get(&file.path)?;
+                    Some((file.path.as_path(), file.layer, text.as_str()))
+                })
+        };
+        of(false).chain(of(true))
     }
 
     /// Hold what the latest look read: the host has taken it up, and what changes from now on is
