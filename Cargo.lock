@@ -2263,7 +2263,7 @@ dependencies = [
 
 [[package]]
 name = "oath-acp"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2278,7 +2278,7 @@ dependencies = [
 
 [[package]]
 name = "oath-benchmarks"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "clap",
@@ -2300,7 +2300,7 @@ dependencies = [
 
 [[package]]
 name = "oath-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2328,7 +2328,7 @@ dependencies = [
 
 [[package]]
 name = "oath-cognition"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "blake3",
  "oath-core",
@@ -2340,7 +2340,7 @@ dependencies = [
 
 [[package]]
 name = "oath-contracts"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2353,7 +2353,7 @@ dependencies = [
 
 [[package]]
 name = "oath-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "schemars",
  "serde",
@@ -2367,7 +2367,7 @@ dependencies = [
 
 [[package]]
 name = "oath-daemon"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.22.1",
  "oath-core",
@@ -2387,7 +2387,7 @@ dependencies = [
 
 [[package]]
 name = "oath-execution"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2425,7 +2425,7 @@ dependencies = [
 
 [[package]]
 name = "oath-extensions"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "blake3",
@@ -2450,7 +2450,7 @@ dependencies = [
 
 [[package]]
 name = "oath-inference"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2486,7 +2486,7 @@ dependencies = [
 
 [[package]]
 name = "oath-protocol"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "oath-core",
  "rustix",
@@ -2500,7 +2500,7 @@ dependencies = [
 
 [[package]]
 name = "oath-runtime"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "blake3",
@@ -2528,7 +2528,7 @@ dependencies = [
 
 [[package]]
 name = "oath-store"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "blake3",
  "oath-core",
@@ -2545,7 +2545,7 @@ dependencies = [
 
 [[package]]
 name = "oath-telemetry"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "oath-core",
  "rustix",
@@ -2559,7 +2559,7 @@ dependencies = [
 
 [[package]]
 name = "oath-tui"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "crossterm",
  "futures-util",
