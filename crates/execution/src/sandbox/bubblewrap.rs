@@ -728,7 +728,7 @@ impl BubblewrapBackend {
                 // access says, from what the host judged, judged again here:
                 // canonical still, a directory, and none of the reserved
                 // directories.
-                MountSource::Toolchain => {
+                MountSource::Toolchain | MountSource::NamedFile => {
                     let host = toolchain_folder(mount, bindings)?;
                     push(&["--ro-bind".as_ref(), host.as_os_str(), target]);
                 }
@@ -737,6 +737,11 @@ impl BubblewrapBackend {
                 // alone.
                 MountSource::BuildCache => {
                     let host = build_cache(bindings)?;
+                    push(&["--bind".as_ref(), host.as_os_str(), target]);
+                }
+                // A server's own home, in the place of the private one, checked above.
+                MountSource::ServerHome => {
+                    let host = server_home(bindings)?;
                     push(&["--bind".as_ref(), host.as_os_str(), target]);
                 }
                 MountSource::PrivateTmpfs => push(&["--tmpfs".as_ref(), target]),
@@ -1027,6 +1032,32 @@ fn refuse_unenforced(spec: &SandboxSpec) -> Result<(), SandboxRefusal> {
             "the spec names one variable for two secret references",
         ));
     }
+    let Some(given) = &spec.given else {
+        return Ok(());
+    };
+    let mut names: Vec<&str> = given.variables.iter().map(String::as_str).collect();
+    names.sort_unstable();
+    names.dedup();
+    if names.len() != given.variables.len() || variables.iter().any(|v| names.contains(v)) {
+        return Err(SandboxRefusal::new(
+            SandboxDenialReason::BackendFailed,
+            "the spec gives a server one variable twice",
+        ));
+    }
+    if super::reaches_openly(spec) && spec.network == oath_core::sandbox::NetworkPolicy::Off {
+        return Err(SandboxRefusal::new(
+            SandboxDenialReason::BackendFailed,
+            "a server that may reach the network, in a sandbox with none",
+        ));
+    }
+    for name in names {
+        if let Err(why) = crate::given::check_name(name) {
+            return Err(SandboxRefusal::new(
+                SandboxDenialReason::BackendFailed,
+                format!("a server's variable {name:?} {why}"),
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -1041,7 +1072,7 @@ fn check_toolchain(spec: &SandboxSpec, bindings: &HostBindings) -> Result<(), Sa
     let folders: Vec<&oath_core::sandbox::SandboxMount> = spec
         .mounts
         .iter()
-        .filter(|m| m.source == MountSource::Toolchain)
+        .filter(|m| matches!(m.source, MountSource::Toolchain | MountSource::NamedFile))
         .collect();
     for folder in &folders {
         if folder.access != MountAccess::ReadOnly {
@@ -1112,6 +1143,19 @@ fn check_toolchain(spec: &SandboxSpec, bindings: &HostBindings) -> Result<(), Sa
         }
         _ => {
             return Err(failed("the spec binds the build cache twice".to_owned()));
+        }
+    }
+    // A home kept for one server is that server's alone, and there is one.
+    let homes = (spec.mounts.iter()).filter(|m| m.source == MountSource::ServerHome);
+    for (index, home) in homes.enumerate() {
+        let is_its = index == 0
+            && home.target == super::HOME_TARGET
+            && home.access == MountAccess::ReadWrite
+            && spec.given.is_some();
+        if !is_its {
+            return Err(failed(
+                "a home kept for a server is not that server's, at its place".to_owned(),
+            ));
         }
     }
     // Each mask within a folder lies over it: laid after it.
@@ -1221,9 +1265,9 @@ fn conversation_folder<'a>(
     Ok(host)
 }
 
-/// Where `mount`, a `TOOLCHAIN` mount, is on the host, judged again as at
+/// Where `mount`, a `TOOLCHAIN` or a `NAMED_FILE` mount, is on the host, judged again as at
 /// the host's start: what the host bound for its target, canonical still,
-/// a directory, and none of the reserved directories; otherwise refused.
+/// a directory or a file as it is said to be, and none of the reserved directories; otherwise refused.
 fn toolchain_folder<'a>(
     mount: &oath_core::sandbox::SandboxMount,
     bindings: &'a HostBindings,
@@ -1238,8 +1282,10 @@ fn toolchain_folder<'a>(
             mount.target
         )));
     };
+    let is_file = mount.source == MountSource::NamedFile;
     let holds = std::fs::canonicalize(host).is_ok_and(|now| now == *host)
-        && std::fs::symlink_metadata(host).is_ok_and(|m| m.is_dir());
+        && std::fs::symlink_metadata(host)
+            .is_ok_and(|m| if is_file { m.is_file() } else { m.is_dir() });
     if !holds {
         return Err(SandboxRefusal::new(
             SandboxDenialReason::BackendFailed,
@@ -1270,20 +1316,35 @@ fn toolchain_folder<'a>(
 /// Where the build cache is on the host: what the host bound, a directory
 /// that is no link and this user's own alone; otherwise refused.
 fn build_cache(bindings: &HostBindings) -> Result<&Path, SandboxRefusal> {
-    use std::os::unix::fs::MetadataExt as _;
     let Some(cache) = bindings.toolchain.as_ref().and_then(|t| t.cache.as_ref()) else {
         return Err(unenforced("a build cache, which this host binds none for"));
     };
-    let own = std::fs::symlink_metadata(&cache.host).is_ok_and(|m| {
+    own_directory(&cache.host, "the build cache")
+}
+
+/// Where a server's own home is on the host, judged as the build cache is.
+fn server_home(bindings: &HostBindings) -> Result<&Path, SandboxRefusal> {
+    let Some(home) = bindings.toolchain.as_ref().and_then(|t| t.home.as_ref()) else {
+        return Err(unenforced(
+            "a server's own home, which this host binds none for",
+        ));
+    };
+    own_directory(home, "a server's own home")
+}
+
+/// `host`, `what` it is, where it is a directory that is no link and this user's own alone.
+fn own_directory<'a>(host: &'a Path, what: &str) -> Result<&'a Path, SandboxRefusal> {
+    use std::os::unix::fs::MetadataExt as _;
+    let own = std::fs::symlink_metadata(host).is_ok_and(|m| {
         m.is_dir() && m.uid() == rustix::process::geteuid().as_raw() && m.mode() & 0o077 == 0
     });
     if !own {
         return Err(SandboxRefusal::new(
             SandboxDenialReason::BackendFailed,
-            "the build cache is not a directory of this user's alone".to_owned(),
+            format!("{what} is not a directory of this user's alone"),
         ));
     }
-    Ok(&cache.host)
+    Ok(host)
 }
 
 /// Where on the host the path a mask's `target` names is: in the workspace,
@@ -1371,7 +1432,11 @@ fn check_gateway(spec: &SandboxSpec, bindings: &HostBindings) -> Result<(), Sand
             destinations,
             local_network,
         } => {
-            if destinations.is_empty() && local_network.is_empty() && spec.browser.is_none() {
+            if destinations.is_empty()
+                && local_network.is_empty()
+                && spec.browser.is_none()
+                && !super::reaches_openly(spec)
+            {
                 return Err(failed("a sandbox's gateway names no destination"));
             }
             environment.extend(
@@ -1558,6 +1623,7 @@ fn check_reader(spec: &SandboxSpec, bindings: &HostBindings) -> Result<(), Sandb
     let reaches = spec.network != oath_core::sandbox::NetworkPolicy::Off
         || spec.shared_loopback
         || !spec.secrets.is_empty()
+        || spec.given.is_some()
         || bindings.tools.is_some()
         || bindings.egress.is_some();
     if !alone || writes || reaches {
@@ -1629,6 +1695,7 @@ fn check_browser(spec: &SandboxSpec, bindings: &HostBindings) -> Result<(), Sand
     if !filtered
         || shows
         || !spec.secrets.is_empty()
+        || spec.given.is_some()
         || bindings.tools.is_some()
         || spec.network == oath_core::sandbox::NetworkPolicy::Off
         || spec.shared_loopback != (pages == BrowserPages::Own)
@@ -1786,6 +1853,13 @@ impl BubblewrapBackend {
     /// so keeps the place the namespace's init gave it.
     #[must_use]
     pub fn wrapper_with(spec: &SandboxSpec, bindings: &HostBindings) -> Vec<OsString> {
+        let mut out = Self::steps(spec, bindings);
+        // What its person gave it is given last, so that none of it is what the steps before are run by.
+        out.extend(crate::given::step(spec.given.as_ref()));
+        out
+    }
+
+    fn steps(spec: &SandboxSpec, bindings: &HostBindings) -> Vec<OsString> {
         let mut out = Self::wrapper(spec);
         if spec.landlock == Some(oath_core::sandbox::LandlockRestriction::Applied)
             && let Some(step) = &bindings.landlock
@@ -2180,14 +2254,20 @@ impl BubblewrapBackend {
         prepared: &PreparedSandbox,
         secrets: &[(&str, &oath_core::secret::Secret)],
     ) -> std::io::Result<Option<super::secret_environment::SealedSecrets>> {
-        let named: Vec<&str> = prepared
-            .spec
-            .secrets
-            .iter()
-            .map(|r| r.variable.as_str())
+        let spec = &prepared.spec;
+        let given = spec.given.iter().flat_map(|given| {
+            let arguments = given.arguments.iter();
+            (given.variables.iter())
+                .map(|name| format!("{}{name}", crate::given::PREFIX))
+                .chain(arguments.map(|at| format!("{}{at}", crate::given::ARGUMENT)))
+        });
+        let named: Vec<String> = (spec.secrets.iter().map(|r| r.variable.clone()))
+            .chain(given)
             .collect();
-        let given: Vec<&str> = secrets.iter().map(|(variable, _)| *variable).collect();
-        if named != given {
+        if !named
+            .iter()
+            .eq(secrets.iter().map(|(variable, _)| *variable))
+        {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "the values given are not the secret references the sandbox's spec names",

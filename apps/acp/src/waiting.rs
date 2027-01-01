@@ -13,14 +13,14 @@ use std::path::{Path, PathBuf};
 use oath_core::ids::SessionId;
 use oath_core::text::{reveal, shell_word};
 use oath_protocol::command::{
-    ChangesetInspectParams, ChangesetPublishParams, ChangesetRejectParams,
+    ChangesetInspectParams, ChangesetPublishParams, ChangesetRejectParams, ExtensionEnableParams,
     InstructionsAcceptParams, IntegrationToolsAcceptParams, MemoryAnswerScopeParams,
-    OperationResolveParams, Request, SessionResumeParams, SettingAnswer, SettingAnswerParams,
-    WorkspaceTrustParams,
+    OfferedServerEntry, OperationResolveParams, Request, SessionResumeParams, SettingAnswer,
+    SettingAnswerParams, WorkspaceTrustParams,
 };
 use oath_protocol::dto::{
-    HeldBackTool, HeldTask, OperationResolution, ScopeAnswer, SessionSnapshot, SettingNeeds,
-    SettingProposalEntry, SettingProposalShown, TurnIntent,
+    EditorServerReach, HeldBackTool, HeldTask, OperationResolution, ScopeAnswer, SessionSnapshot,
+    SettingNeeds, SettingProposalEntry, SettingProposalShown, TurnIntent,
 };
 use oath_protocol::proposal_words::{Way, shown_lines};
 use serde_json::{Value, json};
@@ -45,6 +45,8 @@ pub(crate) struct Waits {
     pub(crate) how: String,
     /// What it is of, which its person is shown before they are asked.
     pub(crate) shows: Option<Shows>,
+    /// What they may tick beside their answer, each by its name in the form.
+    pub(crate) boxes: Vec<(&'static str, String)>,
 }
 
 /// What a person is shown before they are asked about it.
@@ -95,6 +97,22 @@ impl Choice {
         }
     }
 
+    /// It with what was ticked beside it in `content`, for a server that is let do what is.
+    fn ticked(mut self, content: &Value) -> Self {
+        if let Request::ExtensionEnable(params) = &mut self.act
+            && params.reach.is_some()
+        {
+            let is = |name: &str| content[name] == true;
+            params.reach = Some(EditorServerReach {
+                read: is("read"),
+                write: is("write"),
+                web: is("web"),
+                own_network: is("own_network"),
+            });
+        }
+        self
+    }
+
     pub(crate) fn act(&self) -> Request {
         self.act.clone()
     }
@@ -113,15 +131,22 @@ impl Waits {
             .map(|choice| json!({ "const": choice.value, "title": choice.label }))
             .collect();
         answers.push(json!({ "const": NOT_NOW, "title": "Not now" }));
+        let mut asked = serde_json::Map::new();
+        for (name, label) in &self.boxes {
+            let one = json!({ "type": "boolean", "title": label, "default": false });
+            asked.insert((*name).to_owned(), one);
+        }
+        asked.insert(
+            "answer".to_owned(),
+            json!({ "type": "string", "title": "Your answer", "oneOf": answers }),
+        );
         json!({
             "sessionId": session,
             "mode": "form",
             "message": format!("{}\n\n{}", self.title, self.words),
             "requestedSchema": {
                 "type": "object",
-                "properties": {
-                    "answer": { "type": "string", "title": "Your answer", "oneOf": answers }
-                },
+                "properties": asked,
                 "required": ["answer"]
             }
         })
@@ -138,7 +163,7 @@ impl Waits {
                 Some(NOT_NOW) => Said::NotNow,
                 Some(value) => (self.choices.iter().find(|choice| choice.value == value))
                     .map_or(Said::Nothing, |choice| {
-                        Said::Chose(Box::new(choice.clone()))
+                        Said::Chose(Box::new(choice.clone().ticked(&answer["content"])))
                     }),
                 None => Said::Nothing,
             },
@@ -217,6 +242,7 @@ pub(crate) fn of_snapshot(snapshot: &SessionSnapshot) -> Vec<Waits> {
                 oath_core::text::shell_word(&reveal(folder))
             )),
             shows: None,
+            boxes: Vec::new(),
         });
     }
     all.extend((snapshot.unaccepted_instructions.iter()).map(|changed| {
@@ -260,6 +286,7 @@ pub(crate) fn of_snapshot(snapshot: &SessionSnapshot) -> Vec<Waits> {
                 question.question_id
             )),
             shows: None,
+            boxes: Vec::new(),
         });
     }
     all.extend(snapshot.held_back_tools.iter().map(of_tool));
@@ -298,10 +325,286 @@ pub(crate) fn of_snapshot(snapshot: &SessionSnapshot) -> Vec<Waits> {
                 unknown.operation_id
             )),
             shows: None,
+            boxes: Vec::new(),
         });
     }
+    all.extend(snapshot.editor_servers.iter().filter_map(of_server));
     all.extend(change_sets(snapshot));
     all
+}
+
+/// `server`, one the person's editor passed that they have not let run: what it is run by, what it is
+/// given and what it asks to do beyond that, all by one form.
+pub(crate) fn of_server(server: &OfferedServerEntry) -> Option<Waits> {
+    let (Some(extension_id), false) = (server.extension_id, server.takes_part) else {
+        return None;
+    };
+    let is_local = server.url.is_none();
+    let reads = if server.names.is_empty() && server.secret.is_empty() {
+        "Let it read this project"
+    } else {
+        "Let it read this project, and what it is told of"
+    };
+    let boxes = [
+        ("read", reads),
+        ("write", "Let it change files in this project"),
+        ("web", "Let it reach any site of the web"),
+        ("own_network", "Let it reach machines of your own network"),
+    ];
+    Some(Waits {
+        key: format!("{SERVER}{}", server.digest.as_deref().unwrap_or_default()),
+        title: format!(
+            "Let your editor's MCP server `{}` run?",
+            reveal(&server.name)
+        ),
+        words: server_words(server).join("\n"),
+        choices: vec![Choice::new(
+            "run",
+            if is_local {
+                "Let it run"
+            } else {
+                "Let your agent use it"
+            },
+            Request::ExtensionEnable(ExtensionEnableParams {
+                extension_id,
+                digest: server.digest.clone(),
+                visibility: None,
+                reach: is_local.then(EditorServerReach::default),
+            }),
+            "It takes part from your agent's next turn.",
+        )],
+        how: format!(
+            "Here: `/servers enable {}`{}.",
+            server.called,
+            if is_local {
+                ", and after it `with read, write, web, network` for what it may do of those"
+            } else {
+                ""
+            }
+        ),
+        shows: None,
+        boxes: if is_local {
+            (boxes.into_iter())
+                .map(|(name, label)| (name, label.to_owned()))
+                .collect()
+        } else {
+            Vec::new()
+        },
+    })
+}
+
+/// What a person is told of `server` before they let it run, a line each.
+pub(crate) fn server_words(server: &OfferedServerEntry) -> Vec<String> {
+    let several = |all: &[String]| -> String {
+        listed(
+            &all.iter()
+                .map(|one| reveal(one).into_owned())
+                .collect::<Vec<_>>(),
+        )
+    };
+    if let Some(url) = &server.url {
+        return vec![format!(
+            "It is at {}. What your agent asks of it goes there, with the headers your editor gave \
+             it.",
+            reveal(url)
+        )];
+    }
+    let mut out = vec![
+        "It runs in a sandbox of its own, and has nothing of yours but what is said here."
+            .to_owned(),
+    ];
+    let command: Vec<String> = (server.command.iter())
+        .map(|word| shell_word(&reveal(word)))
+        .collect();
+    out.push(format!("It runs: {}", command.join(" ")));
+    // Whichever that name finds: two of a name may be on this computer.
+    if let Some(program) = (server.program.as_deref())
+        .filter(|program| server.command.first().map(String::as_str) != Some(*program))
+    {
+        out.push(format!("That is {}.", shell_word(&reveal(program))));
+    }
+    if !server.runs_of_folder.is_empty() {
+        out.push(format!(
+            "It runs {} of this project, which whatever works here may change: as now, and you are \
+             asked again when that changes, but not when what it loads does.",
+            several(&server.runs_of_folder)
+        ));
+    }
+    if !server.loads_from_folder.is_empty() {
+        let all = server.loads_from_folder.iter().any(|from| from == "all");
+        out.push(format!(
+            "It loads code from {} of this project, whatever is there whenever it starts.",
+            if all {
+                "the whole".to_owned()
+            } else {
+                several(&server.loads_from_folder)
+            }
+        ));
+    }
+    if let Some(by) = &server.by_the_folder {
+        out.push(format!(
+            "`{}` runs what this project says, whenever it starts.",
+            reveal(by)
+        ));
+    }
+    if !server.sees.is_empty() {
+        out.push(format!(
+            "It is run from {}, which it sees and cannot change.",
+            several(&server.sees)
+        ));
+    }
+    if !server.toolchains.is_empty() {
+        out.push(format!(
+            "It sees {} too, which your settings show every command.",
+            several(&server.toolchains)
+        ));
+    }
+    if !server.variables.is_empty() {
+        let given: Vec<String> = (server.variables.iter())
+            .map(|variable| {
+                let name = reveal(&variable.name);
+                if variable.chooses_code {
+                    format!("{name}, which says what code it loads")
+                } else {
+                    name.into_owned()
+                }
+            })
+            .collect();
+        out.push(format!("Your editor gives it {}.", listed(&given)));
+    }
+    for not in &server.left_out {
+        out.push(format!(
+            "It is not given {}, which {}.",
+            reveal(&not.what),
+            reveal(&not.why)
+        ));
+    }
+    let (secret, plain): (Vec<String>, Vec<String>) =
+        (server.names.iter().cloned()).partition(|name| server.secret.contains(name));
+    if !plain.is_empty() {
+        out.push(format!(
+            "It is told of {}, which it sees if you let it read.",
+            several(&plain)
+        ));
+    }
+    let of_project = server
+        .secret
+        .iter()
+        .filter(|name| !server.names.contains(name));
+    let secret: Vec<String> = secret.into_iter().chain(of_project.cloned()).collect();
+    if !secret.is_empty() {
+        out.push(format!(
+            "It is told of {}, which looks like a secret: it sees that too if you let it read.",
+            several(&secret)
+        ));
+    }
+    for not in &server.hidden {
+        out.push(format!(
+            "It is told of {}, which it is never shown: it {}.",
+            reveal(&not.what),
+            reveal(&not.why)
+        ));
+    }
+    out
+}
+
+/// What a person says of their editor's servers with `/servers`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum OfServers {
+    /// Each of them.
+    List,
+    /// This one may run, and do that.
+    Enable(String, EditorServerReach),
+    /// This one may not.
+    Disable(String),
+}
+
+/// `rest`, what follows `/servers`, as what it asks.
+pub(crate) fn of_servers(rest: &str) -> Result<OfServers, String> {
+    let how = "`/servers` lists your editor's MCP servers; `/servers enable <name> [with read, write, web, \
+               network]` lets one run, and `/servers disable <name>` does not";
+    let words: Vec<&str> = rest
+        .split([' ', ',', '\n', '\t'])
+        .filter(|w| !w.is_empty())
+        .collect();
+    match words.as_slice() {
+        [] => Ok(OfServers::List),
+        ["disable", name] => Ok(OfServers::Disable((*name).to_owned())),
+        ["enable", name] => Ok(OfServers::Enable(
+            (*name).to_owned(),
+            EditorServerReach::default(),
+        )),
+        ["enable", name, "with", may @ ..] if !may.is_empty() => {
+            let mut reach = EditorServerReach::default();
+            for one in may {
+                match *one {
+                    "and" => {}
+                    "read" => reach.read = true,
+                    "write" => reach.write = true,
+                    "web" => reach.web = true,
+                    "network" => reach.own_network = true,
+                    _ => return Err(how.to_owned()),
+                }
+            }
+            Ok(OfServers::Enable((*name).to_owned(), reach))
+        }
+        _ => Err(how.to_owned()),
+    }
+}
+
+/// `servers`, a paragraph each, for `/servers`.
+pub(crate) fn servers(servers: &[OfferedServerEntry]) -> String {
+    if servers.is_empty() {
+        return "Your editor passes this session no MCP server.".to_owned();
+    }
+    let one = |server: &OfferedServerEntry| -> String {
+        let name = reveal(&server.name);
+        if let Some(why) = &server.refused {
+            return format!("{name}: not taken. {}", reveal(why));
+        }
+        let state = match (server.takes_part, server.reach) {
+            (false, _) => format!("waits for you: `/servers enable {}`", server.called),
+            (true, reach) => {
+                let may = may_do(reach.unwrap_or_default());
+                let stops = format!("`/servers disable {}` stops it", server.called);
+                match &server.failed {
+                    Some(why) if !server.runs => format!(
+                        "did not start: {}. It is tried again in a while, or at once after \
+                         `/servers enable {}`; {stops}",
+                        reveal(why.trim_end_matches('.')),
+                        server.called
+                    ),
+                    _ if server.runs => format!("runs{may}; {stops}"),
+                    // A remote one has nothing that runs here.
+                    _ if server.url.is_some() => format!("takes part; {stops}"),
+                    _ => format!("starts when your agent next looks for a tool{may}; {stops}"),
+                }
+            }
+        };
+        let words = server_words(server).join("\n  ");
+        format!("{name} ({}): {state}\n  {words}", server.called)
+    };
+    let all: Vec<String> = servers.iter().map(one).collect();
+    all.join("\n\n")
+}
+
+/// What `reach` lets a server do, to follow a word of it; nothing for one let do no more.
+fn may_do(reach: EditorServerReach) -> String {
+    let may: Vec<String> = [
+        (reach.read || reach.write, "read this project"),
+        (reach.write, "change files in it"),
+        (reach.web, "reach the web"),
+        (reach.own_network, "reach your own network"),
+    ]
+    .into_iter()
+    .filter(|(is, _)| *is)
+    .map(|(_, what)| what.to_owned())
+    .collect();
+    if may.is_empty() {
+        String::new()
+    } else {
+        format!(", and may {}", listed(&may))
+    }
 }
 
 /// The task `session` holds for its person, `held`.
@@ -330,6 +633,7 @@ pub(crate) fn of_held(session: SessionId, held: &HeldTask) -> Waits {
             oath_core::ids::short_form(&session)
         )),
         shows: None,
+        boxes: Vec::new(),
     }
 }
 
@@ -359,6 +663,7 @@ pub(crate) fn of_tool(held: &HeldBackTool) -> Waits {
             shell_word(&server)
         ),
         shows: Some(Shows::Tool(held.clone())),
+        boxes: Vec::new(),
     }
 }
 
@@ -386,6 +691,7 @@ pub(crate) fn of_instructions(ask: &InstructionAsk) -> Waits {
             shell_word(&folder)
         ),
         shows: Some(Shows::File(ask.clone())),
+        boxes: Vec::new(),
     }
 }
 
@@ -427,11 +733,15 @@ pub(crate) fn of_proposal(one: &SettingProposalEntry, shown: &SettingProposalSho
         },
         how: format!("`{}` shows it.", Way::Editor.typed("show", Some(number))),
         shows: None,
+        boxes: Vec::new(),
     }
 }
 
 /// What a change set's key begins with, which is asked about only while no turn works.
 pub(crate) const CHANGES: &str = "changes:";
+
+/// What the key of a server of their editor's begins with.
+pub(crate) const SERVER: &str = "server:";
 
 /// What the key of a change of their settings begins with.
 pub(crate) const PROPOSAL: &str = "proposal:";
@@ -491,6 +801,7 @@ fn change_sets(snapshot: &SessionSnapshot) -> Vec<Waits> {
                     session_id: session,
                     changeset_id: changes.changeset_id,
                 })),
+                boxes: Vec::new(),
             }
         })
         .collect()
@@ -761,6 +1072,125 @@ mod tests {
             of_snapshot(&at_work).is_empty(),
             "its agent's to publish meanwhile"
         );
+    }
+
+    fn server() -> OfferedServerEntry {
+        OfferedServerEntry {
+            name: "GitHub (work)".to_owned(),
+            called: "github-work".to_owned(),
+            extension_id: Some(ExtensionId::generate()),
+            digest: Some("blake3:one".to_owned()),
+            command: vec!["npx".to_owned(), "-y".to_owned(), "a server".to_owned()],
+            program: Some("/home/me/.local/bin/npx".to_owned()),
+            sees: vec!["/home/me/.local/bin".to_owned()],
+            toolchains: vec!["~/.cargo".to_owned()],
+            runs_of_folder: vec!["tools/mcp.js".to_owned()],
+            by_the_folder: Some("npm".to_owned()),
+            loads_from_folder: vec!["src".to_owned()],
+            names: vec!["/home/me/notes".to_owned(), "/home/me/key.pem".to_owned()],
+            secret: vec!["/home/me/key.pem".to_owned(), ".env".to_owned()],
+            variables: vec![
+                oath_protocol::command::GivenVariable {
+                    name: "GITHUB_TOKEN".to_owned(),
+                    chooses_code: false,
+                },
+                oath_protocol::command::GivenVariable {
+                    name: "NODE_OPTIONS".to_owned(),
+                    chooses_code: true,
+                },
+            ],
+            left_out: vec![oath_protocol::command::NotGiven {
+                what: "PATH".to_owned(),
+                why: "is the sandbox's own to set".to_owned(),
+            }],
+            ..OfferedServerEntry::default()
+        }
+    }
+
+    // A server is let run by one form, which says what it runs, what it is run from and what it is
+    // given; it may do what is ticked and nothing else, and one that is not answered for does nothing.
+    #[test]
+    fn a_server_is_let_do_what_is_ticked_and_nothing_else() {
+        let waits = of_server(&server()).unwrap();
+        for said in [
+            "npx -y 'a server'",
+            "/home/me/.local/bin",
+            "That is /home/me/.local/bin/npx.",
+            "It sees ~/.cargo too, which your settings show every command.",
+            "It runs tools/mcp.js of this project, which whatever works here may change",
+            "`npm` runs what this project says, whenever it starts.",
+            "It loads code from src of this project, whatever is there whenever it starts.",
+            "/home/me/key.pem and .env, which looks like a secret: it sees that too if you let it read",
+            "GITHUB_TOKEN and NODE_OPTIONS, which says what code it loads",
+            "not given PATH, which is the sandbox's own to set",
+            "/home/me/notes, which it sees if you let it read",
+        ] {
+            assert!(waits.words.contains(said), "{said}\nin {}", waits.words);
+        }
+        let form = waits.form("s");
+        let asked = &form["requestedSchema"]["properties"];
+        for ticked in ["read", "write", "web", "own_network"] {
+            assert_eq!(asked[ticked]["type"], "boolean");
+            assert_eq!(asked[ticked]["default"], false);
+        }
+        let reach = |content: Value| {
+            let answer = json!({ "action": "accept", "content": content });
+            let Said::Chose(choice) = waits.said(Some(&answer)) else {
+                return None;
+            };
+            let Request::ExtensionEnable(params) = choice.act() else {
+                panic!("it is let run")
+            };
+            params.reach
+        };
+        let nothing = EditorServerReach::default();
+        assert_eq!(reach(json!({ "answer": "run" })), Some(nothing));
+        assert_eq!(
+            reach(json!({ "answer": "run", "web": true, "write": "true", "read": 1 })),
+            Some(EditorServerReach {
+                web: true,
+                ..nothing
+            })
+        );
+        assert_eq!(reach(json!({ "web": true })), None);
+        assert!(
+            of_server(&OfferedServerEntry {
+                takes_part: true,
+                ..server()
+            })
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn what_a_server_may_do_is_typed_where_no_form_is_shown() {
+        let reach = |web, read| EditorServerReach {
+            web,
+            read,
+            ..EditorServerReach::default()
+        };
+        for (typed, asks) in [
+            ("", OfServers::List),
+            (
+                " enable github",
+                OfServers::Enable("github".to_owned(), reach(false, false)),
+            ),
+            (
+                " enable github with web, read",
+                OfServers::Enable("github".to_owned(), reach(true, true)),
+            ),
+            (" disable github", OfServers::Disable("github".to_owned())),
+        ] {
+            assert_eq!(of_servers(typed), Ok(asks), "{typed}");
+        }
+        for none in [
+            " enable",
+            " enable github web",
+            " enable github with",
+            " enable x with sudo",
+        ] {
+            assert!(of_servers(none).is_err(), "{none}");
+        }
     }
 
     // What was put off is, for its folder alone, whichever editor put it off, and what became another

@@ -141,6 +141,14 @@ pub enum MountSource {
     /// at `/home/agent/.cache/oath-build`; a spec naming one the host binds
     /// none for is refused.
     BuildCache,
+    /// A file the command of a server a person's editor passed names, always read-only, at its own place,
+    /// where its person lets it read: whatever it holds, since they named it. Symbolic, as a toolchain's
+    /// folder is.
+    NamedFile,
+    /// The home of a server a person's editor passed, writable, in place of the private one every other
+    /// process has: a folder of its own, kept between its runs and shown to nothing else. Symbolic: where
+    /// the folder is on the host is not recorded.
+    ServerHome,
     /// A host system path, such as `/usr`. The only source with a host path.
     HostSystem,
     /// A private, empty, writable filesystem that ends with the sandbox.
@@ -358,6 +366,28 @@ pub struct SecretReference {
     pub form: SecretForm,
 }
 
+/// Whether `value` is what an absent one reads as, which a record leaves out.
+fn is_default<T: Default + PartialEq>(value: &T) -> bool {
+    *value == T::default()
+}
+
+/// What a person gave a server of their editor's, as its sandbox's spec records it: the variables by
+/// name, and what they let it reach. What a variable holds is recorded nowhere.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct GivenToServer {
+    /// Its variables, by name, in the order given.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub variables: Vec<String>,
+    /// Which of its arguments are given it apart, each by its place among them: one that holds a
+    /// credential, which its command is recorded without.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub arguments: Vec<u32>,
+    /// What it may reach, through its own way out.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub network: crate::egress::OpenNetwork,
+}
+
 /// What a sandbox was asked to enforce.
 ///
 /// Derived from grants and workspace by the supervisor, never from anything
@@ -399,6 +429,13 @@ pub struct SandboxSpec {
     /// empty, so such a spec reads back with its own digest.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub secrets: Vec<SecretReference>,
+    /// What its person gave it, where its process is a server their editor passed. Its variables are
+    /// not repeated in [`Self::environment`].
+    ///
+    /// Absent from every other spec, and left out of the serialization then, so
+    /// such a spec reads back with its own digest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub given: Option<GivenToServer>,
     /// Whether the sandbox's processes are refused a connection to a named
     /// socket that appears in the folder after launch, or the kernel cannot
     /// refuse one.
@@ -652,6 +689,7 @@ mod tests {
 
     fn spec() -> SandboxSpec {
         SandboxSpec {
+            given: None,
             shared_loopback: false,
             mounts: vec![SandboxMount {
                 target: "/workspace".into(),

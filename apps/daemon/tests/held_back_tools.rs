@@ -178,6 +178,7 @@ async fn a_snapshot_names_a_selected_tool_its_server_changed_since_it_was_accept
                         extension_id: tracker.id,
                         identity: tracker.identity.clone(),
                         enabled_by: oath_core::principal::LOCAL_USER,
+                        reach: None,
                     }),
                 )
                 .build(),

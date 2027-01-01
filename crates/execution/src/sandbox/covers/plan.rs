@@ -28,6 +28,7 @@ const fn shows_a_folder(source: MountSource) -> bool {
         source,
         MountSource::Workspace
             | MountSource::Toolchain
+            | MountSource::NamedFile
             | MountSource::ExtensionPackage
             | MountSource::ExtensionEnvironment
             | MountSource::KernelEnvironment
@@ -113,7 +114,9 @@ pub(in crate::sandbox) fn host_of<'a>(
 ) -> Option<&'a Path> {
     match mount.source {
         MountSource::Workspace => Some(workspace),
-        MountSource::Toolchain => toolchain?.folders.get(&mount.target).map(PathBuf::as_path),
+        MountSource::Toolchain | MountSource::NamedFile => {
+            toolchain?.folders.get(&mount.target).map(PathBuf::as_path)
+        }
         _ => extensions.get(&mount.target).map(PathBuf::as_path),
     }
 }

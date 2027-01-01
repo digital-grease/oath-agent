@@ -404,6 +404,7 @@ fn a_persons_enable_and_disable_are_recorded() {
             extension_id: project.id,
             identity: project.identity.clone(),
             enabled_by: b.principal_id,
+            reach: None,
         }),
         vec![StateMutation::RecordExtension(Box::new(project.clone()))],
     )
@@ -1234,6 +1235,7 @@ fn an_enabled_remote_agent_keeps_the_digest_a_person_enabled() {
                 extension_id: record.id,
                 identity: record.identity.clone(),
                 enabled_by: oath_core::principal::LOCAL_USER,
+                reach: None,
             }),
             vec![StateMutation::RecordExtension(Box::new(record.clone()))],
         )

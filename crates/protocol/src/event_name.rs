@@ -720,6 +720,7 @@ pub const WITHHELD: &[&str] = &[
     // A remote agent's card, as an MCP server's catalog: a client reads it
     // through `extension.list`.
     "integration.card.recorded",
+    "extension.editor_server.forgotten",
     "credential.binding.recorded",
     "credential.binding.revoked",
     // Routing records, withheld as `inference.route.selected` is: a deployment,

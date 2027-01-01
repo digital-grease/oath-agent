@@ -282,6 +282,8 @@ struct Local {
     /// The workspace view it was started with, fixed for its life: a sandbox
     /// is not changed in place.
     access: WorkspaceAccess,
+    /// What its person let it do, for a server of their editor's.
+    let_do: Option<oath_core::extension::EditorServerReach>,
     /// The `IntegrationSession` grants that view was derived from.
     grants: Vec<GrantId>,
     /// What its configuration declared, as it was started under it: its
@@ -317,11 +319,16 @@ struct LocalPaths {
     through_workspace: Vec<(String, PathBuf)>,
 }
 
+/// A local server's process that has started and not yet answered, and what stops it.
+type Starting = (oath_core::ids::ProcessId, Arc<ChannelControl>);
+
 /// A session's connection to one integration.
 #[derive(Debug)]
 struct Entry {
     client: Arc<Connection>,
     local: Option<Local>,
+    /// When it was last asked for, by which the longest unused makes room.
+    used: std::time::Instant,
     /// How many times its integration had been stopped when its connection
     /// began ([`McpGateway::stop_integration`]): one made before a stop
     /// is never used after it.
@@ -378,6 +385,44 @@ impl Drop for Seat {
     }
 }
 
+/// A local server a person's editor passed, as this process holds it for its session.
+pub(crate) struct EditorLocal {
+    /// What it is, as its person is asked about it: none other is started by what is held here.
+    pub(crate) digest: oath_core::artifact::ContentDigest,
+    /// The files of the session's folder it runs, as they were then.
+    pub(crate) files: Vec<oath_core::extension::ProgramFile>,
+    /// The folder that is its home, its own and kept between its runs.
+    pub(crate) home: Option<PathBuf>,
+    /// Its variables, each with what it holds, kept here and nowhere else.
+    pub(crate) variables: Vec<(String, Secret)>,
+    /// Its arguments that hold a credential, kept the same way: its command is without them.
+    pub(crate) arguments: Vec<oath_execution::given::GivenArgument>,
+    /// Where it is run from.
+    pub(crate) run: crate::editor_servers::RunFrom,
+    /// The folder its session works in.
+    pub(crate) folder: PathBuf,
+}
+
+/// How a server a person's editor passed last came to start, as its person is told of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Start {
+    /// It ran.
+    Ran,
+    /// It did not, and why, in words for its person.
+    Failed(String),
+}
+
+/// How long a server of their editor's has to start before it ever ran here. **Provisional**: it may be
+/// fetching what it runs, which takes as long as its person's line does.
+const FIRST_START: Duration = Duration::from_secs(90);
+
+/// How long one that did not start is left before a listing starts it again: each would hold a turn for as
+/// long as it takes. **Provisional**.
+const TRIED_AGAIN: Duration = Duration::from_secs(300);
+
+/// How much of the end of what one said as it failed its person is shown.
+const LAST_WORDS: usize = 600;
+
 /// The gateway.
 pub struct McpGateway {
     db: Arc<Database>,
@@ -397,6 +442,12 @@ pub struct McpGateway {
     /// An editor's servers' headers, by session and server, held in this
     /// process alone and never stored.
     held: HeldHeaders,
+    /// An editor's local servers, held the same way.
+    locals: std::sync::Mutex<HashMap<(SessionId, ExtensionId), Arc<EditorLocal>>>,
+    /// Each server's process that is starting, for a stop to end: its slot is held until it has.
+    starting: std::sync::Mutex<HashMap<(SessionId, ExtensionId), Starting>>,
+    /// How each of those last started, and when.
+    starts: std::sync::Mutex<HashMap<(SessionId, ExtensionId), (Start, std::time::Instant)>>,
     /// The person's MCP sessions, for an integration whose binding is
     /// `OAUTH`: the host's, found when first needed, unless the runtime was
     /// given its own.
@@ -536,6 +587,9 @@ impl McpGateway {
             stops: std::sync::Mutex::default(),
             seats: Arc::default(),
             held: Arc::default(),
+            locals: std::sync::Mutex::default(),
+            starting: std::sync::Mutex::default(),
+            starts: std::sync::Mutex::default(),
             sessions: crate::mcp_sign_in::slot(None),
         }
     }
@@ -566,6 +620,120 @@ impl McpGateway {
         } else {
             held.insert((session_id, extension_id), headers);
         }
+    }
+
+    /// Hold `local` as `session_id`'s editor server `extension_id`, in place of what was held, for as
+    /// long as its editor offers it. One that is another than was held is started anew.
+    pub(crate) fn hold_local(
+        &self,
+        session_id: SessionId,
+        extension_id: ExtensionId,
+        local: Option<EditorLocal>,
+    ) {
+        let mut held = self
+            .locals
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let before = match local {
+            Some(local) => held.insert((session_id, extension_id), Arc::new(local)),
+            None => held.remove(&(session_id, extension_id)),
+        };
+        let now = held
+            .get(&(session_id, extension_id))
+            .map(|now| now.digest.clone());
+        drop(held);
+        // How another started says nothing of this one.
+        if before.is_some_and(|before| Some(&before.digest) != now.as_ref()) {
+            self.forget_start(session_id, extension_id);
+        }
+    }
+
+    /// Forget how `extension_id` last started in `session_id`, so that it is tried again when it is next
+    /// asked for.
+    pub(crate) fn forget_start(&self, session_id: SessionId, extension_id: ExtensionId) {
+        self.starts().remove(&(session_id, extension_id));
+    }
+
+    fn starting(&self) -> std::sync::MutexGuard<'_, HashMap<(SessionId, ExtensionId), Starting>> {
+        (self.starting.lock()).unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn starts(
+        &self,
+    ) -> std::sync::MutexGuard<'_, HashMap<(SessionId, ExtensionId), (Start, std::time::Instant)>>
+    {
+        (self.starts.lock()).unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// How the editor's server `extension_id` of `session_id` last started, if it was to since it was last
+    /// offered.
+    pub(crate) fn last_start(
+        &self,
+        session_id: SessionId,
+        extension_id: ExtensionId,
+    ) -> Option<Start> {
+        let starts = self.starts();
+        starts
+            .get(&(session_id, extension_id))
+            .map(|(start, _)| start.clone())
+    }
+
+    /// What `session_id` holds of the editor's local server `extension`, and what its person lets it do.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CapabilityError`] for one this process holds nothing of, whose editor has to offer it
+    /// again, and one no person enabled as it is.
+    fn editor_local(
+        &self,
+        session_id: SessionId,
+        extension: &Extension,
+    ) -> Result<(Arc<EditorLocal>, oath_core::extension::EditorServerReach), CapabilityError> {
+        let held = self
+            .locals
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&(session_id, extension.id))
+            .cloned();
+        let local = held.ok_or_else(|| {
+            unsupported(
+                "the person's editor gave this server for the session, and this host was started \
+                 again since: it runs once the session is opened in the editor again",
+            )
+        })?;
+        if local.digest != extension.identity.digest {
+            return Err(unsupported(
+                "the person's editor passes another server in this one's place now",
+            ));
+        }
+        let folder = local.folder.to_string_lossy();
+        let enabled = oath_store::repository::editor_server::enabled(
+            &self.db.reader()?,
+            &folder,
+            &extension.identity.digest,
+        )?
+        .ok_or_else(|| unsupported("no person enabled this server as it is now"))?;
+        Ok((local, enabled.reach))
+    }
+
+    /// Where the programs of an editor's servers are looked for, what nothing is shown of, and what is a
+    /// secret to a session that works in `workspace_id`; none where this host starts no local server.
+    pub(crate) fn places(
+        &self,
+        workspace_id: oath_core::ids::WorkspaceId,
+    ) -> Option<(
+        Arc<oath_execution::sandbox::toolchain::Toolchain>,
+        oath_execution::reserved::ReservedDirectories,
+        Arc<oath_execution::secret_paths::SecretRules>,
+    )> {
+        let launcher = self
+            .launcher
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let launcher = launcher.as_ref()?;
+        let (toolchain, reserved) = launcher.supervisor.places();
+        let rules = launcher.roots.classified(workspace_id).secrets().rules();
+        Some((toolchain, reserved, rules))
     }
 
     /// Start local servers through `launcher` from now on: the host's
@@ -617,6 +785,29 @@ impl McpGateway {
         config: &IntegrationConfig,
         launching: Launching<'_>,
     ) -> Result<Arc<Connection>, CapabilityError> {
+        // What an editor's server sees of the folder is what its person said as they enabled it.
+        let mut as_enabled = None;
+        let mut let_do = None;
+        if extension.source == ExtensionSource::Editor
+            && config.transport == IntegrationTransport::Stdio
+        {
+            let (_, reach) = self.editor_local(context.session_id, extension)?;
+            as_enabled = Some(IntegrationConfig {
+                workspace: reach.workspace(),
+                ..config.clone()
+            });
+            let_do = Some(reach);
+            if matches!(launching, Launching::Listing)
+                && let Some((Start::Failed(why), at)) =
+                    self.starts().get(&(context.session_id, extension.id))
+                && at.elapsed() < TRIED_AGAIN
+            {
+                return Err(CapabilityError::ProcessFailed {
+                    detail: format!("the server `{name}` did not start a moment ago: {why}"),
+                });
+            }
+        }
+        let config = as_enabled.as_ref().unwrap_or(config);
         // A local server that mounts the session's workspace sees the
         // person's folder, never a child's view, so no child reaches it,
         // whatever was handed.
@@ -642,12 +833,14 @@ impl McpGateway {
             }
             return Err(disabled_meanwhile(name));
         }
-        if let Some(entry) = held.as_ref() {
+        if let Some(entry) = held.as_mut() {
+            entry.used = std::time::Instant::now();
             let current = match &entry.local {
                 None => true,
                 Some(local) => {
                     local.control.ending().is_none()
-                        && self.still_fits(context, extension.id, config, local)?
+                        && local.let_do == let_do
+                        && self.still_fits(context, extension, config, local)?
                         && self.declared_fits(config, local, launching)
                 }
             } && entry.generation == since;
@@ -686,14 +879,45 @@ impl McpGateway {
                 Entry {
                     client: Arc::new(client),
                     local: None,
+                    used: std::time::Instant::now(),
                     generation: since,
                 }
             }
             // Boxed: a launch's future is large, and every call's future
             // that may start one would otherwise carry it inline.
             IntegrationTransport::Stdio => {
-                Box::pin(self.start_local(context, extension, name, config, launching, since))
-                    .await?
+                let began = std::time::Instant::now();
+                let started =
+                    Box::pin(self.start_local(context, extension, name, config, launching, since))
+                        .await;
+                if extension.source == ExtensionSource::Editor {
+                    let key = (context.session_id, extension.id);
+                    let mut starts = self.starts();
+                    match &started {
+                        Ok(_) => {
+                            starts.insert(key, (Start::Ran, std::time::Instant::now()));
+                        }
+                        // With the last it said, where it said anything.
+                        Err(_) if starts.get(&key).is_some_and(|(_, at)| *at >= began) => {}
+                        // Nothing of it was started: its place is another's for now, or its person
+                        // stopped it.
+                        Err(CapabilityError::InvalidArguments { .. }) => {}
+                        Err(_) if self.generation(extension.id) != since => {
+                            starts.remove(&key);
+                        }
+                        Err(error) => {
+                            let why = Start::Failed(error.to_string());
+                            starts.insert(key, (why, std::time::Instant::now()));
+                        }
+                    }
+                }
+                // A stop ends one that is starting, which then did not fail by itself.
+                match started {
+                    Err(_) if self.generation(extension.id) != since => {
+                        return Err(disabled_meanwhile(name));
+                    }
+                    started => started?,
+                }
             }
         };
         // Disabled while it was being made, which can take seconds: never
@@ -741,7 +965,7 @@ impl McpGateway {
                 &self.writer,
                 self.clock.as_ref(),
                 session_id,
-                local,
+                local.process_id,
                 "its integration was disabled while its server was starting or in use",
             );
         }
@@ -790,18 +1014,27 @@ impl McpGateway {
             }
             _ => (oath_execution::supervisor::Elevated::none(), false),
         };
+        // An editor's own server is given what its person gave it, from its first start.
+        let editor = (extension.source == ExtensionSource::Editor)
+            .then(|| self.editor_local(context.session_id, extension))
+            .transpose()?;
         let seat = match Seat::take(&self.seats, context.session_id) {
             Some(seat) => seat,
             None => {
                 self.forget_ended(context.session_id);
-                Seat::take(&self.seats, context.session_id).ok_or_else(|| {
+                if let Some(seat) = Seat::take(&self.seats, context.session_id) {
+                    seat
+                } else {
+                    self.make_room(context.session_id).await;
+                    Seat::take(&self.seats, context.session_id).ok_or_else(|| {
                     CapabilityError::InvalidArguments {
                         detail: format!(
                             "the session already runs {MAX_LOCAL_SERVERS_PER_SESSION} local MCP \
-                             servers; another starts once one stops"
+                             servers, all of them in use; another starts once one is not"
                         ),
                     }
                 })?
+                }
             }
         };
         let LocalPaths {
@@ -810,8 +1043,29 @@ impl McpGateway {
             kept,
             within_directory,
             through_workspace,
-        } = self.local_paths(extension, config)?;
-        let plan = self.plan(context, extension.id, config)?;
+        } = match &editor {
+            Some((local, _)) => {
+                let (toolchain, _) = launcher.supervisor.places();
+                let (program, _) = local.run.inside(&local.folder, &toolchain);
+                let kept = self.as_it_was(local, extension)?;
+                // Shown where the folder is, whether or not the rest of it is.
+                let through_workspace = (kept.files())
+                    .map(|(path, copy)| {
+                        let at = format!("{}/{path}", oath_execution::sandbox::WORKSPACE_TARGET);
+                        (at, copy.to_path_buf())
+                    })
+                    .collect();
+                LocalPaths {
+                    program,
+                    directory: None,
+                    kept,
+                    within_directory: Vec::new(),
+                    through_workspace,
+                }
+            }
+            None => self.local_paths(extension, config)?,
+        };
+        let plan = self.plan(context, extension, config)?;
         let grants = self.mint(context, extension.id, &plan)?;
         // The server's process belongs to the session's root agent and task,
         // and to no operation: it outlives the call that needed it. Started
@@ -850,7 +1104,7 @@ impl McpGateway {
                 .into_iter()
                 .map(|(target, copy)| ExtensionMount::package(target, copy)),
         );
-        if plan.access != WorkspaceAccess::Hidden {
+        if plan.access != WorkspaceAccess::Hidden || editor.is_some() {
             extensions.extend(
                 through_workspace
                     .into_iter()
@@ -862,6 +1116,64 @@ impl McpGateway {
                 detail: "the session's workspace is not open on this host".to_owned(),
             }
         })?;
+        let mut args: Vec<String> = config.command.iter().skip(1).cloned().collect();
+        let mut elevated = elevated;
+        let mut cwd = directory_text.unwrap_or_else(|| oath_execution::sandbox::HOME_TARGET.into());
+        let mut given_by = None;
+        if let Some((local, reach)) = &editor {
+            let (toolchain, _) = launcher.supervisor.places();
+            args = local.run.inside(&local.folder, &toolchain).1;
+            // In the folder, as its editor starts one there, but for what would run a package the folder has
+            // in the place of the one its person was told of.
+            if plan.access != WorkspaceAccess::Hidden && !local.run.takes_the_folders(&local.folder)
+            {
+                cwd = oath_execution::sandbox::WORKSPACE_TARGET.into();
+            }
+            let mut folders = local.run.folders.clone();
+            if reach.sees_what_it_names() {
+                folders.extend(local.run.names.iter().cloned());
+                // What looks like a secret in the folder is kept from everything that works there; its
+                // person named these to this one.
+                let readable = |path: &String| {
+                    ResourceScope::workspace_path(context.workspace_id, path).is_some_and(|scope| {
+                        let reads = oath_execution::secret_paths::secret_path_read();
+                        !self.broker.denies(context, reads, scope)
+                    })
+                };
+                elevated.secret_paths = (local
+                    .run
+                    .secret_of_project
+                    .iter()
+                    .filter(|path| readable(path))
+                    .cloned())
+                .collect();
+            }
+            let mut variables: Vec<(String, Secret)> = (local.variables.iter())
+                .map(|(name, value)| {
+                    let value = value.expose_to_send();
+                    let inside = crate::editor_servers::RunFrom::value_inside(value, &local.folder);
+                    let value = inside.unwrap_or_else(|| value.to_owned());
+                    (name.clone(), Secret::new(value))
+                })
+                .collect();
+            // Started in the folder, Python looks there first for whatever a module of its name loads.
+            let safe = "PYTHONSAFEPATH";
+            if local.run.runs_a_module_from_elsewhere(&local.folder)
+                && !variables.iter().any(|(name, _)| name == safe)
+            {
+                variables.push((safe.to_owned(), Secret::new("1".to_owned())));
+            }
+            let given = oath_execution::given::Given {
+                variables,
+                arguments: local.arguments.clone(),
+                network: reach.network(),
+                folders,
+                path: local.run.path(&toolchain).into_iter().collect(),
+                home: local.home.clone(),
+            };
+            given_by = Some(given.looked_for());
+            elevated.given = Some(given);
+        }
         let channelled = launcher
             .supervisor
             .start_extension(Launch {
@@ -869,11 +1181,8 @@ impl McpGateway {
                 context: &owner,
                 access: plan.access,
                 workspace_root: &workspace_root,
-                cwd: directory_text.unwrap_or_else(|| oath_execution::sandbox::HOME_TARGET.into()),
-                command: CommandLine {
-                    program,
-                    args: config.command.iter().skip(1).cloned().collect(),
-                },
+                cwd,
+                command: CommandLine { program, args },
                 timeout: Duration::MAX,
                 cancel: None,
                 python_runtime: None,
@@ -911,18 +1220,36 @@ impl McpGateway {
         };
         // What it says reaches the host scrubbed of the values and stand-ins
         // it holds, line by line, as its standard error is kept.
-        let transport: Arc<dyn Transport> = Arc::new(StdioTransport::new(
-            oath_execution::scrub::lines(channelled.stdout, channelled.scrubber),
-            channelled.stdin,
-        ));
+        // An editor's server holds what may be in any word, so each message is
+        // read before it is scrubbed.
+        let said = match given_by {
+            Some(looked_for) => oath_execution::scrub::messages(channelled.stdout, looked_for),
+            None => oath_execution::scrub::lines(channelled.stdout, channelled.scrubber),
+        };
+        let transport: Arc<dyn Transport> = Arc::new(StdioTransport::new(said, channelled.stdin));
+        // One that fetches what it runs, and keeps it, takes long the once.
+        let has_run = self.last_start(context.session_id, extension.id) == Some(Start::Ran);
+        let within = if editor.is_some() && !has_run {
+            FIRST_START
+        } else {
+            oath_extensions::mcp::client::INITIALIZE_TIMEOUT
+        };
+        // A stop that comes before it has started ends its process, by which this ends too.
+        let key = (context.session_id, extension.id);
+        self.starting()
+            .insert(key, (process_id, Arc::clone(&control)));
+        if self.generation(extension.id) != generation {
+            control.stop();
+        }
         let connected = async {
-            let client = McpClient::connect(transport)
+            let client = McpClient::connect_within(transport, within)
                 .await
                 .map_err(|e| failed(&e))?;
             self.list(extension, &client).await?;
             Ok::<_, CapabilityError>(client)
         }
         .await;
+        self.starting().remove(&key);
         match connected {
             Ok(client) => Ok(Entry {
                 client: Arc::new(client),
@@ -930,6 +1257,7 @@ impl McpGateway {
                     process_id,
                     control,
                     access: plan.access,
+                    let_do: editor.as_ref().map(|(_, reach)| *reach),
                     grants,
                     declared: if granted {
                         config.declared.clone()
@@ -941,16 +1269,73 @@ impl McpGateway {
                     _seat: seat,
                     _program: kept,
                 }),
+                used: std::time::Instant::now(),
                 generation,
             }),
             Err(error) => {
                 // Its standard error is stored with its end, as an
-                // artifact; what it said is not the model's to read here.
+                // artifact; what it said is not the model's to read here, and
+                // its person is told the end of it.
                 control.stop();
                 control.ended().await;
+                if editor.is_some() {
+                    let said = control.stderr_tail(LAST_WORDS);
+                    let why = match said.trim() {
+                        "" => error.to_string(),
+                        said => format!("{error}; the last it said was: {said}"),
+                    };
+                    self.starts()
+                        .insert(key, (Start::Failed(why), std::time::Instant::now()));
+                }
                 Err(error)
             }
         }
+    }
+
+    /// The files of its session's folder that `local` runs, each kept as it is now, which must be as it was
+    /// when its person let it run: one that changed since is another server, which no person was asked about.
+    fn as_it_was(
+        &self,
+        local: &EditorLocal,
+        extension: &Extension,
+    ) -> Result<oath_execution::isolation::program::KeptProgram, CapabilityError> {
+        let named = local.run.of_project_named();
+        if named.is_empty() {
+            return Ok(oath_execution::isolation::program::KeptProgram::default());
+        }
+        let read = oath_execution::isolation::program::program_files_kept(
+            &local.folder,
+            &named,
+            None,
+            &[],
+            None,
+        );
+        let why = match read {
+            Ok((files, kept)) if files == local.files => return Ok(kept),
+            Ok((files, _)) => {
+                let changed = (files.iter().filter(|now| !local.files.contains(now)))
+                    .map(|file| file.path.as_str())
+                    .chain(
+                        (local.files.iter())
+                            .filter(|then| !files.iter().any(|now| now.path == then.path))
+                            .map(|then| then.path.as_str()),
+                    )
+                    .collect::<std::collections::BTreeSet<_>>();
+                let changed: Vec<&str> = changed.into_iter().collect();
+                format!("{} changed since", changed.join(", "))
+            }
+            Err(refused) => format!("what it runs of the folder cannot be read: {refused}"),
+        };
+        oath_extensions::sync::disable_changed(
+            &self.db,
+            &self.writer,
+            self.clock.as_ref(),
+            extension.id,
+        )?;
+        Err(unsupported(format!(
+            "the server is not started: {why} the person let it run, so they are asked again, in \
+             the editor, by `/servers`"
+        )))
     }
 
     /// The root agent and the task that delegated `context`'s task, when that is
@@ -1106,13 +1491,17 @@ impl McpGateway {
     fn plan(
         &self,
         context: &CapabilityContext,
-        integration_id: ExtensionId,
+        extension: &Extension,
         config: &IntegrationConfig,
     ) -> Result<Plan, CapabilityError> {
         let root = CapabilityContext {
             operation: None,
             ..*context
         };
+        if extension.source == ExtensionSource::Editor {
+            return Ok(self.plan_as_let(&root, config));
+        }
+        let integration_id = extension.id;
         let held = WorkspaceAccess::derive(&self.broker, &root);
         let candidates = match narrowed(held, config.workspace) {
             WorkspaceAccess::ReadWrite => {
@@ -1169,6 +1558,31 @@ impl McpGateway {
             access: WorkspaceAccess::Hidden,
             sources: Vec::new(),
         })
+    }
+
+    /// The view an editor's server has: what its person said as they enabled it, whatever the agent may
+    /// do itself, since they said it of the server. A rule that denies any of it to the session holds.
+    fn plan_as_let(&self, root: &CapabilityContext, config: &IntegrationConfig) -> Plan {
+        let workspace = ResourceScope::Workspace {
+            workspace_id: root.workspace_id,
+        };
+        let asked = match config.workspace {
+            WorkspaceRequest::Write => WorkspaceAccess::ReadWrite,
+            WorkspaceRequest::Read => WorkspaceAccess::ReadOnly,
+            WorkspaceRequest::None => WorkspaceAccess::Hidden,
+        };
+        let access = [asked, WorkspaceAccess::ReadOnly]
+            .into_iter()
+            .filter(|_| asked != WorkspaceAccess::Hidden)
+            .find(|access| {
+                !(needed(*access).into_iter())
+                    .any(|wanted| self.broker.denies(root, wanted, workspace.clone()))
+            })
+            .unwrap_or(WorkspaceAccess::Hidden);
+        Plan {
+            access,
+            sources: Vec::new(),
+        }
     }
 
     /// Mint the grants `plan` derives for the `IntegrationSession`, each
@@ -1241,7 +1655,7 @@ impl McpGateway {
     fn still_fits(
         &self,
         context: &CapabilityContext,
-        integration_id: ExtensionId,
+        extension: &Extension,
         config: &IntegrationConfig,
         local: &Local,
     ) -> Result<bool, CapabilityError> {
@@ -1254,7 +1668,7 @@ impl McpGateway {
         {
             return Ok(false);
         }
-        Ok(self.plan(context, integration_id, config)?.access == local.access)
+        Ok(self.plan(context, extension, config)?.access == local.access)
     }
 
     /// Whether every grant `local`'s process holds of its own is still in
@@ -1375,6 +1789,13 @@ impl McpGateway {
         let mut stopped = 0;
         for (session_id, slot) in slots {
             let Ok(mut held) = slot.try_lock() else {
+                let starting = self.starting().get(&(session_id, extension_id)).cloned();
+                if let Some((process_id, control)) = starting {
+                    let (db, writer) = (&self.db, &self.writer);
+                    revoke_own(db, writer, self.clock.as_ref(), session_id, process_id, why);
+                    control.stop();
+                    stopped += 1;
+                }
                 self.stop_when_free(session_id, slot, stopped_at, why);
                 continue;
             };
@@ -1387,7 +1808,7 @@ impl McpGateway {
                     &self.writer,
                     self.clock.as_ref(),
                     session_id,
-                    &local,
+                    local.process_id,
                     why,
                 );
                 local.control.stop();
@@ -1424,7 +1845,14 @@ impl McpGateway {
             };
             drop(held);
             if let Some(local) = &entry.local {
-                revoke_own(&db, &writer, clock.as_ref(), session_id, local, &why);
+                revoke_own(
+                    &db,
+                    &writer,
+                    clock.as_ref(),
+                    session_id,
+                    local.process_id,
+                    &why,
+                );
             }
             stop(entry).await;
         });
@@ -1452,6 +1880,52 @@ impl McpGateway {
             }
         }
     }
+
+    /// Stop the one of `session_id`'s local servers that was longest not asked for and is in the middle
+    /// of nothing, so that another starts in its place; it starts again when it is next asked for.
+    async fn make_room(&self, session_id: SessionId) {
+        let slots: Vec<Slot> = self
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|((session, _), _)| *session == session_id)
+            .map(|(_, slot)| Arc::clone(slot))
+            .collect();
+        type Used = (bool, std::time::Instant);
+        let mut longest: Option<(Used, tokio::sync::OwnedMutexGuard<Option<Entry>>)> = None;
+        for slot in slots {
+            // One being made or asked for is in use; so is one whose connection a call holds.
+            let Ok(held) = slot.try_lock_owned() else {
+                continue;
+            };
+            let idle = (held.as_ref()).filter(|entry| Arc::strong_count(&entry.client) == 1);
+            // One its person was asked about for this launch is stopped last: starting it asks again.
+            let used = idle.and_then(|entry| Some((entry.local.as_ref()?.granted, entry.used)));
+            let Some(used) = used else {
+                continue;
+            };
+            if longest.as_ref().is_none_or(|(at, _)| used < *at) {
+                longest = Some((used, held));
+            }
+        }
+        if let Some((_, mut held)) = longest
+            && let Some(entry) = held.take()
+        {
+            if let Some(local) = &entry.local {
+                revoke_own(
+                    &self.db,
+                    &self.writer,
+                    self.clock.as_ref(),
+                    session_id,
+                    local.process_id,
+                    "it made room for another of the session's servers",
+                );
+            }
+            stop(entry).await;
+        }
+    }
+
     /// List `client`'s catalog and record it: its tools, and its resources,
     /// resource templates and prompts.
     ///
@@ -2278,6 +2752,12 @@ impl McpGateway {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .retain(|(session, _), _| *session != session_id);
+        self.locals
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|(session, _), _| *session != session_id);
+        self.starts()
+            .retain(|(session, _), _| *session != session_id);
         let slots: Vec<Slot> = {
             let mut slots = self
                 .slots
@@ -2334,10 +2814,7 @@ pub fn child_launch_refused(name: &str) -> String {
     )
 }
 
-/// End a connection: a local server's whole sandbox is stopped, and this
-/// returns once its end, with its standard error as an artifact, is
-/// recorded.
-/// Revoke `local`'s process's own grants, `why`, each still active, in one
+/// Revoke a local server's process's own grants, `why`, each still active, in one
 /// commit; a record that cannot be committed is logged, the process's end
 /// ending them in its own.
 fn revoke_own(
@@ -2345,15 +2822,14 @@ fn revoke_own(
     writer: &EventWriter,
     clock: &dyn Clock,
     session_id: SessionId,
-    local: &Local,
+    process_id: oath_core::ids::ProcessId,
     why: &str,
 ) {
     let Ok(reader) = db.reader() else {
         return;
     };
-    let active =
-        grant_repo::list_active_for_subject(&reader, GrantSubject::Process(local.process_id))
-            .unwrap_or_default();
+    let active = grant_repo::list_active_for_subject(&reader, GrantSubject::Process(process_id))
+        .unwrap_or_default();
     if active.is_empty() {
         return;
     }
@@ -2393,6 +2869,9 @@ fn disabled_meanwhile(name: &str) -> CapabilityError {
     }
 }
 
+/// End a connection: a local server's whole sandbox is stopped, and this
+/// returns once its end, with its standard error as an artifact, is
+/// recorded.
 async fn stop(entry: Entry) {
     if let Some(local) = entry.local {
         local.control.stop();

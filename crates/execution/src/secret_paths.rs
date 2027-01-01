@@ -197,6 +197,53 @@ impl SecretRules {
         &self.exempt
     }
 
+    /// The same rules, as they hold within `folder`, one shown by itself whose paths are judged from it: a
+    /// rule that names a folder on the way, `**/.docker/config.json`, names `config.json` in a `.docker`.
+    #[must_use]
+    pub fn within(&self, folder: &std::path::Path) -> Self {
+        let way: Vec<String> = (folder.components())
+            .filter_map(|part| match part {
+                std::path::Component::Normal(part) => Some(part.to_string_lossy().to_lowercase()),
+                _ => None,
+            })
+            .collect();
+        // What is left of a rule whose first names the last of the way are.
+        let left = |glob: &String| -> Vec<String> {
+            let Some(rest) = glob.strip_prefix("**/") else {
+                return Vec::new();
+            };
+            let parts: Vec<&str> = rest.split('/').collect();
+            let way: Vec<&str> = way.iter().map(String::as_str).collect();
+            (1..parts.len())
+                .filter(|&n| {
+                    let named = Lowered::new(&format!("**/{}", parts[..n].join("/")));
+                    // What follows is at any depth below where there is a `**` between: then those may be
+                    // any names of the way, and else its last.
+                    let ends = if parts[n] == "**" {
+                        1..=way.len()
+                    } else {
+                        way.len()..=way.len()
+                    };
+                    ends.into_iter()
+                        .any(|end| end >= n && named.matches(&way[end - n..end], false))
+                })
+                .map(|n| parts[n..].join("/"))
+                .collect()
+        };
+        let built_in = BUILT_IN_SECRET_GLOBS.iter().map(|g| g.to_lowercase());
+        let mut added = self.added.clone();
+        added.extend(
+            self.added
+                .iter()
+                .cloned()
+                .chain(built_in)
+                .flat_map(|glob| left(&glob)),
+        );
+        let mut exempt = self.exempt.clone();
+        exempt.extend(self.exempt.iter().flat_map(left));
+        Self::of(added, exempt)
+    }
+
     /// The secret path `relative`, a workspace-relative path, is or lies
     /// within: the shortest of it and the directories it lies within that
     /// is secret, the one a grant must name or lie within. `None` when it is
@@ -788,6 +835,27 @@ fn without_userinfo(line: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A folder shown by itself is judged by the whole way to it: what a rule names under a folder it is, or is
+    // within, is as secret as it is from the top.
+    #[test]
+    fn what_a_rule_names_by_its_way_is_secret_within_a_folder_on_that_way() {
+        let of = |added: &[&str]| {
+            SecretRules::of(
+                added.iter().map(|&glob| glob.to_owned()).collect(),
+                Vec::new(),
+            )
+        };
+        let docker = of(&[]).within(std::path::Path::new("/home/me/.docker"));
+        assert!(docker.is_secret("config.json") && !docker.is_secret("cli.toml"));
+        assert!(!of(&[]).is_secret("config.json"));
+        let rules = of(&["**/private/**/*.db", "**/a/b/c"]);
+        let deep = rules.within(std::path::Path::new("/home/me/Private/finance/2026"));
+        assert!(deep.is_secret("x/clients.db") && !deep.is_secret("notes.md"));
+        let b = rules.within(std::path::Path::new("/x/a/b"));
+        assert!(b.is_secret("c"));
+        assert!(!rules.within(std::path::Path::new("/x/a/z")).is_secret("c"));
+    }
 
     // To the file tools a repository's configuration holds a credential when it
     // does, when it is larger than the host reads to judge one, and when it

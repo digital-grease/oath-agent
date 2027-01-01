@@ -472,8 +472,15 @@ async fn an_enabled_plugin_runs_under_its_grant_and_stops_when_disabled() {
 
     // Disabled: asked to stop, it exits on its own, and its run stops with
     // its grant revoked.
-    oath_extensions::enablement::disable(&lab.db, &lab.writer, lab.clock.as_ref(), id, LOCAL_USER)
-        .unwrap();
+    oath_extensions::enablement::disable(
+        &lab.db,
+        &lab.writer,
+        lab.clock.as_ref(),
+        id,
+        LOCAL_USER,
+        None,
+    )
+    .unwrap();
     assert!(!host.reconcile(id).await.unwrap());
     let run = lab.run(id);
     assert_eq!(run.status, PluginInstanceStatus::Stopped);
@@ -549,8 +556,15 @@ async fn a_plugins_sandbox_says_what_its_host_found_of_landlock() {
         sandbox.spec.landlock,
         Some(oath_core::sandbox::LandlockRestriction::Unavailable)
     );
-    oath_extensions::enablement::disable(&lab.db, &lab.writer, lab.clock.as_ref(), id, LOCAL_USER)
-        .unwrap();
+    oath_extensions::enablement::disable(
+        &lab.db,
+        &lab.writer,
+        lab.clock.as_ref(),
+        id,
+        LOCAL_USER,
+        None,
+    )
+    .unwrap();
     assert!(!host.reconcile(id).await.unwrap());
 }
 
@@ -948,8 +962,15 @@ async fn a_plugin_that_will_not_exit_is_stopped_after_its_grace() {
 async fn only_a_plugin_enabled_at_its_installed_digest_runs() {
     let lab = Lab::new();
     let id = lab.plugin("off", "well", &[], ExportVisibility::Metadata);
-    oath_extensions::enablement::disable(&lab.db, &lab.writer, lab.clock.as_ref(), id, LOCAL_USER)
-        .unwrap();
+    oath_extensions::enablement::disable(
+        &lab.db,
+        &lab.writer,
+        lab.clock.as_ref(),
+        id,
+        LOCAL_USER,
+        None,
+    )
+    .unwrap();
     let host = lab.host(quick());
     assert!(host.start_enabled().await.unwrap().is_empty());
     assert!(!host.reconcile(id).await.unwrap());

@@ -344,6 +344,7 @@ few it can as its `/` commands.
 | `:programs [resume\|cancel [<program's task>] [--minutes <n> ...]]` | both shells, the editor | list the tasks the session gave agent programs and what each is at; have a paused one go on, with more to work with if you say so; or cancel one |
 | `:browser` | both shells, the editor | watch the browser your agent has, in your own; take it over by hand, for a captcha or a sign-in, and give it back; or stop it |
 | `:waiting` | the editor | all that waits for you in the session, each with how it is answered |
+| `:servers [enable <name> [with read, write, web, network] \| disable <name>]` | the editor | the MCP servers your editor passes the session: what each runs and is given, letting one run and do what you say, or stopping it |
 | `:proposals [yes\|no\|undo] [<number>]` | both shells, the editor | the changes of your settings your agent proposed: list them, show one by its number, apply it with `yes`, let it go with `no`, or see what `undo` would put back |
 | `:tell [<program's task>] <words>` | both shells, the editor | tell an agent program at work something, or answer what it asked; the only one at work, where none is named |
 | `:prompts` | both shells | list the prompts the MCP integrations offer |

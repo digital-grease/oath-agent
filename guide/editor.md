@@ -139,6 +139,27 @@ CodeCompanion.nvim, and any other ACP client, can run the same command,
   by hand and give it back. Where your editor opens the page itself, its address
   lets nobody in: the page shows a code, and shows the browser once you say in the
   editor that yours shows that code.
+- **MCP servers your editor passes.** Each waits for you before anything of it runs,
+  since a project can bring its editor's settings with it. The form shows its
+  command and the program that finds, the folder it is run from, and the names of
+  the variables it is given. Beside your yes you tick what it may do: read this
+  project and what its command or its variables name, change files in the project,
+  reach the web, reach machines of your own network. Ticked nothing, it has its own
+  files and what your editor gives it; it never reaches this computer's own
+  services. One that may read the project and reach the web can send the one to the
+  other. What a variable holds is written nowhere, nor a password in its command,
+  and a token among them is taken out of what the server says.
+
+  The same server is not asked about again in that folder, in any session, until
+  its command, a variable, or a file of the project it runs changes. Not when a file
+  that one loads does: a server held to more belongs in the project's own
+  `.oath/integrations`, whose `pin` names each file it is held to. It keeps a home of its own between its runs, where
+  what it downloaded and what it remembers are; stopping it takes that away. One
+  that does not start is told to you with the last it said. `/servers` lists them,
+  `/servers enable github with read, web` lets one run and `/servers disable github`
+  stops it, in every session of the folder. In a terminal, `oath extension servers`
+  lists every one you let run, and `--forget` ends that for one your editor no
+  longer passes.
 - **Signing in to a server.** Say yes, and your editor opens the server's own
   sign-in page if it can. Otherwise its address is in the call, to open yourself.
 - **Changes of your settings.** One your agent [proposes](proposals.md) comes as a
@@ -147,7 +168,7 @@ CodeCompanion.nvim, and any other ACP client, can run the same command,
   `/proposals yes 3` or `no 3` answers it, which works everywhere. oath never puts
   it to you as one of your editor's own permission questions.
 - **Commands.** `/undo`, `/undo <turn>`, `/undo before <turn>`, `/redo`,
-  `/tell`, `/programs`, `/browser`, `/proposals`, `/waiting`, `/now` and `/next`, and each MCP prompt as `/mcp.<integration>.<prompt>`, are offered as
+  `/tell`, `/programs`, `/browser`, `/servers`, `/proposals`, `/waiting`, `/now` and `/next`, and each MCP prompt as `/mcp.<integration>.<prompt>`, are offered as
   the editor's commands.
 - **Files.** A picture, a recording or a file you put in a prompt is given to
   the agent, a file you link from outside the folder too

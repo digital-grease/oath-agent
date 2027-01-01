@@ -58,6 +58,8 @@ zeroize = { workspace = true }
 futures-util = { workspace = true }
 # The header types a transport is given, for a service that searches the web.
 http = { workspace = true }
+# Random bytes for the key an editor's servers' values are hashed under, and a key pair the tests sign with.
+ring = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
@@ -89,7 +91,6 @@ rcgen = { workspace = true }
 rustls = { workspace = true }
 tokio-rustls = { workspace = true }
 # A provider that keeps connections, for a turn whose calls are made over one.
-ring = { workspace = true }
 tokio-tungstenite = { workspace = true }
 # What the host logs while an MCP server's session is signed in and renewed,
 # read back to show no token is ever among it.

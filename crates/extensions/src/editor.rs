@@ -14,9 +14,17 @@
 //! editor rotates leaves the server as a person enabled it. The values are
 //! given back separately, for the host to hold for the session and send.
 //!
-//! A local server's environment is refused rather than passed: a sandboxed
-//! process is given the sandbox's own environment and nothing else, and a
-//! value passed into it would be part of its recorded sandbox spec.
+//! A local server's variables are its person's to it, held the same way and recorded by name alone. What
+//! one holds may be where the server sends what it is told, or what code it loads, so another value is
+//! another server, asked about again: the digest covers a hash of the values under a key only this host
+//! has, which tells nobody what they are.
+//!
+//! An editor names a server for people to read. An agent's tools need a plainer name, made here from its
+//! own ([`called`]), and both are shown.
+//!
+//! What a local one is run from is part of what it is too ([`RunOf`]): the folders it is shown, what it
+//! names, and what the files of its session's folder it runs hold. A link that comes to lead elsewhere, or a
+//! script that whatever works in the folder wrote again, makes it another server.
 
 use oath_core::artifact::{ContentDigest, DigestAlgorithm};
 use oath_core::extension::{
@@ -34,9 +42,8 @@ use crate::refusal::Refusal;
 /// grant.
 pub const PUBLISHER: &str = "editor";
 
-/// The most servers one session is offered. **Provisional**: an editor
-/// configures a handful, and each may be a local server the session starts.
-pub const MAX_SERVERS: usize = 16;
+/// The most bytes of a server's name as its editor has it. **Provisional**: a line, to a person.
+pub const MAX_NAME_BYTES: usize = 200;
 
 /// The most headers one server carries. **Provisional**: a credential and a
 /// few routing headers.
@@ -55,7 +62,7 @@ pub enum Transport {
         command: String,
         /// Its arguments.
         args: Vec<String>,
-        /// Its environment, which is refused unless empty.
+        /// Its variables, each its person's to it.
         env: Vec<(String, Secret)>,
     },
     /// A remote server, over streamable HTTP.
@@ -70,10 +77,21 @@ pub enum Transport {
 /// An MCP server an editor passes for a session.
 #[derive(Debug)]
 pub struct Server {
-    /// Its name, as an integration's.
+    /// Its name, as its editor has it.
     pub name: String,
     /// How it is reached.
     pub transport: Transport,
+}
+
+/// What a local server is run from, as this host found it: part of what its person says yes to.
+#[derive(Debug, Default)]
+pub struct RunOf {
+    /// The folders it is shown, and the files and folders it names, on this host, in order.
+    pub shown: Vec<String>,
+    /// The files of its session's folder it runs, each as it is.
+    pub files: Vec<oath_core::extension::ProgramFile>,
+    /// Its arguments that hold a credential, as they are, each by its place: its command has none in it.
+    pub arguments: Vec<(usize, Secret)>,
 }
 
 /// An editor's server, found: its record to be, and the header values to
@@ -85,28 +103,53 @@ pub struct Offered {
     /// Each header's name and value, sent with every request and kept
     /// nowhere else.
     pub headers: Vec<(String, Secret)>,
+    /// Each variable's name and value, given to its process and kept nowhere else.
+    pub variables: Vec<(String, Secret)>,
 }
 
-/// `server`, offered for `session_id`.
+/// What a server its editor calls `name` is called here: its letters and digits in lower case, a hyphen
+/// for whatever is between them, and none of `taken`, a number after it where one is.
+#[must_use]
+pub fn called(name: &str, taken: &std::collections::BTreeSet<String>) -> String {
+    let plain: String = (name.to_lowercase().chars())
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { ' ' })
+        .collect();
+    let mut plain = plain.split_whitespace().collect::<Vec<_>>().join("-");
+    plain.truncate(56);
+    let plain = match plain.trim_end_matches('-') {
+        "" => "server",
+        plain => plain,
+    };
+    std::iter::once(plain.to_owned())
+        .chain((2_u32..).map(|n| format!("{plain}-{n}")))
+        .find(|name| !taken.contains(name))
+        .unwrap_or_else(|| plain.to_owned())
+}
+
+/// `server`, offered for `session_id` and called `called` here, its variables' values digested under
+/// `key`, and what it is run from, `run`, with it.
 ///
 /// # Errors
 ///
 /// Returns a [`Refusal`] naming what is wrong, quoting no header's value.
-pub fn offered(session_id: SessionId, server: Server) -> Result<Offered, Refusal> {
+pub fn offered(
+    session_id: SessionId,
+    called: &str,
+    server: Server,
+    key: &[u8; 32],
+    run: &RunOf,
+) -> Result<Offered, Refusal> {
     let refuse = |why: &str| Refusal::Integration(why.to_owned());
-    if !integration::valid_name(&server.name) {
+    if server.name.trim().is_empty() || server.name.len() > MAX_NAME_BYTES {
+        return Err(refuse("an editor's server has a name of at most 200 bytes"));
+    }
+    if !integration::valid_name(called) {
         return Err(refuse(
-            "an editor's server is named with 1 to 64 lowercase letters, digits and single hyphens",
+            "an editor's server is called by 1 to 64 lowercase letters, digits and single hyphens",
         ));
     }
-    let (config, headers) = match server.transport {
+    let (config, headers, variables) = match server.transport {
         Transport::Stdio { command, args, env } => {
-            if !env.is_empty() {
-                return Err(refuse(
-                    "an editor's local server is given no environment, since a sandboxed process \
-                     is given only its sandbox's own",
-                ));
-            }
             (
                 IntegrationConfig {
                     transport: IntegrationTransport::Stdio,
@@ -132,6 +175,7 @@ pub fn offered(session_id: SessionId, server: Server) -> Result<Offered, Refusal
                     pin: Vec::new(),
                 },
                 Vec::new(),
+                env,
             )
         }
         Transport::Http { url, headers } => {
@@ -184,6 +228,7 @@ pub fn offered(session_id: SessionId, server: Server) -> Result<Offered, Refusal
                     pin: Vec::new(),
                 },
                 headers,
+                Vec::new(),
             )
         }
     };
@@ -191,26 +236,27 @@ pub fn offered(session_id: SessionId, server: Server) -> Result<Offered, Refusal
     let identity = ExtensionIdentity {
         class: ExtensionClass::ExternalIntegration,
         publisher: PUBLISHER.to_owned(),
-        name: server.name.clone(),
+        name: called.to_owned(),
         version: crate::skill::UNVERSIONED.to_owned(),
-        digest: digest(&server.name, &config, &headers),
+        digest: digest(&server.name, &config, &headers, &variables, key, run),
     };
     Ok(Offered {
         found: Found {
             source: ExtensionSource::Editor,
-            location: location(session_id, &server.name),
+            location: location(session_id, called),
             workspace_id: None,
             session_id: Some(session_id),
             display: format!("{}, from the editor of session {session_id}", server.name),
             identity,
             kind: FoundKind::Integration {
-                name: server.name,
+                name: called.to_owned(),
                 config: Box::new(config),
             },
             invisible: Vec::new(),
             program: Vec::new(),
         },
         headers,
+        variables,
     })
 }
 
@@ -222,20 +268,47 @@ pub fn location(session_id: SessionId, name: &str) -> String {
 }
 
 /// The digest of what a person enables: the name, the transport, the
-/// command or URL and the headers' names, lowercased and sorted; never a
-/// header's value.
-fn digest(name: &str, config: &IntegrationConfig, headers: &[(String, Secret)]) -> ContentDigest {
+/// command or URL and the headers' names, lowercased and sorted, never a
+/// header's value; the variables', in order, with a hash of what each holds under `key`; and what it is
+/// run from, `run`.
+fn digest(
+    name: &str,
+    config: &IntegrationConfig,
+    headers: &[(String, Secret)],
+    variables: &[(String, Secret)],
+    key: &[u8; 32],
+    run: &RunOf,
+) -> ContentDigest {
     let mut names: Vec<String> = headers
         .iter()
         .map(|(n, _)| n.to_ascii_lowercase())
         .collect();
     names.sort();
+    let held = |value: &Secret| {
+        let hash = blake3::keyed_hash(key, value.expose_to_send().as_bytes());
+        hash.to_hex().to_string()
+    };
     let canonical = serde_json::json!({
         "name": name,
         "transport": config.transport,
         "command": config.command,
         "url": config.url,
         "headers": names,
+        "variables": variables
+            .iter()
+            .map(|(name, value)| (name.clone(), held(value)))
+            .collect::<Vec<_>>(),
+        "arguments": run
+            .arguments
+            .iter()
+            .map(|(at, value)| (*at, held(value)))
+            .collect::<Vec<_>>(),
+        "shown": run.shown,
+        "files": run
+            .files
+            .iter()
+            .map(|file| (file.path.clone(), file.digest.to_string()))
+            .collect::<Vec<_>>(),
     });
     let bytes = serde_json::to_vec(&canonical).expect("a JSON value serializes");
     ContentDigest::new(
@@ -263,11 +336,17 @@ mod tests {
     }
 
     fn digest_of(server: Server) -> ContentDigest {
-        offered(SessionId::generate(), server)
-            .unwrap()
-            .found
-            .identity
-            .digest
+        offered(
+            SessionId::generate(),
+            "issues",
+            server,
+            &[7; 32],
+            &RunOf::default(),
+        )
+        .unwrap()
+        .found
+        .identity
+        .digest
     }
 
     #[test]
@@ -275,7 +354,14 @@ mod tests {
         // A credential in a remote server's headers is held for the session
         // only and never stored.
         let session_id = SessionId::generate();
-        let found = offered(session_id, http(vec![("Authorization", "Bearer one")])).unwrap();
+        let found = offered(
+            session_id,
+            "issues",
+            http(vec![("Authorization", "Bearer one")]),
+            &[7; 32],
+            &RunOf::default(),
+        )
+        .unwrap();
         assert_eq!(found.found.source, ExtensionSource::Editor);
         assert_eq!(found.found.session_id, Some(session_id));
         assert_eq!(found.headers.len(), 1);
@@ -298,10 +384,10 @@ mod tests {
         for (server, why) in [
             (
                 Server {
-                    name: "Issues Server".into(),
+                    name: " ".into(),
                     ..http(Vec::new())
                 },
-                "named",
+                "name",
             ),
             (http(vec![("Host", "evil")]), "token"),
             (http(vec![("X-A", "1"), ("x-a", "2")]), "twice"),
@@ -320,17 +406,6 @@ mod tests {
                 Server {
                     name: "local".into(),
                     transport: Transport::Stdio {
-                        command: "/usr/bin/server".into(),
-                        args: Vec::new(),
-                        env: vec![("TOKEN".into(), Secret::new("t".into()))],
-                    },
-                },
-                "environment",
-            ),
-            (
-                Server {
-                    name: "local".into(),
-                    transport: Transport::Stdio {
                         command: "server".into(),
                         args: Vec::new(),
                         env: Vec::new(),
@@ -339,9 +414,15 @@ mod tests {
                 "absolute",
             ),
         ] {
-            let refusal = offered(SessionId::generate(), server)
-                .unwrap_err()
-                .to_string();
+            let refusal = offered(
+                SessionId::generate(),
+                "issues",
+                server,
+                &[7; 32],
+                &RunOf::default(),
+            )
+            .unwrap_err()
+            .to_string();
             assert!(refusal.contains(why), "{why}: {refusal}");
             assert!(
                 !refusal.contains("evil") && !refusal.contains("X-B"),
@@ -350,10 +431,54 @@ mod tests {
         }
     }
 
+    // Another value of a variable is another server, told by a hash nobody without the host's key can
+    // make, and none of the value is in what is recorded.
+    #[test]
+    fn a_local_servers_variables_are_its_own_and_another_value_asks_again() {
+        let given = |value: &str, key: u8| {
+            let server = Server {
+                name: "GitHub (work)".into(),
+                transport: Transport::Stdio {
+                    command: "/usr/bin/server".into(),
+                    args: Vec::new(),
+                    env: vec![("TOKEN".into(), Secret::new(value.into()))],
+                },
+            };
+            offered(
+                SessionId::generate(),
+                "github-work",
+                server,
+                &[key; 32],
+                &RunOf::default(),
+            )
+            .unwrap()
+        };
+        let one = given("s3cret-one", 7);
+        assert_eq!(one.variables.len(), 1);
+        assert!(!format!("{:?}", one.found).contains("s3cret"));
+        let digest = |of: &Offered| of.found.identity.digest.clone();
+        assert_eq!(digest(&one), digest(&given("s3cret-one", 7)));
+        assert_ne!(digest(&one), digest(&given("s3cret-two", 7)));
+        assert_ne!(digest(&one), digest(&given("s3cret-one", 8)));
+    }
+
+    #[test]
+    fn a_server_is_called_by_its_editors_name_made_plain_and_by_no_other_servers() {
+        let taken = ["github".to_owned(), "github-2".to_owned()].into();
+        assert_eq!(called("GitHub (work)", &taken), "github-work");
+        assert_eq!(called("GitHub", &taken), "github-3");
+        assert_eq!(called("@scope/Server_One", &taken), "scope-server-one");
+        assert_eq!(called("\u{65e5}\u{672c}", &taken), "server");
+        for name in ["GitHub", "a--b", "-", &"x".repeat(300)] {
+            assert!(integration::valid_name(&called(name, &taken)), "{name}");
+        }
+    }
+
     #[test]
     fn a_local_server_sees_no_workspace_and_every_tool_it_offers_writes() {
         let found = offered(
             SessionId::generate(),
+            "local",
             Server {
                 name: "local".into(),
                 transport: Transport::Stdio {
@@ -362,6 +487,8 @@ mod tests {
                     env: Vec::new(),
                 },
             },
+            &[7; 32],
+            &RunOf::default(),
         )
         .unwrap();
         let FoundKind::Integration { config, .. } = &found.found.kind else {

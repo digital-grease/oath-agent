@@ -695,10 +695,10 @@ async fn a_tools_classification_follows_its_configuration_as_it_reads_now() {
     second.shutdown().await;
 }
 
-// A session runs at most four local servers; a search that would start a fifth
-// starts four, and the fifth is not reached.
+// A session runs four local servers at once; a search that starts a fifth stops the one that was
+// longest not asked for, and finds the tools of them all.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_session_runs_at_most_four_local_servers() {
+async fn a_session_runs_four_local_servers_at_once_and_the_longest_unused_makes_room() {
     let names = ["a", "b", "c", "d", "e"];
     let integrations: Vec<(&str, &str)> = names.iter().map(|n| (*n, "none")).collect();
     let lab = Lab::new(&integrations);
@@ -716,8 +716,9 @@ async fn a_session_runs_at_most_four_local_servers() {
         .unwrap();
     assert_eq!(outcome.outcome, LoopOutcome::TurnComplete);
     let servers = lab.servers(session_id);
-    assert_eq!(servers.len(), 4, "{servers:?}");
-    assert!(servers.iter().all(|p| p.status == ProcessStatus::Running));
+    assert_eq!(servers.len(), 5, "{servers:?}");
+    let running = (servers.iter()).filter(|p| p.status == ProcessStatus::Running);
+    assert_eq!(running.count(), 4, "{servers:?}");
     let (ok, found) = lab
         .observed(session_id, "integrations.search_tools")
         .pop()
@@ -727,7 +728,7 @@ async fn a_session_runs_at_most_four_local_servers() {
         .iter()
         .filter(|n| found.contains(&format!("mcp.{n}.probe")))
         .count();
-    assert_eq!(listed, 4, "{found}");
+    assert_eq!(listed, 5, "{found}");
     rt.shutdown().await;
 }
 
@@ -817,6 +818,42 @@ async fn a_session_whose_local_server_runs_is_previewed_and_deleted_without_clos
             .unwrap()
             .is_none(),
         "its record went with the session, once it had ended"
+    );
+    rt.shutdown().await;
+}
+
+// What a server of an editor's may do is said of an editor's alone: one its person configured has that in
+// its configuration.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_an_editors_server_may_do_is_said_of_no_other() {
+    let lab = Lab::new(&[("probe", "none")]);
+    let rt = lab.runtime(&[], &[]);
+    rt.create_session("probe").await.unwrap();
+    let host = rt.extensions().unwrap();
+    let probe = host
+        .listing()
+        .unwrap()
+        .into_iter()
+        .find(|one| one.extension.identity.name == "probe")
+        .unwrap();
+    let said = host.enable_editor_server(
+        probe.extension.id,
+        oath_core::principal::LOCAL_USER,
+        None,
+        oath_core::extension::EditorServerReach {
+            web: true,
+            ..Default::default()
+        },
+    );
+    let refused = said.unwrap_err();
+    assert!(
+        matches!(
+            refused,
+            oath_runtime::RuntimeError::Enablement(
+                oath_extensions::enablement::EnablementError::NotAnEditors
+            )
+        ),
+        "{refused:?}"
     );
     rt.shutdown().await;
 }

@@ -243,6 +243,7 @@ pub const NAMES_NO_ARTIFACT: &[(&str, &str, &str)] = &[
         "a capability's scope",
     ),
     ("capability_claims", "value", "a claim's value"),
+    ("editor_servers", "reach", "what a person let a server do"),
     (
         "capability_grants",
         "resource_scope",

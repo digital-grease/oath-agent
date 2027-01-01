@@ -1481,6 +1481,10 @@ pub struct SessionSnapshot {
     /// none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub held_back_tools: Vec<HeldBackTool>,
+    /// The MCP servers the session's editor offers, each as it is now: those that wait for the person to
+    /// let them run among them. Additive, and absent when none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub editor_servers: Vec<crate::command::OfferedServerEntry>,
     /// For a session a restore archived, the session that continues it:
     /// an undo's fork, or the original a redo brought back, followed
     /// through every completed restore to the first session none archived.
@@ -3467,6 +3471,7 @@ mod tests {
             pending_sign_ins: Vec::new(),
             unaccepted_instructions: Vec::new(),
             untrusted_instructions: Vec::new(),
+            editor_servers: Vec::new(),
             held_back_tools: Vec::new(),
             continued_in: None,
             cursor: EventCursor::BEGINNING,
@@ -3507,6 +3512,7 @@ mod tests {
             pending_sign_ins: Vec::new(),
             unaccepted_instructions: Vec::new(),
             untrusted_instructions: Vec::new(),
+            editor_servers: Vec::new(),
             held_back_tools: Vec::new(),
             continued_in: None,
             cursor: EventCursor::BEGINNING,
@@ -3901,6 +3907,7 @@ mod tests {
             pending_sign_ins: Vec::new(),
             unaccepted_instructions: Vec::new(),
             untrusted_instructions: Vec::new(),
+            editor_servers: Vec::new(),
             held_back_tools: Vec::new(),
             continued_in: None,
             cursor: EventCursor::BEGINNING,
@@ -3943,6 +3950,7 @@ mod tests {
             pending_sign_ins: Vec::new(),
             unaccepted_instructions: Vec::new(),
             untrusted_instructions: Vec::new(),
+            editor_servers: Vec::new(),
             held_back_tools: Vec::new(),
             continued_in: None,
             cursor: EventCursor::BEGINNING,
@@ -4580,6 +4588,59 @@ pub struct HeldBackTool {
     /// The digest of its definition as its server last listed it, which an
     /// acceptance names.
     pub digest: String,
+}
+
+/// What a person lets a local server their editor passed do, said as they enable it.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema,
+)]
+pub struct EditorServerReach {
+    /// Read the session's folder, and what its command names besides.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read: bool,
+    /// Write in the session's folder, which it then reads too.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub write: bool,
+    /// Reach any site of the web.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub web: bool,
+    /// Reach any machine of their own network.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub own_network: bool,
+}
+
+impl From<oath_core::extension::EditorServerReach> for EditorServerReach {
+    fn from(of: oath_core::extension::EditorServerReach) -> Self {
+        let oath_core::extension::EditorServerReach {
+            read,
+            write,
+            web,
+            own_network,
+        } = of;
+        Self {
+            read,
+            write,
+            web,
+            own_network,
+        }
+    }
+}
+
+impl From<EditorServerReach> for oath_core::extension::EditorServerReach {
+    fn from(of: EditorServerReach) -> Self {
+        let EditorServerReach {
+            read,
+            write,
+            web,
+            own_network,
+        } = of;
+        Self {
+            read,
+            write,
+            web,
+            own_network,
+        }
+    }
 }
 
 /// A scope question waiting for the person: what they asked to be remembered,

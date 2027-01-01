@@ -394,3 +394,115 @@ async fn a_question_that_stands_is_asked_once_however_often_its_session_is_loade
     editor.close().await;
     host.stop().await;
 }
+
+// A local server the editor passes waits for its person, by a form that says what it runs and what it is
+// given and has a box for each thing it may do. Let run, it is so after its host was started again, and
+// a value it is given is never shown.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_editors_local_server_is_let_run_by_a_form_and_stays_so_across_a_restart() {
+    let host = Host::start(&answers(&["one"])).await;
+    let folder = host.folder("served", false).await;
+    let mut editor = with_forms(&host, None).await;
+    let server = json!({ "name": "Tracker", "command": "/usr/bin/env", "args": ["true"],
+                         "env": [{ "name": "TRACKER_TOKEN", "value": "tr_0123456789abcdef" },
+                                 { "name": "PATH", "value": "/usr/bin" }] });
+    let opens = json!({ "cwd": folder, "mcpServers": [server] });
+    let opened = editor
+        .call("session/new", opens, &mut Vec::new())
+        .await
+        .unwrap();
+    let session = opened["sessionId"].as_str().unwrap().to_owned();
+    let form = editor.until(is_form).await;
+    let message = form["params"]["message"].as_str().unwrap();
+    for said in [
+        "`Tracker` run?",
+        "/usr/bin/env true",
+        "TRACKER_TOKEN",
+        "not given PATH",
+    ] {
+        assert!(message.contains(said), "{said}\nin {message}");
+    }
+    assert!(!message.contains("tr_0123"), "{message}");
+    let result = json!({ "action": "accept", "content": { "answer": "run", "read": true } });
+    editor
+        .send(json!({ "jsonrpc": "2.0", "id": form["id"], "result": result }))
+        .await;
+    editor.until(|m| says(m, "It takes part")).await;
+    let seen = prompted(&mut editor, &session, "/servers").await;
+    assert!(
+        told(&seen).contains("next looks for a tool, and may read this project"),
+        "{}",
+        told(&seen)
+    );
+
+    let looks = json!({ "kind": "RESPOND", "finish_reason": "TOOL_CALL",
+        "items": [{ "kind": "TOOL_CALL", "call_id": "1", "name": "integrations.search_tools",
+                    "arguments": json!({ "query": "track" }).to_string() }] });
+    let says_so = json!({ "kind": "RESPOND", "finish_reason": "STOP",
+                          "items": [{ "kind": "ASSISTANT_TEXT", "text": "two" }] });
+    let script = json!({ "turns": [says_so, looks, says_so] }).to_string();
+    let host = host.restart(&script).await;
+    let seen = prompted(&mut editor, &session, "hello").await;
+    assert!(!seen.iter().any(is_form), "{seen:?}");
+    let seen = prompted(&mut editor, &session, "/servers").await;
+    assert!(
+        told(&seen).contains("next looks for a tool, and may read this project"),
+        "{}",
+        told(&seen)
+    );
+    // What it runs is no server, which its person is told as soon as it is known.
+    let mut seen = prompted(&mut editor, &session, "look").await;
+    if !seen.iter().any(|m| says(m, "did not start")) {
+        seen.push(editor.until(|m| says(m, "did not start")).await);
+    }
+    let seen = prompted(&mut editor, &session, "/servers").await;
+    assert!(
+        told(&seen).contains("Tracker (tracker): did not start: "),
+        "{}",
+        told(&seen)
+    );
+    prompted(&mut editor, &session, "/servers disable tracker").await;
+    let seen = prompted(&mut editor, &session, "/waiting").await;
+    assert!(
+        told(&seen).contains("`/servers enable tracker`"),
+        "{}",
+        told(&seen)
+    );
+    editor.close().await;
+    host.stop().await;
+}
+
+// A yes typed is to the server as its person was shown it: where a file of the project it runs has changed
+// since, they are shown it again, and it is let run once they say so of that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_server_that_changed_since_it_was_shown_is_shown_again_before_it_is_let_run() {
+    let host = Host::start(&answers(&["one"])).await;
+    let folder = host.folder("served", false).await;
+    std::fs::write(folder.join("server.py"), "print('one')\n").unwrap();
+    let mut editor = with_forms(&host, None).await;
+    let server = json!({ "name": "Tracker", "command": "/usr/bin/python3", "args": ["server.py"],
+                         "env": [] });
+    let opens = json!({ "cwd": folder, "mcpServers": [server] });
+    let opened = editor
+        .call("session/new", opens, &mut Vec::new())
+        .await
+        .unwrap();
+    let session = opened["sessionId"].as_str().unwrap().to_owned();
+    let form = editor.until(is_form).await;
+    let message = form["params"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("It runs server.py of this project"),
+        "{message}"
+    );
+    std::fs::write(folder.join("server.py"), "print('another')\n").unwrap();
+    let seen = prompted(&mut editor, &session, "/servers enable tracker").await;
+    assert!(
+        told(&seen).contains("changed since you were shown it"),
+        "{}",
+        told(&seen)
+    );
+    let seen = prompted(&mut editor, &session, "/servers enable tracker").await;
+    assert!(told(&seen).contains("takes part"), "{}", told(&seen));
+    editor.close().await;
+    host.stop().await;
+}

@@ -26,6 +26,7 @@ use oath_store::{StateMutation, StoreError};
 
 fn spec() -> SandboxSpec {
     SandboxSpec {
+        given: None,
         shared_loopback: false,
         landlock: None,
         secrets: Vec::new(),

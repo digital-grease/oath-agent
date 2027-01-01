@@ -1670,6 +1670,14 @@ impl Daemon {
                     self.runtime.untrusted_instructions(session_id)?;
                 // The tools its agents selected that are held back.
                 snapshot.held_back_tools = snapshot::held_back_tools(&self.db, session_id)?;
+                // What its editor offers, whether or not its person lets it run.
+                if let Some(extensions) = self.runtime.extensions() {
+                    snapshot.editor_servers = extensions
+                        .editor_servers(session_id)?
+                        .into_iter()
+                        .map(snapshot::offered_server)
+                        .collect();
+                }
                 // Replay is the conditional half, and the client must be able
                 // to read whether it was satisfiable rather than infer it from
                 // an empty replay, which is what a caught-up client sees.
@@ -1853,25 +1861,7 @@ impl Daemon {
                 Ok((
                     Response::SessionOfferServers(
                         oath_protocol::command::SessionOfferServersResult {
-                            servers: offered
-                                .into_iter()
-                                .map(|server| match server.outcome {
-                                    Ok(record) => oath_protocol::command::OfferedServerEntry {
-                                        name: server.name,
-                                        extension_id: Some(record.id),
-                                        digest: Some(record.identity.digest.to_string()),
-                                        takes_part: record.takes_part(),
-                                        refused: None,
-                                    },
-                                    Err(why) => oath_protocol::command::OfferedServerEntry {
-                                        name: server.name,
-                                        extension_id: None,
-                                        digest: None,
-                                        takes_part: false,
-                                        refused: Some(why),
-                                    },
-                                })
-                                .collect(),
+                            servers: offered.into_iter().map(snapshot::offered_server).collect(),
                         },
                     ),
                     None,
@@ -4565,6 +4555,7 @@ pub fn answer_extension_request(
             extension_id,
             digest,
             visibility,
+            reach,
         }) => {
             let by = identified(principal)?;
             let expected = digest
@@ -4573,12 +4564,17 @@ pub fn answer_extension_request(
                         .map_err(|_| DaemonError::InvalidParams(format!("`{d}` is not a digest")))
                 })
                 .transpose()?;
-            let done = host.enable(
-                extension_id,
-                by,
-                expected.as_ref(),
-                visibility.map(Into::into),
-            )?;
+            let done = match reach {
+                Some(reach) => {
+                    host.enable_editor_server(extension_id, by, expected.as_ref(), reach.into())?
+                }
+                None => host.enable(
+                    extension_id,
+                    by,
+                    expected.as_ref(),
+                    visibility.map(Into::into),
+                )?,
+            };
             Ok(Response::ExtensionEnable(Box::new(
                 ExtensionEnablementResult {
                     extension: entry_of(done.extension.id)?,

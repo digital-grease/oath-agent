@@ -55,6 +55,7 @@ fn snapshot() -> oath_protocol::dto::SessionSnapshot {
         pending_sign_ins: Vec::new(),
         unaccepted_instructions: Vec::new(),
         untrusted_instructions: Vec::new(),
+        editor_servers: Vec::new(),
         held_back_tools: Vec::new(),
         continued_in: None,
         cursor: oath_protocol::cursor::EventCursor::from_global_seq(

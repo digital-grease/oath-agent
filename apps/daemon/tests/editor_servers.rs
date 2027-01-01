@@ -75,7 +75,7 @@ async fn an_editors_server_is_offered_listed_and_enabled_over_the_socket() {
                 args: Vec::new(),
                 env: vec![NamedValue {
                     name: "TOKEN".into(),
-                    value: "kept-from-the-sandbox".into(),
+                    value: "its-persons-to-it".into(),
                 }],
             },
         ],
@@ -89,11 +89,10 @@ async fn an_editors_server_is_offered_listed_and_enabled_over_the_socket() {
     };
     let extension_id = issues.extension_id.expect("taken");
     assert!(!issues.takes_part);
-    assert!(
-        local.refused.as_deref().unwrap().contains("environment"),
-        "{local:?}"
-    );
-    assert!(!format!("{offered:?}").contains("kept-from-the-sandbox"));
+    assert_eq!(local.refused, None);
+    assert_eq!(local.program.as_deref(), Some("/usr/bin/env"));
+    assert_eq!(local.variables[0].name, "TOKEN");
+    assert!(!format!("{offered:?}").contains("its-persons-to-it"));
 
     let listed = || {
         let client = &client;
@@ -121,6 +120,7 @@ async fn an_editors_server_is_offered_listed_and_enabled_over_the_socket() {
 
     client
         .call(Request::ExtensionEnable(ExtensionEnableParams {
+            reach: None,
             extension_id,
             digest: issues.digest.clone(),
             visibility: None,
@@ -132,7 +132,7 @@ async fn an_editors_server_is_offered_listed_and_enabled_over_the_socket() {
 }
 
 // Offering servers is the session's person's act, which a connection with no
-// peer identity cannot take; and a session is offered a bounded number.
+// peer identity cannot take; and one that was never offered is none to let run.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_connection_the_host_cannot_name_offers_no_server() {
     use oath_protocol::transport::{FrameReader, FrameWriter, Listener};
@@ -192,22 +192,18 @@ async fn a_connection_the_host_cannot_name_offers_no_server() {
     stop.trigger();
     let _ = served.await;
 
-    let refused = offer(
-        &client,
-        session_id,
-        (0..=16)
-            .map(|i| EditorServer::Http {
-                name: format!("s{i}"),
-                url: "https://many.example.com/mcp".into(),
-                headers: Vec::new(),
-            })
-            .collect(),
-    )
-    .await
-    .unwrap_err();
+    let other = client
+        .call(Request::ExtensionEnable(ExtensionEnableParams {
+            reach: Some(oath_protocol::dto::EditorServerReach::default()),
+            extension_id: oath_core::ids::ExtensionId::generate(),
+            digest: None,
+            visibility: None,
+        }))
+        .await;
+    let refused = other.unwrap_err();
     let ClientError::Server(error) = refused else {
         panic!("{refused:?}")
     };
-    assert_eq!(error.code, ProtocolErrorCode::Conflict);
+    assert_eq!(error.code, ProtocolErrorCode::NotFound);
     harness.stop().await;
 }

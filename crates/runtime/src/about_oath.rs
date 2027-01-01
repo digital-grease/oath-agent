@@ -395,6 +395,10 @@ impl Refused {
                     Egress::ServerNotVerified => {
                         "the server showed no certificate this system trusts for that name"
                     }
+                    Egress::DeniedByRule => {
+                        "a rule of your person's or of this computer's denies it, or denies a \
+                         name that an address asked for by itself may be"
+                    }
                 }
                 .to_owned(),
                 None,

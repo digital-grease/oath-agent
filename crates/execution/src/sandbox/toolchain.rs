@@ -355,8 +355,12 @@ pub struct Placed {
     pub masks: Vec<(String, MaskKind)>,
     /// The `PATH` entries, inside the sandbox, in order.
     pub path: Vec<String>,
+    /// Which of them are files, each shown a server at its own place.
+    pub files: Vec<String>,
     /// The build cache, if it is bound.
     pub cache: Option<BuildCache>,
+    /// The folder that is a server's own home, kept between its runs.
+    pub home: Option<PathBuf>,
     /// Each folder declared and not bound at this launch, and why.
     pub left_out: Vec<(String, String)>,
     /// What the folders were judged by.
@@ -367,7 +371,10 @@ impl Placed {
     /// Whether the launch binds nothing of a toolchain.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.folders.is_empty() && self.path.is_empty() && self.cache.is_none()
+        self.folders.is_empty()
+            && self.path.is_empty()
+            && self.cache.is_none()
+            && self.home.is_none()
     }
 
     /// Where its symbolic mounts are on the host, for the backend.
@@ -376,6 +383,7 @@ impl Placed {
         ToolchainBinding {
             folders: self.folders.iter().cloned().collect(),
             cache: self.cache.clone(),
+            home: self.home.clone(),
         }
     }
 }
@@ -425,14 +433,16 @@ pub fn left_out_notice(left_out: &[LeftOutFolder]) -> Option<String> {
     })
 }
 
-/// Where a spec's `TOOLCHAIN` and `BUILD_CACHE` mounts are on the host, by
+/// Where a spec's `TOOLCHAIN`, `BUILD_CACHE` and `SERVER_HOME` mounts are on the host, by
 /// target, and the cache's variables (a spec names no host path).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ToolchainBinding {
-    /// Each folder, by its target.
+    /// Each folder, and each file, by its target.
     pub folders: std::collections::BTreeMap<String, PathBuf>,
     /// The build cache, if bound.
     pub cache: Option<BuildCache>,
+    /// A server's own home, if bound.
+    pub home: Option<PathBuf>,
 }
 
 impl Toolchain {
@@ -601,6 +611,134 @@ impl Toolchain {
         placed
     }
 
+    /// What a launch binds for a server its person's editor passed: [`Self::place`]'s, without the build
+    /// cache, which their agents' builds run what is in, and `shown` with it: folders of this host bound
+    /// read-only at their own places, what is secret in them masked as in the rest, and each file their
+    /// person named, whatever it holds. One that may not be shown is left out, and said. `path` is where its
+    /// `PATH` looks besides, within what is bound, and `home` the folder that is its home.
+    #[must_use]
+    pub fn place_for_a_server(
+        &self,
+        secrets: &Arc<SecretRules>,
+        reserved: &ReservedDirectories,
+        shown: &[PathBuf],
+        path: &[String],
+        home: Option<&Path>,
+    ) -> Placed {
+        let mut placed = self.place(secrets, reserved);
+        placed.cache = None;
+        if let Some(home) = home {
+            match prepare_cache(home, reserved) {
+                Ok(home) => placed.home = Some(home),
+                Err(why) => {
+                    tracing::warn!(%why, "a server's own home could not be kept; its home goes with its run");
+                }
+            }
+        }
+        let secrets = self.secrets.as_ref().unwrap_or(secrets);
+        // Each file once every folder is, and what is hidden in it: one may be in a folder that is.
+        let (files, folders): (Vec<_>, Vec<_>) = shown.iter().partition(|host| host.is_file());
+        for host in folders.into_iter().chain(files) {
+            if host.is_file() {
+                match (judge_file(host, reserved), host.to_str()) {
+                    (Ok(()), Some(target)) => {
+                        // One in a folder that is hidden whole has no place to be shown at.
+                        let hidden = (placed.masks.iter()).any(|(masked, _)| {
+                            masked != target && Path::new(target).starts_with(masked)
+                        });
+                        if hidden {
+                            let why = "lies in a folder that is kept from it as a secret";
+                            placed.left_out.push((target.to_owned(), why.to_owned()));
+                            continue;
+                        }
+                        placed.masks.retain(|(masked, _)| masked != target);
+                        placed.folders.push((target.to_owned(), host.clone()));
+                        placed.files.push(target.to_owned());
+                    }
+                    (Err(why), _) => {
+                        let host = host.to_string_lossy().into_owned();
+                        placed.left_out.push((host, why));
+                    }
+                    (Ok(()), None) => {}
+                }
+                continue;
+            }
+            let whole = host.to_string_lossy();
+            let folder = if secrets.is_secret(whole.trim_start_matches('/')) {
+                Err("is where secrets are kept".to_owned())
+            } else {
+                judge_shown(host, reserved)
+            };
+            let judged = folder.and_then(|folder| {
+                self.place_folder(&folder, secrets, reserved)
+                    .map(|masks| (folder, masks))
+            });
+            match judged {
+                Ok((folder, masks)) => {
+                    // One within another is shown with it.
+                    let within = |(target, _): &(String, PathBuf)| {
+                        Path::new(&folder.target).starts_with(target)
+                            && !placed.files.contains(target)
+                    };
+                    if !placed.folders.iter().any(within) {
+                        placed.folders.push((folder.target, folder.host));
+                        placed.masks.extend(masks);
+                    }
+                }
+                Err(why) => {
+                    tracing::warn!(folder = %host.display(), %why,
+                        "a folder a server is run from is left out of its sandbox");
+                    placed
+                        .left_out
+                        .push((host.to_string_lossy().into_owned(), why));
+                }
+            }
+        }
+        for entry in path {
+            let bound = placed
+                .folders
+                .iter()
+                .any(|(target, _)| lies_within(entry, target));
+            if bound && !placed.path.contains(entry) {
+                placed.path.push(entry.clone());
+            }
+        }
+        placed
+    }
+
+    /// Where a program of the person's toolchain is inside a sandbox, `program` being where it is on
+    /// this host: within a folder that is bound, as it was judged at the start. None for one that is in
+    /// none of them.
+    #[must_use]
+    pub fn place_of(&self, program: &Path) -> Option<String> {
+        self.folders.iter().find_map(|folder| {
+            let rest = program.strip_prefix(&folder.host).ok()?.to_str()?;
+            Some(if rest.is_empty() {
+                folder.target.clone()
+            } else {
+                format!("{}/{rest}", folder.target)
+            })
+        })
+    }
+
+    /// The rules what is shown of it is judged by: its own where it has them, and else the built-in ones.
+    #[must_use]
+    pub fn secret_rules(&self) -> Arc<SecretRules> {
+        self.secrets.clone().unwrap_or_default()
+    }
+
+    /// The `PATH` entries a person declared, on this host, in their order.
+    #[must_use]
+    pub fn path_on_this_host(&self) -> Vec<PathBuf> {
+        (self.path.iter())
+            .filter_map(|(index, entry)| {
+                let folder = self.folders.get(*index)?;
+                let rest = entry.strip_prefix(&folder.target)?;
+                Some(folder.host.join(rest.trim_start_matches('/')))
+            })
+            .collect()
+    }
+
     /// One folder's masks at a launch, or why it is not bound.
     fn place_folder(
         &self,
@@ -609,7 +747,7 @@ impl Toolchain {
         reserved: &ReservedDirectories,
     ) -> Result<Vec<(String, MaskKind)>, String> {
         still_holds(folder, reserved)?;
-        let walked = self.walked(folder, secrets)?;
+        let walked = self.walked(folder, &Arc::new(secrets.within(&folder.host)))?;
         let mut masks = walked.masked().to_vec();
         with_cargo_configurations(&mut masks, &folder.host)?;
         Ok(masks
@@ -746,6 +884,62 @@ fn judge_folder(
         host,
         target,
     })
+}
+
+/// Judge `host`, a folder of this host's to show a server at its own place: as one of a toolchain is
+/// judged, and never the person's own folder of programs' data and state, `~/.local`, which holds
+/// everybody's. What is under it may be.
+///
+/// # Errors
+///
+/// Why it may not be shown.
+pub fn judge_shown(host: &Path, reserved: &ReservedDirectories) -> Result<ToolchainFolder, String> {
+    let host = std::fs::canonicalize(host).map_err(|e| format!("cannot be found: {}", e.kind()))?;
+    if !host.is_dir() {
+        return Err("is not a directory".to_owned());
+    }
+    for home in reserved.homes() {
+        for of_all in [
+            ".local",
+            ".local/share",
+            ".local/state",
+            ".config",
+            ".cache",
+        ] {
+            if home.join(of_all) == host {
+                return Err("holds what every program of yours keeps".to_owned());
+            }
+        }
+    }
+    (reserved.for_reading().check_root(&host)).map_err(|refused| refused.to_string())?;
+    let target = (host.to_str())
+        .ok_or("is named in bytes a spec cannot hold")?
+        .to_owned();
+    check_target(&target, false)?;
+    Ok(ToolchainFolder {
+        declared: target.clone(),
+        host,
+        target,
+    })
+}
+
+/// Judge `file`, one of this host's to show a server at its own place: never the home's or the host's
+/// own, nor one that would lie over what every sandbox shows.
+///
+/// # Errors
+///
+/// Why it may not be shown.
+pub fn judge_file(file: &Path, reserved: &ReservedDirectories) -> Result<(), String> {
+    let real = std::fs::canonicalize(file).map_err(|e| format!("cannot be found: {}", e.kind()))?;
+    if real != file || !real.is_file() {
+        return Err("is no file at its own place".to_owned());
+    }
+    // What a person's programs keep their sign-ins in is named by its folder's rules as by its own.
+    (reserved.for_reading().check_root(&real)).map_err(|refused| refused.to_string())?;
+    let target = real
+        .to_str()
+        .ok_or("is named in bytes a spec cannot hold")?;
+    check_target(target, false)
 }
 
 /// Whether `target`, a toolchain folder's place inside a sandbox, lies over

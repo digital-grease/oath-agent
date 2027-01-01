@@ -1344,6 +1344,7 @@ fn a_process_left_in(
     let now = clock.now();
     let task_id = found.current_task_id.unwrap();
     let spec = SandboxSpec {
+        given: None,
         shared_loopback: false,
         landlock: None,
         secrets: Vec::new(),

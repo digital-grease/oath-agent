@@ -206,6 +206,7 @@ pub fn build(
         unaccepted_instructions: Vec::new(),
         // Read with the runtime's instruction names: filled by the caller.
         untrusted_instructions: Vec::new(),
+        editor_servers: Vec::new(),
         held_back_tools: Vec::new(),
         // For a session a restore archived, the session that continues it,
         // read from the restore journals through the line, absent past a
@@ -422,6 +423,82 @@ pub fn held_back_tools(
             })
             .collect(),
     )
+}
+
+/// A server an editor offered, as its session's person is told of it: what it is and what it is given,
+/// by name, and nothing of what a variable or a header holds.
+#[must_use]
+pub fn offered_server(
+    of: oath_runtime::extensions::OfferedServer,
+) -> oath_protocol::command::OfferedServerEntry {
+    use oath_protocol::command::{GivenVariable, NotGiven};
+    let shown = |paths: Vec<std::path::PathBuf>| -> Vec<String> {
+        (paths.into_iter())
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect()
+    };
+    let (record, refused) = match of.outcome {
+        Ok(record) => (Some(record), None),
+        Err(why) => (None, Some(why)),
+    };
+    let run = of.run;
+    oath_protocol::command::OfferedServerEntry {
+        name: of.name,
+        extension_id: record.as_ref().map(|record| record.id),
+        digest: (record.as_ref()).map(|record| record.identity.digest.to_string()),
+        takes_part: (record.as_ref()).is_some_and(oath_core::extension::Extension::takes_part),
+        refused,
+        called: of.called,
+        command: of.command,
+        url: of.url,
+        program: (run.as_ref()).map(|run| run.program.to_string_lossy().into_owned()),
+        sees: run
+            .as_ref()
+            .map(|run| shown(run.folders.clone()))
+            .unwrap_or_default(),
+        toolchains: of.toolchains,
+        runs_of_folder: (run.as_ref())
+            .map(|run| run.of_project.clone())
+            .unwrap_or_default(),
+        loads_from_folder: (run.as_ref())
+            .map(|run| run.loads_of_project.clone())
+            .unwrap_or_default(),
+        by_the_folder: (run.as_ref())
+            .and_then(oath_runtime::editor_servers::RunFrom::by_the_folder),
+        names: run
+            .as_ref()
+            .map(|run| shown(run.names.clone()))
+            .unwrap_or_default(),
+        secret: (run.as_ref())
+            .map(|run| {
+                let mut all = shown(run.secret.clone());
+                all.extend(run.secret_of_project.iter().cloned());
+                all
+            })
+            .unwrap_or_default(),
+        hidden: run
+            .map(|run| {
+                (run.hidden.into_iter())
+                    .map(|(path, why)| NotGiven {
+                        what: path.to_string_lossy().into_owned(),
+                        why,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        variables: (of.variables.into_iter())
+            .map(|(name, chooses_code)| GivenVariable { name, chooses_code })
+            .collect(),
+        left_out: (of.left_out.into_iter())
+            .map(|(what, why)| NotGiven { what, why })
+            .collect(),
+        reach: of.reach.map(Into::into),
+        runs: of.runs,
+        failed: of.started.and_then(|start| match start {
+            oath_runtime::gateway::Start::Failed(why) => Some(why),
+            oath_runtime::gateway::Start::Ran => None,
+        }),
+    }
 }
 
 /// A call waiting for its person's sign-in, as a client is shown it: never a

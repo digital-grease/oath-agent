@@ -241,6 +241,52 @@ pub enum WorkspaceRequest {
     Write,
 }
 
+/// What its person lets a server their editor passed do, said as they enable it: nothing beyond what it is
+/// run from, where they say nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct EditorServerReach {
+    /// Read its session's folder, and what its command names besides.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read: bool,
+    /// Write in its session's folder, which it then reads too.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub write: bool,
+    /// Reach any site of the web.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub web: bool,
+    /// Reach any machine of their own network.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub own_network: bool,
+}
+
+impl EditorServerReach {
+    /// What it is asking to see of its session's folder.
+    #[must_use]
+    pub const fn workspace(self) -> WorkspaceRequest {
+        match (self.read, self.write) {
+            (_, true) => WorkspaceRequest::Write,
+            (true, false) => WorkspaceRequest::Read,
+            (false, false) => WorkspaceRequest::None,
+        }
+    }
+
+    /// What it may reach beyond its sandbox.
+    #[must_use]
+    pub const fn network(self) -> crate::egress::OpenNetwork {
+        crate::egress::OpenNetwork {
+            web: self.web,
+            own_network: self.own_network,
+        }
+    }
+
+    /// Whether it sees what its command names outside its session's folder.
+    #[must_use]
+    pub const fn sees_what_it_names(self) -> bool {
+        self.read || self.write
+    }
+}
+
 /// An MCP integration's configuration, as read.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]

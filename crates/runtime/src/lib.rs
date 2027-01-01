@@ -548,6 +548,7 @@ pub mod disk;
 mod displays;
 pub mod doctor;
 pub mod editor;
+pub mod editor_servers;
 pub mod effective;
 pub mod error;
 pub mod eval;

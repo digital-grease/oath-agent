@@ -354,3 +354,52 @@ fn a_session_shows_a_selected_tool_held_back_with_the_commands_that_accept_it() 
         "{shown}"
     );
 }
+
+// The servers a person's editors passed that they let run are listed with their folder and what each may do
+// there, and one no editor passes any more is forgotten by its name there alone.
+#[test]
+fn a_server_of_an_editors_is_listed_where_it_may_run_and_forgotten_there_alone() {
+    let dir = crate::scratch::tempdir().unwrap();
+    for sub in ["config/oath", "state", "run", "workspace", "other"] {
+        std::fs::create_dir_all(dir.path().join(sub)).unwrap();
+    }
+    let none = succeed(oath(dir.path(), &["extension", "servers"]), "servers");
+    assert!(none.contains("no MCP server"), "{none}");
+    let here = std::fs::canonicalize(dir.path().join("workspace")).unwrap();
+    let other = std::fs::canonicalize(dir.path().join("other")).unwrap();
+    {
+        let db = rusqlite::Connection::open(dir.path().join("data/state.db")).unwrap();
+        db.execute(
+            "INSERT OR IGNORE INTO principals (id, kind, status, created_at)
+             VALUES (?1, 'USER', 'ACTIVE', '2026-01-01T00:00:00Z')",
+            [oath_core::principal::LOCAL_USER.to_string()],
+        )
+        .unwrap();
+        for (folder, name, byte, reach) in [
+            (&here, "GitHub (work)", 'a', r#"{"read":true,"web":true}"#),
+            (&here, "GitHub (work)", 'b', "{}"),
+            (&other, "GitHub (work)", 'a', "{}"),
+        ] {
+            db.execute(
+                "INSERT INTO editor_servers (folder, name, digest, reach, enabled_by, enabled_at)
+                 SELECT ?1, ?2, ?3, ?4, id, '2026-01-01T00:00:00Z' FROM principals LIMIT 1",
+                rusqlite::params![folder.to_str().unwrap(), name, digest(byte), reach],
+            )
+            .unwrap();
+        }
+    }
+    let all = succeed(oath(dir.path(), &["extension", "servers"]), "servers");
+    assert_eq!(all.matches("GitHub (work)").count(), 3, "{all}");
+    assert!(
+        all.contains("may: read the project, reach the web"),
+        "{all}"
+    );
+    let forget = ["extension", "servers", "--forget", "GitHub (work)"];
+    let forgotten = succeed(oath(dir.path(), &forget), "forget");
+    assert!(forgotten.contains("no longer runs in"), "{forgotten}");
+    let left = succeed(oath(dir.path(), &["extension", "servers"]), "servers");
+    assert_eq!(left.matches("GitHub (work)").count(), 1, "{left}");
+    assert!(left.contains(other.to_str().unwrap()), "{left}");
+    let again = succeed(oath(dir.path(), &forget), "forget");
+    assert!(again.contains("no server called"), "{again}");
+}

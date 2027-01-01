@@ -57,12 +57,13 @@ pub use payload::{
 };
 pub use payload::{
     CredentialBindingRecorded, CredentialBindingRevoked, DeploymentHealthChanged, DisableCause,
-    ExtensionDisabled, ExtensionEnabled, ExtensionInstalled, ExtensionPluginHealthChanged,
-    ExtensionPluginStarted, ExtensionPluginStopped, InferenceCapabilityRecorded,
-    InferenceCapabilityWithdrawn, InferenceDeploymentRecorded, InferenceDeploymentUnavailable,
-    InferenceModelRecorded, InstallCause, IntegrationCardRecorded, IntegrationCatalogUpdated,
-    RouteLeaseEnded, RouteLeaseStarted, SessionReasoningSet, SessionRoutePinned,
-    SessionRouteUnpinned, SessionSpeedSet, SkillActivated, SkillReferenceLoaded,
+    EditorServerForgotten, ExtensionDisabled, ExtensionEnabled, ExtensionInstalled,
+    ExtensionPluginHealthChanged, ExtensionPluginStarted, ExtensionPluginStopped,
+    InferenceCapabilityRecorded, InferenceCapabilityWithdrawn, InferenceDeploymentRecorded,
+    InferenceDeploymentUnavailable, InferenceModelRecorded, InstallCause, IntegrationCardRecorded,
+    IntegrationCatalogUpdated, RouteLeaseEnded, RouteLeaseStarted, SessionReasoningSet,
+    SessionRoutePinned, SessionRouteUnpinned, SessionSpeedSet, SkillActivated,
+    SkillReferenceLoaded,
 };
 pub use payload::{
     EmbeddingSpaceCreated, MemoryConsolidationCompleted, MemoryConsolidationStarted, MemoryCreated,

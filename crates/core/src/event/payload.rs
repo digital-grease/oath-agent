@@ -660,6 +660,9 @@ pub struct ExtensionEnabled {
     pub identity: crate::extension::ExtensionIdentity,
     /// The person who enabled it.
     pub enabled_by: PrincipalId,
+    /// What they let it do, for a server their editor passed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reach: Option<crate::extension::EditorServerReach>,
 }
 
 /// Why an extension was disabled.
@@ -685,6 +688,19 @@ pub struct ExtensionDisabled {
     pub cause: DisableCause,
     /// The person who disabled it, for [`DisableCause::Person`] only.
     pub disabled_by: Option<PrincipalId>,
+}
+
+/// A person no longer lets a server an editor passed run in a folder, though no session's editor passes it
+/// now: what they let it do there is forgotten, and it is asked about if it comes again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct EditorServerForgotten {
+    /// The folder.
+    pub folder: String,
+    /// Its name, as its editor had it.
+    pub name: String,
+    /// The person.
+    pub forgotten_by: PrincipalId,
 }
 
 /// A runtime plugin's run was launched, `STARTING`. On the plugin's extension
@@ -5217,6 +5233,9 @@ pub enum DomainEvent {
     /// See [`ExtensionEnabled`].
     #[serde(rename = "extension.enabled")]
     ExtensionEnabled(ExtensionEnabled),
+    /// See [`EditorServerForgotten`].
+    #[serde(rename = "extension.editor_server.forgotten")]
+    EditorServerForgotten(EditorServerForgotten),
     /// See [`ExtensionDisabled`].
     #[serde(rename = "extension.disabled")]
     ExtensionDisabled(ExtensionDisabled),
@@ -5584,6 +5603,7 @@ impl DomainEvent {
             Self::ExtensionInstalled(_) => "extension.installed",
             Self::ExtensionEnabled(_) => "extension.enabled",
             Self::ExtensionDisabled(_) => "extension.disabled",
+            Self::EditorServerForgotten(_) => "extension.editor_server.forgotten",
             Self::ExtensionPluginStarted(_) => "extension.plugin.started",
             Self::ExtensionPluginHealthChanged(_) => "extension.plugin.health_changed",
             Self::ExtensionPluginStopped(_) => "extension.plugin.stopped",
@@ -6463,6 +6483,12 @@ mod tests {
                 extension_id: crate::ids::ExtensionId::generate(),
                 identity: identity(),
                 enabled_by: crate::principal::LOCAL_USER,
+                reach: None,
+            }),
+            DomainEvent::EditorServerForgotten(EditorServerForgotten {
+                folder: "/home/me/project".into(),
+                name: "issues".into(),
+                forgotten_by: PrincipalId::generate(),
             }),
             DomainEvent::ExtensionDisabled(ExtensionDisabled {
                 extension_id: crate::ids::ExtensionId::generate(),
@@ -7641,11 +7667,12 @@ mod tests {
                 DomainEvent::SettingBegun(_) => 191,
                 DomainEvent::SettingStopped(_) => 192,
                 DomainEvent::SettingChecked(_) => 193,
+                DomainEvent::EditorServerForgotten(_) => 194,
             }
         }
         let listed: std::collections::BTreeSet<usize> =
             all_variants().iter().map(ordinal).collect();
-        assert_eq!(listed.len(), 193);
+        assert_eq!(listed.len(), 194);
     }
 
     // What a person is told of a cover that changed says what happened to which
@@ -7981,7 +8008,7 @@ mod tests {
     fn the_emitted_event_set_is_complete() {
         // `all_variants` holds one of every event in the catalog; a new event
         // joins it and raises the count.
-        assert_eq!(all_variants().len(), 193);
+        assert_eq!(all_variants().len(), 194);
     }
 
     #[test]
@@ -8114,6 +8141,7 @@ mod tests {
                 "egress.denied",
                 "egress.used",
                 "extension.disabled",
+                "extension.editor_server.forgotten",
                 "extension.enabled",
                 "extension.installed",
                 "extension.plugin.health_changed",

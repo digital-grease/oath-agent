@@ -416,9 +416,9 @@ async fn an_editors_changed_server_is_enabled_again_and_one_no_longer_offered_is
     ));
 }
 
-// An editor's server may not take a name the session already meets, nor be
-// offered twice, nor carry a credential anywhere but a header; only the
-// session's person offers them; and each refusal names why without quoting what
+// An editor's server is called by a name of its own here, whatever the session already meets and
+// however often the editor gives one; none carries a credential anywhere but a header; only the
+// session's person offers them; and a refusal names why without quoting what
 // it refused.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_editors_server_that_could_shadow_or_leak_is_refused_and_the_rest_are_taken() {
@@ -446,15 +446,12 @@ async fn an_editors_server_that_could_shadow_or_leak_is_refused_and_the_rest_are
         .iter()
         .map(|server| server.outcome.as_ref().err().cloned())
         .collect();
-    assert!(
-        why[0].as_deref().unwrap().contains("another integration"),
-        "{why:?}"
-    );
-    assert!(why[1].is_none(), "{why:?}");
-    assert!(
-        why[2].as_deref().unwrap().contains("two servers"),
-        "{why:?}"
-    );
+    assert!(why[..3].iter().all(Option::is_none), "{why:?}");
+    let called: Vec<&str> = offered
+        .iter()
+        .map(|server| server.called.as_str())
+        .collect();
+    assert_eq!(called, ["tracker-2", "issues", "issues-2", "leaky"]);
     let leaky = why[3].as_deref().unwrap();
     assert!(
         leaky.contains("header") && !leaky.contains(&token),
@@ -466,11 +463,9 @@ async fn an_editors_server_that_could_shadow_or_leak_is_refused_and_the_rest_are
         rt.offer_editor_servers(stranger, session, Vec::new()),
         Err(RuntimeError::Refused(_))
     ));
-    let many = (0..=oath_extensions::editor::MAX_SERVERS)
+    let many = (0..40)
         .map(|i| remote(&format!("s{i}"), "https://many.example.com/mcp", &[]))
         .collect();
-    assert!(matches!(
-        rt.offer_editor_servers(LOCAL_USER, session, many),
-        Err(RuntimeError::Refused(_))
-    ));
+    let offered = rt.offer_editor_servers(LOCAL_USER, session, many).unwrap();
+    assert_eq!(taken(&offered).len(), 40, "however many");
 }

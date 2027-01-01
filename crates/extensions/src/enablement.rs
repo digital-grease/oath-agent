@@ -35,10 +35,13 @@ use oath_core::event::{
     DisableCause, DomainEvent, ExtensionDisabled, ExtensionEnabled, NewEvent, PolicyRuleCreated,
     PolicyRuleRevoked, StreamRef,
 };
-use oath_core::extension::{Extension, ExtensionClass, ExtensionSource, ExtensionStatus};
+use oath_core::extension::{
+    EditorServerReach, Extension, ExtensionClass, ExtensionSource, ExtensionStatus,
+};
 use oath_core::ids::{ExtensionId, PrincipalId, WorkspaceId};
 use oath_core::plugin::ExportVisibility;
 use oath_core::time::Clock;
+use oath_store::repository::editor_server;
 use oath_store::repository::extension as extension_repo;
 use oath_store::repository::policy as policy_repo;
 use oath_store::{Database, EventWriter, StateMutation, StoreError};
@@ -65,6 +68,9 @@ pub enum EnablementError {
     /// A visibility was given for an extension that is not a runtime plugin.
     #[error("only a runtime plugin is given a visibility of the trace")]
     NotAPlugin,
+    /// What a server may do was given for an extension no editor passed.
+    #[error("only a server your editor passed is told what it may do as it is enabled")]
+    NotAnEditors,
     /// A runtime plugin is enabled at what was installed, and none was.
     #[error("the plugin is not installed; install it with `oath extension install` first")]
     NotInstalled,
@@ -145,6 +151,7 @@ pub fn enable(
                 extension_id: record.id,
                 identity: record.identity.clone(),
                 enabled_by: by,
+                reach: None,
             }),
         )
         .principal(by)
@@ -154,8 +161,72 @@ pub fn enable(
     Ok(record)
 }
 
+/// Enable the server a person's editor passed, `extension_id`, as `by`, at the digest it has now, which
+/// must be `expected` when one is given, to do what `reach` says; and remember it, called `name` by its
+/// editor, for `folder`, the one its session works in, with the `home` it keeps, so that the same server is
+/// not asked about there again. Enabling one enabled so already records nothing.
+///
+/// # Errors
+///
+/// As [`enable`], and [`EnablementError::NotAnEditors`] for an extension that is none.
+#[allow(clippy::too_many_arguments)]
+pub fn enable_editor_server(
+    db: &Database,
+    writer: &EventWriter,
+    clock: &dyn Clock,
+    extension_id: ExtensionId,
+    by: PrincipalId,
+    expected: Option<&ContentDigest>,
+    (folder, name, home): (&str, &str, Option<&str>),
+    reach: EditorServerReach,
+) -> Result<Extension, EnablementError> {
+    let mut record = extension_repo::get(&db.reader()?, extension_id)?
+        .ok_or(EnablementError::NotFound(extension_id))?;
+    if record.source != ExtensionSource::Editor {
+        return Err(EnablementError::NotAnEditors);
+    }
+    let digest = record.identity.digest.clone();
+    if expected.is_some_and(|expected| *expected != digest) {
+        return Err(EnablementError::Changed { now: digest });
+    }
+    let remembered = editor_server::enabled(&db.reader()?, folder, &digest)?;
+    if record.takes_part() && remembered.is_some_and(|known| known.reach == reach) {
+        return Ok(record);
+    }
+    record.status = ExtensionStatus::Enabled;
+    record.enabled_digest = Some(digest.clone());
+    record.updated_at = clock.now();
+    writer.commit(
+        NewEvent::builder(
+            StreamRef::extension(record.id),
+            record.updated_at,
+            DomainEvent::ExtensionEnabled(ExtensionEnabled {
+                extension_id: record.id,
+                identity: record.identity.clone(),
+                enabled_by: by,
+                reach: Some(reach),
+            }),
+        )
+        .principal(by)
+        .build(),
+        vec![
+            StateMutation::RecordExtension(Box::new(record.clone())),
+            StateMutation::EnableEditorServer(Box::new(editor_server::EnabledServer {
+                folder: folder.to_owned(),
+                name: name.to_owned(),
+                digest,
+                reach,
+                home: home.map(str::to_owned),
+                enabled_by: by,
+            })),
+        ],
+    )?;
+    Ok(record)
+}
+
 /// Disable `extension_id` as `by`. Disabling one already disabled records
-/// nothing. Returns the record.
+/// nothing. Returns the record. A server an editor passed, `editors`, its session's folder and its name as
+/// its editor has it, is enabled there no more.
 ///
 /// # Errors
 ///
@@ -166,6 +237,7 @@ pub fn disable(
     clock: &dyn Clock,
     extension_id: ExtensionId,
     by: PrincipalId,
+    editors: Option<(&str, &str)>,
 ) -> Result<Extension, EnablementError> {
     let mut record = extension_repo::get(&db.reader()?, extension_id)?
         .ok_or(EnablementError::NotFound(extension_id))?;
@@ -200,15 +272,52 @@ pub fn disable(
             "the plugin was disabled",
         )?;
     }
-    batch.insert(
-        0,
-        (
-            disabled,
-            vec![StateMutation::RecordExtension(Box::new(record.clone()))],
-        ),
-    );
+    let mut mutations = vec![StateMutation::RecordExtension(Box::new(record.clone()))];
+    if record.source == ExtensionSource::Editor
+        && let Some((folder, name)) = editors
+    {
+        mutations.push(StateMutation::ForgetEditorServer {
+            folder: folder.to_owned(),
+            name: name.to_owned(),
+        });
+    }
+    batch.insert(0, (disabled, mutations));
     writer.commit_all(batch)?;
     Ok(record)
+}
+
+/// Forget, as `by`, that the server an editor calls `name` is enabled in `folder`, where no session has it
+/// to disable. Whether there was one.
+///
+/// # Errors
+///
+/// The store's.
+pub fn forget_editor_server(
+    db: &Database,
+    writer: &EventWriter,
+    clock: &dyn Clock,
+    by: PrincipalId,
+    (folder, name): (&str, &str),
+) -> Result<bool, EnablementError> {
+    let known = editor_server::all(&db.reader()?)?;
+    if !(known.iter()).any(|one| one.folder == folder && one.name == name) {
+        return Ok(false);
+    }
+    let forgotten = DomainEvent::EditorServerForgotten(oath_core::event::EditorServerForgotten {
+        folder: folder.to_owned(),
+        name: name.to_owned(),
+        forgotten_by: by,
+    });
+    writer.commit(
+        NewEvent::builder(StreamRef::system(), clock.now(), forgotten)
+            .principal(by)
+            .build(),
+        vec![StateMutation::ForgetEditorServer {
+            folder: folder.to_owned(),
+            name: name.to_owned(),
+        }],
+    )?;
+    Ok(true)
 }
 
 /// Enable the runtime plugin `record` at the digest it has installed, with
@@ -252,6 +361,7 @@ fn enable_plugin(
             extension_id: record.id,
             identity: installed,
             enabled_by: by,
+            reach: None,
         }),
     )
     .id(writer.ids().next())

@@ -186,6 +186,7 @@ fn samples() -> Vec<DomainEvent> {
             extension_id: oath_core::ids::ExtensionId::generate(),
             identity: extension_identity(),
             enabled_by: PrincipalId::generate(),
+            reach: None,
         }),
         DomainEvent::ExtensionDisabled(oath_core::event::ExtensionDisabled {
             extension_id: oath_core::ids::ExtensionId::generate(),

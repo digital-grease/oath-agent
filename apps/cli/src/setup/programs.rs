@@ -777,6 +777,7 @@ fn enable(
         cli,
         remote,
         Request::ExtensionEnable(ExtensionEnableParams {
+            reach: None,
             extension_id: entry.extension_id,
             digest: Some(entry.digest.clone()),
             visibility: None,

@@ -80,6 +80,8 @@ pub struct ExtensionHost {
     own: Arc<RwLock<Option<Arc<oath_extensions::Discovery>>>>,
     /// What each session's editor offered.
     pub(crate) offered: Arc<RwLock<Offered>>,
+    /// What became of each of them, those refused among them, as its person is told.
+    editors: Arc<RwLock<std::collections::HashMap<SessionId, Vec<OfferedServer>>>>,
     /// The root whose findings this handle reads.
     root: Option<WorkspaceId>,
     /// The session whose editor's servers this handle reads with its
@@ -617,6 +619,7 @@ impl ExtensionHost {
             found: Arc::default(),
             own: Arc::default(),
             offered: Arc::default(),
+            editors: Arc::default(),
             root: None,
             session: None,
             gateway: None,
@@ -709,6 +712,10 @@ impl ExtensionHost {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&session);
+        self.editors
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&session);
         if let Some(gateway) = &self.gateway {
             gateway.close_session(session).await;
         }
@@ -717,30 +724,21 @@ impl ExtensionHost {
     /// Take the servers `session_id`'s editor offers, in place of any it
     /// offered before, as this handle's root's session meets them. Each is
     /// recorded as an editor's extension for the session, and takes part once a
-    /// person enables it at its digest; a header's value is held by the gateway
-    /// for the session and never recorded. One whose name another server the
-    /// session meets already has, or that cannot be taken, is refused, and the
-    /// rest are taken.
+    /// person enables it at its digest, as one they enabled in this folder before does from now; what a
+    /// header or a variable holds is held by the gateway
+    /// for the session and never recorded. One that cannot be taken is refused, and the
+    /// rest are taken. Each is called by a name of its own here, whatever else the session meets.
     ///
     /// # Errors
     ///
-    /// Returns [`crate::RuntimeError::Refused`] for more servers than one
-    /// session is offered, and the store's error if a record cannot be
-    /// committed.
+    /// The store's error if a record cannot be committed.
     pub fn offer_editor_servers(
         &self,
         session_id: SessionId,
         servers: Vec<oath_extensions::editor::Server>,
     ) -> RuntimeResult<Vec<OfferedServer>> {
-        if servers.len() > oath_extensions::editor::MAX_SERVERS {
-            return Err(crate::RuntimeError::Refused(format!(
-                "a session is offered at most {} servers",
-                oath_extensions::editor::MAX_SERVERS
-            )));
-        }
-        // The names a session already meets: its root's integrations. An
-        // editor's server may not take one, as two sources may not.
-        let taken: std::collections::BTreeSet<String> = Self {
+        // The names a session already meets: its root's integrations.
+        let mut taken: std::collections::BTreeSet<String> = Self {
             session: None,
             ..self.clone()
         }
@@ -751,78 +749,30 @@ impl ExtensionHost {
             _ => None,
         })
         .collect();
-        let mut seen = std::collections::BTreeSet::new();
+        let folder = self.folder_of(session_id)?;
         let mut taken_now = Vec::new();
         let mut answers = Vec::new();
         for server in servers {
-            let name = server.name.clone();
-            let refuse = |answers: &mut Vec<OfferedServer>, why: String| {
-                answers.push(OfferedServer {
-                    name: name.clone(),
-                    outcome: Err(why),
-                });
-            };
-            if !seen.insert(name.clone()) {
-                refuse(
-                    &mut answers,
-                    "the editor offered two servers of this name".into(),
-                );
-                continue;
-            }
-            if taken.contains(&name) {
-                refuse(
-                    &mut answers,
-                    "another integration this session meets has this name".into(),
-                );
-                continue;
-            }
-            let offered = match oath_extensions::editor::offered(session_id, server) {
-                Ok(offered) => offered,
-                Err(refusal) => {
-                    refuse(&mut answers, refusal.to_string());
-                    continue;
+            let called = oath_extensions::editor::called(&server.name, &taken);
+            taken.insert(called.clone());
+            let mut answer = OfferedServer::of(&server, &called);
+            match self.take_an_editors(
+                session_id,
+                &called,
+                server,
+                folder.as_deref(),
+                &mut answer,
+            )? {
+                Ok((found, record)) => {
+                    answer.outcome = Ok(record.clone());
+                    taken_now.push((found, record));
                 }
-            };
-            // A URL is recorded and shown, so it carries no credential: one
-            // belongs in a header.
-            if let FoundKind::Integration { config, .. } = &offered.found.kind
-                && let Some(url) = &config.url
-                && let Err(found) = oath_cognition::memory::secret::screen(url)
-            {
-                refuse(
-                    &mut answers,
-                    format!(
-                        "its URL holds {}; an editor sends a credential in a header",
-                        found.reason
-                    ),
-                );
-                continue;
+                Err(why) => answer.outcome = Err(why),
             }
-            oath_extensions::sync::record(
-                &self.db,
-                &self.writer,
-                self.clock.as_ref(),
-                &offered.found,
-            )?;
-            let record = extension_repo::find(
-                &self.db.reader()?,
-                offered.found.source,
-                &offered.found.location,
-            )?
-            .ok_or_else(|| {
-                crate::RuntimeError::Configuration("an editor's server was not recorded".into())
-            })?;
-            if let Some(gateway) = &self.gateway {
-                gateway.hold_headers(session_id, record.id, offered.headers);
-            }
-            answers.push(OfferedServer {
-                name,
-                outcome: Ok(record.clone()),
-            });
-            taken_now.push((offered.found, record));
+            answers.push(answer);
         }
         // What the editor no longer offers stops being met, and holds no
-        // header.
+        // header and no variable.
         let before = self
             .offered
             .write()
@@ -833,10 +783,237 @@ impl ExtensionHost {
             for (_, record) in before {
                 if !taken_now.iter().any(|(_, now)| now.id == record.id) {
                     gateway.hold_headers(session_id, record.id, Vec::new());
+                    gateway.hold_local(session_id, record.id, None);
+                    gateway.stop_integration(record.id, "its editor offers it no more");
                 }
             }
         }
+        self.editors
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(session_id, answers.clone());
         Ok(answers)
+    }
+
+    /// The servers `session_id`'s editor offers, each as it is now; none for a session no editor offered
+    /// any to this host.
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    pub fn editor_servers(&self, session_id: SessionId) -> RuntimeResult<Vec<OfferedServer>> {
+        let mut all = self
+            .editors
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&session_id)
+            .cloned()
+            .unwrap_or_default();
+        let folder = self.folder_of(session_id)?;
+        let reader = self.db.reader()?;
+        for server in &mut all {
+            if let Ok(record) = &mut server.outcome {
+                if let Some(now) = extension_repo::get(&reader, record.id)? {
+                    *record = now;
+                }
+                server.started = (self.gateway.as_ref())
+                    .and_then(|gateway| gateway.last_start(session_id, record.id));
+                server.runs = (self.gateway.as_ref())
+                    .is_some_and(|gateway| gateway.running(session_id, record.id));
+                server.reach = match (&folder, record.takes_part()) {
+                    (Some(folder), true) => oath_store::repository::editor_server::enabled(
+                        &reader,
+                        folder,
+                        &record.identity.digest,
+                    )?
+                    .map(|enabled| enabled.reach),
+                    _ => None,
+                };
+            }
+        }
+        Ok(all)
+    }
+
+    /// The folder `session_id` works in, as it is written in its workspace.
+    fn folder_of(&self, session_id: SessionId) -> RuntimeResult<Option<String>> {
+        Ok(
+            oath_store::repository::workspace::of_session(&self.db.reader()?, session_id)?
+                .and_then(|workspace| workspace.host_path),
+        )
+    }
+
+    /// Take one server of an editor's, called `called`, saying in `answer` what its person is to be
+    /// told of it; or why it is not taken.
+    fn take_an_editors(
+        &self,
+        session_id: SessionId,
+        called: &str,
+        mut server: oath_extensions::editor::Server,
+        folder: Option<&str>,
+        answer: &mut OfferedServer,
+    ) -> RuntimeResult<Result<(oath_extensions::Found, Extension), String>> {
+        let mut run = None;
+        let mut run_of = oath_extensions::editor::RunOf::default();
+        let mut arguments = Vec::new();
+        if let EditorTransport::Stdio { command, args, env } = &mut server.transport {
+            let Some(folder) = folder else {
+                return Ok(Err("its session works in no folder".to_owned()));
+            };
+            let workspace =
+                oath_store::repository::workspace::of_session(&self.db.reader()?, session_id)?;
+            let places = (self.gateway.as_ref().zip(workspace))
+                .and_then(|(gateway, workspace)| gateway.places(workspace.id));
+            let Some((toolchain, reserved, rules)) = places else {
+                return Ok(Err("this host starts no local MCP server".to_owned()));
+            };
+            let found = crate::editor_servers::run_from(
+                command,
+                args,
+                env,
+                std::path::Path::new(folder),
+                (&toolchain, &reserved),
+                &rules,
+            );
+            let mut from = match found {
+                Ok(from) => from,
+                Err(why) => return Ok(Err(why)),
+            };
+            // From here on its command is what is recorded of it.
+            arguments = oath_execution::given::taken_out_of(args, from.says_what_it_runs());
+            from.args.clone_from(args);
+            answer.command = std::iter::once(command.clone())
+                .chain(args.iter().cloned())
+                .collect();
+            answer.home = Some(crate::editor_servers::home_of(
+                folder,
+                &answer.name,
+                &answer.command,
+            ));
+            if let Err(why) = kept_variables(env, &mut answer.left_out) {
+                return Ok(Err(why));
+            }
+            answer.variables = env
+                .iter()
+                .map(|(name, _)| (name.clone(), oath_execution::given::chooses_code(name)))
+                .collect();
+            // As it is run: another program by its name is another server.
+            *command = from.program.to_string_lossy().into_owned();
+            let files = match crate::editor_servers::files_of_project(
+                &from,
+                std::path::Path::new(folder),
+            ) {
+                Ok(files) => files,
+                Err(why) => return Ok(Err(why)),
+            };
+            run_of = oath_extensions::editor::RunOf {
+                shown: from.resolved(),
+                files,
+                arguments: (arguments.iter())
+                    .map(|one| {
+                        let value = one.value.expose_to_send().to_owned();
+                        (one.at, oath_core::secret::Secret::new(value))
+                    })
+                    .collect(),
+            };
+            // Those there are: one that may come is part of it once it does.
+            let mut told = from.clone();
+            told.of_project
+                .retain(|path| run_of.files.iter().any(|file| file.path == *path));
+            run = Some((from, std::path::PathBuf::from(folder)));
+            answer.run = Some(told);
+            answer.toolchains = (toolchain.folders().iter())
+                .map(|folder| folder.declared.clone())
+                .collect();
+        }
+        let key = match (
+            &self.state,
+            answer.variables.is_empty() && arguments.is_empty(),
+        ) {
+            (_, true) => [0; 32],
+            (Some(state), false) => match crate::editor_servers::values_key(state) {
+                Ok(key) => key,
+                Err(error) => {
+                    return Ok(Err(format!(
+                        "this host's key for its variables could not be read: {error}"
+                    )));
+                }
+            },
+            (None, false) => {
+                return Ok(Err("this host keeps no key for its variables".to_owned()));
+            }
+        };
+        let offered =
+            match oath_extensions::editor::offered(session_id, called, server, &key, &run_of) {
+                Ok(offered) => offered,
+                Err(refusal) => return Ok(Err(refusal.to_string())),
+            };
+        // A URL is recorded and shown, so it carries no credential: one
+        // belongs in a header.
+        if let FoundKind::Integration { config, .. } = &offered.found.kind
+            && let Some(url) = &config.url
+            && let Err(found) = oath_cognition::memory::secret::screen(url)
+        {
+            return Ok(Err(format!(
+                "its URL holds {}; an editor sends a credential in a header",
+                found.reason
+            )));
+        }
+        let find = || -> RuntimeResult<Extension> {
+            let (source, location) = (offered.found.source, &offered.found.location);
+            extension_repo::find(&self.db.reader()?, source, location)?.ok_or_else(|| {
+                crate::RuntimeError::Configuration("an editor's server was not recorded".into())
+            })
+        };
+        let before = extension_repo::find(
+            &self.db.reader()?,
+            offered.found.source,
+            &offered.found.location,
+        )?;
+        oath_extensions::sync::record(&self.db, &self.writer, self.clock.as_ref(), &offered.found)?;
+        let mut record = find()?;
+        if let Some(gateway) = &self.gateway {
+            // Another server under the name it had: the one that runs is not it.
+            if before.is_some_and(|before| before.identity.digest != record.identity.digest) {
+                gateway.stop_integration(record.id, "its editor offers another in its place");
+            }
+            gateway.hold_headers(session_id, record.id, offered.headers);
+            gateway.hold_local(
+                session_id,
+                record.id,
+                run.map(|(run, folder)| crate::gateway::EditorLocal {
+                    digest: record.identity.digest.clone(),
+                    files: run_of.files,
+                    home: (self.state.as_deref().zip(answer.home.as_deref()))
+                        .map(|(state, home)| crate::editor_servers::home_at(state, home)),
+                    variables: offered.variables,
+                    arguments,
+                    run,
+                    folder,
+                }),
+            );
+        }
+        // Enabled in this folder before, to the last value: it is not asked about again.
+        if let Some(folder) = folder
+            && !record.takes_part()
+            && let Some(known) = oath_store::repository::editor_server::enabled(
+                &self.db.reader()?,
+                folder,
+                &record.identity.digest,
+            )?
+        {
+            record = oath_extensions::enablement::enable_editor_server(
+                &self.db,
+                &self.writer,
+                self.clock.as_ref(),
+                record.id,
+                known.enabled_by,
+                None,
+                (folder, &answer.name, answer.home.as_deref()),
+                known.reach,
+            )?;
+            answer.reach = Some(known.reach);
+        }
+        Ok(Ok((offered.found, record)))
     }
 
     /// Stop every local server, as the host stops.
@@ -1380,6 +1557,14 @@ impl ExtensionHost {
                     if listed {
                         continue;
                     }
+                }
+                // A server of an editor's that ran and made room for another is
+                // not started for a listing either: with more than run at
+                // once, each would stop one to be listed again.
+                let ran = gateway.last_start(context.session_id, record.id)
+                    == Some(crate::gateway::Start::Ran);
+                if ran && !gateway.running(context.session_id, record.id) {
+                    continue;
                 }
                 // A session not kept fails the connection before anything is
                 // sent: its credential is asked for first.
@@ -3108,13 +3293,144 @@ fn withdraw_for_account_change(
     (withdrawn, batch)
 }
 
-/// What became of one server an editor offered.
+/// What a server an editor passed is in the folder it is passed for.
+#[derive(Debug, Default)]
+struct Editors {
+    /// The folder.
+    folder: String,
+    /// Its name, as its editor has it.
+    name: String,
+    /// What its home is called, where it has one.
+    home: Option<String>,
+}
+
+/// What became of one server an editor offered, and what its person is told of it.
 #[derive(Debug, Clone)]
 pub struct OfferedServer {
     /// Its name, as the editor gave it.
     pub name: String,
+    /// What it is called here, by an agent and in a command.
+    pub called: String,
     /// Its record, or why it was refused.
     pub outcome: Result<Extension, String>,
+    /// Its command, as the editor gave it; empty for a remote one.
+    pub command: Vec<String>,
+    /// Its address, for a remote one.
+    pub url: Option<String>,
+    /// Where it is run from, for a local one that was found.
+    pub run: Option<crate::editor_servers::RunFrom>,
+    /// The variables it is given, by name, and whether each says what code it loads.
+    pub variables: Vec<(String, bool)>,
+    /// Those it is not given, by name, and why.
+    pub left_out: Vec<(String, String)>,
+    /// What the folder that is its home is called, for a local one.
+    pub(crate) home: Option<String>,
+    /// What its person lets it do, once it is enabled.
+    pub reach: Option<oath_core::extension::EditorServerReach>,
+    /// The folders its person's settings show every command of theirs, as they declared them, for a local
+    /// one.
+    pub toolchains: Vec<String>,
+    /// Whether its process runs now, for a local one.
+    pub runs: bool,
+    /// How it last started, if it was to since it was offered as it is.
+    pub started: Option<crate::gateway::Start>,
+}
+
+impl OfferedServer {
+    fn of(server: &oath_extensions::editor::Server, called: &str) -> Self {
+        let (command, url) = match &server.transport {
+            EditorTransport::Stdio { command, args, .. } => (
+                std::iter::once(command).chain(args).cloned().collect(),
+                None,
+            ),
+            EditorTransport::Http { url, .. } => (Vec::new(), Some(url.clone())),
+        };
+        Self {
+            name: server.name.clone(),
+            called: called.to_owned(),
+            outcome: Err("it was not looked at".to_owned()),
+            command,
+            url,
+            run: None,
+            variables: Vec::new(),
+            left_out: Vec::new(),
+            home: None,
+            reach: None,
+            toolchains: Vec::new(),
+            runs: false,
+            started: None,
+        }
+    }
+}
+
+/// Leave in `variables` those a server is given, the last of two of one name, and say of each other in
+/// `left_out` why it is not.
+///
+/// # Errors
+///
+/// What there is too much of.
+fn kept_variables(
+    variables: &mut Vec<(String, oath_core::secret::Secret)>,
+    left_out: &mut Vec<(String, String)>,
+) -> Result<(), String> {
+    use oath_execution::given::{MAX_VALUE_BYTES, MAX_VALUES_BYTES, MAX_VARIABLES, check_name};
+    let mut kept: Vec<(String, oath_core::secret::Secret)> = Vec::new();
+    for (name, value) in variables.drain(..) {
+        let why = check_name(&name).err().or_else(|| {
+            let value = value.expose_to_send();
+            if value.contains('\0') {
+                Some("holds what no variable can")
+            } else {
+                (value.len() > MAX_VALUE_BYTES).then_some("is longer than one is given")
+            }
+        });
+        if let Some(why) = why {
+            left_out.push((name, why.to_owned()));
+            continue;
+        }
+        kept.retain(|(other, _)| *other != name);
+        kept.push((name, value));
+    }
+    let bytes: usize = kept
+        .iter()
+        .map(|(_, value)| value.expose_to_send().len())
+        .sum();
+    if kept.len() > MAX_VARIABLES || bytes > MAX_VALUES_BYTES {
+        return Err(format!(
+            "it is given more than {MAX_VARIABLES} variables, or more than {} KiB in them",
+            MAX_VALUES_BYTES / 1024
+        ));
+    }
+    *variables = kept;
+    Ok(())
+}
+
+/// Forget, as `by`, that the MCP server an editor calls `name` is let run in `folder`, for a host whose state
+/// is kept in `state`, and take away what it kept: for one no session open now has. Whether there was one.
+///
+/// # Errors
+///
+/// As [`oath_extensions::enablement::forget_editor_server`].
+pub fn forget_editor_server(
+    writer: &EventWriter,
+    clock: &dyn Clock,
+    by: oath_core::ids::PrincipalId,
+    (folder, name): (&str, &str),
+    state: &std::path::Path,
+) -> RuntimeResult<bool> {
+    let db = writer.database();
+    let known = oath_store::repository::editor_server::all(&db.reader()?)?;
+    let forgotten =
+        oath_extensions::enablement::forget_editor_server(db, writer, clock, by, (folder, name))?;
+    for one in known {
+        if one.folder == folder
+            && one.name == name
+            && let Some(home) = one.home
+        {
+            crate::editor_servers::forget_home(&crate::editor_servers::home_at(state, &home));
+        }
+    }
+    Ok(forgotten)
 }
 
 /// What an enable or a disable did.
@@ -3380,6 +3696,14 @@ impl ExtensionHost {
         expected: Option<&oath_core::artifact::ContentDigest>,
         visibility: Option<oath_core::plugin::ExportVisibility>,
     ) -> RuntimeResult<Enablement> {
+        // A server their editor passed is let do nothing beyond what it is run from, where nothing
+        // more is said.
+        if extension_repo::get(&self.db.reader()?, extension_id)?
+            .is_some_and(|record| record.source == oath_core::extension::ExtensionSource::Editor)
+        {
+            let nothing = oath_core::extension::EditorServerReach::default();
+            return self.enable_editor_server(extension_id, by, expected, nothing);
+        }
         let extension = oath_extensions::enablement::enable(
             &self.db,
             &self.writer,
@@ -3396,7 +3720,134 @@ impl ExtensionHost {
         })
     }
 
-    /// Disable `extension_id` as `by`, and write its project's lock.
+    /// Enable a server `extension_id`'s editor passed as `by`, to do what `reach` says: in every session of
+    /// its folder that has the same one, since it is for the folder that it is remembered. One that ran
+    /// doing something else is stopped, and starts again as it is next asked for.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::RuntimeError::Enablement`] naming what stopped it.
+    pub fn enable_editor_server(
+        &self,
+        extension_id: oath_core::ids::ExtensionId,
+        by: oath_core::ids::PrincipalId,
+        expected: Option<&oath_core::artifact::ContentDigest>,
+        reach: oath_core::extension::EditorServerReach,
+    ) -> RuntimeResult<Enablement> {
+        let record = extension_repo::get(&self.db.reader()?, extension_id)?
+            .ok_or_else(|| crate::RuntimeError::NotFound(format!("extension {extension_id}")))?;
+        let Editors { folder, name, home } = self.editors_own(&record)?.unwrap_or_default();
+        let enable = |id, expected: Option<&oath_core::artifact::ContentDigest>| {
+            oath_extensions::enablement::enable_editor_server(
+                &self.db,
+                &self.writer,
+                self.clock.as_ref(),
+                id,
+                by,
+                expected,
+                (&folder, &name, home.as_deref()),
+                reach,
+            )
+        };
+        let extension = enable(extension_id, expected)?;
+        let digest = &extension.identity.digest;
+        for (id, its, others) in self.offered_in(&folder)? {
+            if id != extension_id && others != *digest {
+                continue;
+            }
+            if id != extension_id {
+                enable(id, Some(digest))?;
+            }
+            if let Some(gateway) = &self.gateway {
+                gateway.forget_start(its, id);
+                if record.takes_part() || id != extension_id {
+                    gateway.stop_integration(id, "its person lets it do something else");
+                }
+            }
+        }
+        Ok(Enablement {
+            extension,
+            lock_failure: None,
+        })
+    }
+
+    /// Where `record`, a server an editor passed, is one: the folder its session works in, and its name as
+    /// its editor has it. `None` for another extension, or one whose editor passes it to no session here.
+    fn editors_own(&self, record: &Extension) -> RuntimeResult<Option<Editors>> {
+        let Some(session_id) = record.session_id else {
+            return Ok(None);
+        };
+        let Some(folder) = self.folder_of(session_id)? else {
+            return Ok(None);
+        };
+        let editors = (self.editors.read()).unwrap_or_else(std::sync::PoisonError::into_inner);
+        let name = editors.get(&session_id).and_then(|all| {
+            let one = all
+                .iter()
+                .find(|one| one.outcome.as_ref().is_ok_and(|its| its.id == record.id))?;
+            Some((one.name.clone(), one.home.clone()))
+        });
+        drop(editors);
+        let (name, home) = match name {
+            Some(known) => known,
+            // One of a session this host has not open is known by what was remembered of it, and else by
+            // what it is called here.
+            None => {
+                let digest = &record.identity.digest;
+                oath_store::repository::editor_server::enabled(&self.db.reader()?, &folder, digest)?
+                    .map_or_else(
+                        || (record.identity.name.clone(), None),
+                        |known| (known.name, known.home),
+                    )
+            }
+        };
+        Ok(Some(Editors { folder, name, home }))
+    }
+
+    /// Every server an editor passes a session of `folder` here: its record, its session and what it is.
+    fn offered_in(
+        &self,
+        folder: &str,
+    ) -> RuntimeResult<
+        Vec<(
+            oath_core::ids::ExtensionId,
+            SessionId,
+            oath_core::artifact::ContentDigest,
+        )>,
+    > {
+        let offered: Vec<(SessionId, Vec<(oath_extensions::Found, Extension)>)> =
+            (self.offered.read())
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .map(|(session, all)| (*session, all.clone()))
+                .collect();
+        let mut out = Vec::new();
+        for (session, all) in offered {
+            if self.folder_of(session)?.as_deref() == Some(folder) {
+                out.extend(
+                    all.into_iter()
+                        .map(|(_, record)| (record.id, session, record.identity.digest)),
+                );
+            }
+        }
+        Ok(out)
+    }
+
+    /// Every server a person let run that an editor passed, in whatever folder.
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    pub fn remembered_editor_servers(
+        &self,
+    ) -> RuntimeResult<Vec<oath_store::repository::editor_server::EnabledServer>> {
+        Ok(oath_store::repository::editor_server::all(
+            &self.db.reader()?,
+        )?)
+    }
+
+    /// Disable `extension_id` as `by`, and write its project's lock. A server an editor passed stops in
+    /// every session of its folder, whatever it was there, and is remembered there no more.
     ///
     /// # Errors
     ///
@@ -3406,18 +3857,59 @@ impl ExtensionHost {
         extension_id: oath_core::ids::ExtensionId,
         by: oath_core::ids::PrincipalId,
     ) -> RuntimeResult<Enablement> {
-        let extension = oath_extensions::enablement::disable(
-            &self.db,
-            &self.writer,
-            self.clock.as_ref(),
-            extension_id,
-            by,
-        )?;
-        // Its servers running now stop, their own grants revoked first, so
-        // nothing it was granted at a launch outlives the person's act.
-        if let Some(gateway) = &self.gateway {
-            gateway.stop_integration(extension_id, "its integration was disabled by its person");
+        let record = extension_repo::get(&self.db.reader()?, extension_id)?;
+        let is_an_editors = (record.as_ref())
+            .is_some_and(|record| record.source == oath_core::extension::ExtensionSource::Editor);
+        let editors = match record.filter(|_| is_an_editors) {
+            Some(record) => self.editors_own(&record)?,
+            None => None,
+        };
+        let mut all = vec![extension_id];
+        let mut homes = Vec::new();
+        if let Some(Editors { folder, name, .. }) = &editors {
+            for (id, ..) in self.offered_in(folder)? {
+                let Some(other) = extension_repo::get(&self.db.reader()?, id)? else {
+                    continue;
+                };
+                let same = self
+                    .editors_own(&other)?
+                    .is_some_and(|its| its.name == *name);
+                if same && !all.contains(&id) {
+                    all.push(id);
+                }
+            }
+            if let Some(state) = self.state.as_deref() {
+                homes = (self.remembered_editor_servers()?.into_iter())
+                    .filter(|one| one.folder == *folder && one.name == *name)
+                    .filter_map(|one| one.home)
+                    .map(|home| crate::editor_servers::home_at(state, &home))
+                    .collect();
+            }
         }
+        let mut disabled = None;
+        for id in all {
+            let extension = oath_extensions::enablement::disable(
+                &self.db,
+                &self.writer,
+                self.clock.as_ref(),
+                id,
+                by,
+                (editors.as_ref()).map(|its| (its.folder.as_str(), its.name.as_str())),
+            )?;
+            // Its servers running now stop, their own grants revoked first, so
+            // nothing it was granted at a launch outlives the person's act.
+            if let Some(gateway) = &self.gateway {
+                gateway.stop_integration(id, "its integration was disabled by its person");
+            }
+            if id == extension_id {
+                disabled = Some(extension);
+            }
+        }
+        // What it kept goes with it, while nothing of it can be another's.
+        for home in homes {
+            crate::editor_servers::forget_home(&home);
+        }
+        let extension = disabled.expect("the one named is disabled first");
         let lock_failure = self.relock(&extension)?;
         Ok(Enablement {
             extension,

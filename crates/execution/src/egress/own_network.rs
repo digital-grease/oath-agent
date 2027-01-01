@@ -205,9 +205,114 @@ pub fn is_this_computer(address: IpAddr) -> bool {
     std::net::UdpSocket::bind((address, 0)).is_ok()
 }
 
+/// Where an address is, seen from this computer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Near {
+    /// This computer's own.
+    Here,
+    /// On a network this computer is on, reached with no router between: another machine in the same
+    /// house, though its address be one the whole internet may reach.
+    Beside,
+    /// Anywhere else.
+    Away,
+}
+
+/// Where `address` is, as this computer's interfaces and its routes have it now.
+#[must_use]
+pub fn near(address: IpAddr) -> Near {
+    let address = canonical(address);
+    if is_this_computer(address) {
+        return Near::Here;
+    }
+    let read = |of: &str| std::fs::read_to_string(of).unwrap_or_default();
+    let beside = match address {
+        IpAddr::V4(address) => on_link_v4(&read("/proc/net/route"), address),
+        IpAddr::V6(address) => on_link_v6(&read("/proc/net/ipv6_route"), address),
+    };
+    if beside { Near::Beside } else { Near::Away }
+}
+
+/// How much of an address is the same on one network of a house's, at the least. **Provisional**: what is
+/// wider is a tunnel's, which a way to everywhere may be laid as, `0.0.0.0/1` and `2000::/3`.
+const LEAST_OF_V4: u32 = 16;
+const LEAST_OF_V6: u32 = 48;
+
+/// Whether one of `routes`, `/proc/net/route`'s lines, leads to `address` with no gateway: each names its
+/// interface, its destination, its gateway, and its mask in the eighth, in this machine's own order.
+fn on_link_v4(routes: &str, address: std::net::Ipv4Addr) -> bool {
+    // The kernel prints each as this machine holds it, its first byte the address's first.
+    let number = |text: &str| {
+        let held = u32::from_str_radix(text, 16).ok()?;
+        Some(u32::from_be_bytes(held.to_ne_bytes()))
+    };
+    routes.lines().skip(1).any(|line| {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        let [_, to, gateway, _, _, _, _, mask, ..] = fields[..] else {
+            return false;
+        };
+        let (Some(to), Some(0), Some(mask)) = (number(to), number(gateway), number(mask)) else {
+            return false;
+        };
+        mask.leading_ones() >= LEAST_OF_V4 && u32::from(address) & mask == to
+    })
+}
+
+/// Whether one of `routes`, `/proc/net/ipv6_route`'s lines, leads to `address` with no gateway: each names
+/// its destination, how much of it counts, a source and its, and then the gateway.
+fn on_link_v6(routes: &str, address: std::net::Ipv6Addr) -> bool {
+    routes.lines().any(|line| {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        let [to, length, _, _, gateway, ..] = fields[..] else {
+            return false;
+        };
+        let to = u128::from_str_radix(to, 16);
+        let length = u32::from_str_radix(length, 16);
+        let (Ok(to), Ok(length @ LEAST_OF_V6..=128)) = (to, length) else {
+            return false;
+        };
+        let by_none = gateway.bytes().all(|b| b == b'0');
+        by_none && (u128::from(address) ^ to) >> (128 - length) == 0
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Another machine of the house is known for one by the routes, whatever its address; what is behind
+    // a router is not, nor what only the way to everywhere else leads to.
+    #[test]
+    fn a_machine_beside_this_one_is_known_by_the_routes_whatever_its_address() {
+        let v4 = |to: [u8; 4], gateway: [u8; 4], mask: [u8; 4]| {
+            let hex = |of: [u8; 4]| format!("{:08X}", u32::from_ne_bytes(of));
+            format!(
+                "eth0\t{}\t{}\t0001\t0\t0\t0\t{}\t0\t0\t0\n",
+                hex(to),
+                hex(gateway),
+                hex(mask)
+            )
+        };
+        let routes = format!(
+            "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n{}{}{}",
+            v4([0, 0, 0, 0], [93, 184, 215, 1], [0, 0, 0, 0]),
+            v4([93, 184, 215, 0], [0, 0, 0, 0], [255, 255, 255, 0]),
+            // A tunnel's way to half of everywhere.
+            v4([0, 0, 0, 0], [0, 0, 0, 0], [128, 0, 0, 0]),
+        );
+        let on = |address: &str| on_link_v4(&routes, address.parse().unwrap());
+        assert!(on("93.184.215.14") && !on("93.184.216.14") && !on("8.8.8.8"));
+        let routes = "20010db8000100020000000000000000 40 00000000000000000000000000000000 00 \
+                      00000000000000000000000000000000 00000400 00000001 00000000 00000001 eth0\n\
+                      20010db8000100000000000000000000 30 00000000000000000000000000000000 00 \
+                      fe800000000000000000000000000001 00000400 00000001 00000000 00000003 eth0\n\
+                      20000000000000000000000000000000 03 00000000000000000000000000000000 00 \
+                      00000000000000000000000000000000 00000400 00000001 00000000 00000001 tun0\n\
+                      00000000000000000000000000000000 00 00000000000000000000000000000000 00 \
+                      00000000000000000000000000000000 ffffffff 00000001 00000000 00200200 lo\n";
+        let on = |address: &str| on_link_v6(routes, address.parse().unwrap());
+        assert!(on("2001:db8:1:2::5") && !on("2001:db8:1:3::5") && !on("2001:db9::1"));
+        assert_eq!(near("127.0.0.1".parse().unwrap()), Near::Here);
+    }
 
     #[derive(Debug)]
     struct Names(HashMap<&'static str, Vec<IpAddr>>);

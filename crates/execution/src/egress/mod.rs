@@ -98,6 +98,7 @@ use oath_core::time::{Clock, Timestamp};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{UnixListener, UnixStream};
 
+use self::own_network::Near;
 use self::relay::{Budget, Direction, Ended};
 use self::request::{Request, Target};
 use self::resolve::{Connector, DirectConnector, Resolver, SystemResolver};
@@ -297,6 +298,18 @@ pub trait EgressSink: Send + Sync {
     fn finished(&self, summary: &EgressSummary);
 }
 
+/// What policy denies of a way out that is open to any site or any machine: nobody was asked about each
+/// place it leads to, so each is judged as it is reached.
+pub trait DeniedPlaces: Send + Sync {
+    /// Whether a rule denies `requested`, or `address`, where that was found to be. Where `requested` is an
+    /// address itself, a rule that denies a name cannot be judged, and is taken to deny it.
+    fn denies(&self, requested: &NetworkDestination, address: IpAddr) -> bool;
+}
+
+/// How often what is open on a way out that is open is judged again by the rules. **Provisional**: a
+/// person who says no sees it hold as soon as they look.
+const JUDGED_AGAIN: Duration = Duration::from_secs(2);
+
 /// Where one process may connect.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Reach {
@@ -307,6 +320,8 @@ pub struct Reach {
     pub local_network: Vec<NetworkDestination>,
     /// What its pages may load besides, for a browser of the host's.
     pub loads: Loads,
+    /// What it may reach whatever it is called, for a server its person's editor passed.
+    pub open: oath_core::egress::OpenNetwork,
 }
 
 /// What the pages of a browser may load from hosts nobody was asked about.
@@ -336,6 +351,7 @@ impl Reach {
     fn covers(&self, requested: &NetworkDestination, had: bool) -> bool {
         covered(&self.destinations, requested)
             || covered(&self.local_network, requested)
+            || !self.open.is_shut()
             || match self.loads {
                 Loads::Nothing => false,
                 Loads::Anything => true,
@@ -351,9 +367,25 @@ impl Reach {
         &self,
         requested: &NetworkDestination,
         addresses: &[IpAddr],
+        near: fn(IpAddr) -> Near,
     ) -> Result<Vec<IpAddr>, Option<IpAddr>> {
-        let public = covered(&self.destinations, requested) || self.loads != Loads::Nothing;
-        if !covered(&self.local_network, requested) {
+        // Nobody was asked about a place an open way leads to: never this computer, by any address of
+        // its, nor by the web's what is beside it.
+        let named =
+            covered(&self.destinations, requested) || covered(&self.local_network, requested);
+        if !self.open.is_shut()
+            && !named
+            && let Some(refused) = addresses.iter().find(|address| match near(**address) {
+                Near::Here => true,
+                Near::Beside => !self.open.own_network,
+                Near::Away => false,
+            })
+        {
+            return Err(Some(*refused));
+        }
+        let public =
+            covered(&self.destinations, requested) || self.loads != Loads::Nothing || self.open.web;
+        if !covered(&self.local_network, requested) && !self.open.own_network {
             return match addresses.iter().find(|a| address::refused(**a).is_some()) {
                 Some(refused) => Err(Some(*refused)),
                 None => Ok(addresses.to_vec()),
@@ -365,13 +397,14 @@ impl Reach {
             .filter(|address| {
                 (public && address::refused(*address).is_none())
                     || (oath_core::address::on_own_network(*address)
-                        && own_network::one(address::canonical(*address)).is_ok_and(|range| {
-                            let port = requested.port();
-                            covered(
-                                &self.local_network,
-                                &NetworkDestination::AddressRange { range, port },
-                            )
-                        }))
+                        && (self.open.own_network
+                            || own_network::one(address::canonical(*address)).is_ok_and(|range| {
+                                let port = requested.port();
+                                covered(
+                                    &self.local_network,
+                                    &NetworkDestination::AddressRange { range, port },
+                                )
+                            })))
             })
             .collect();
         if reached.is_empty() {
@@ -395,6 +428,8 @@ pub struct EgressHost {
     resolver: Arc<dyn Resolver>,
     /// Where names on its person's own network were found.
     own_network: own_network::OwnNetwork,
+    /// Where an address is, seen from this computer.
+    near: fn(IpAddr) -> Near,
     connector: Arc<dyn Connector>,
     limits: EgressLimits,
     /// The host's certificate authority, for a process holding a stand-in;
@@ -476,6 +511,7 @@ impl EgressHost {
             authority: None,
             roots: OnceLock::new(),
             bundle: Mutex::new(None),
+            near: own_network::near,
         }
     }
 
@@ -549,6 +585,7 @@ impl EgressHost {
             forwarder,
             directory: OnceLock::new(),
             own_network: own_network::OwnNetwork::new(Arc::clone(&resolver)),
+            near: own_network::near,
             resolver,
             connector,
             limits,
@@ -556,6 +593,15 @@ impl EgressHost {
             roots: OnceLock::new(),
             bundle: Mutex::new(None),
         }
+    }
+
+    /// The same, for a test: an address is where `near` says.
+    #[cfg(any(test, feature = "egress-test-seam"))]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_near(mut self, near: fn(IpAddr) -> Near) -> Self {
+        self.near = near;
+        self
     }
 
     /// This host's own directory of sockets, made `0700` at its first use:
@@ -616,7 +662,32 @@ impl EgressHost {
         sink: Arc<dyn EgressSink>,
         stand_ins: stand_in::StandIns,
     ) -> io::Result<EgressGateway> {
-        self.start(process, reach.into(), clock, sink, stand_ins, self.limits)
+        self.start(
+            process,
+            reach.into(),
+            clock,
+            sink,
+            stand_ins,
+            self.limits,
+            None,
+        )
+    }
+
+    /// Start `process`'s gateway where its reach is open, each place it leads to judged by `denied`.
+    ///
+    /// # Errors
+    ///
+    /// Returns why its socket could not be made.
+    pub fn open_openly(
+        &self,
+        process: ProcessId,
+        reach: Reach,
+        clock: Arc<dyn Clock>,
+        sink: Arc<dyn EgressSink>,
+        denied: Arc<dyn DeniedPlaces>,
+    ) -> io::Result<EgressGateway> {
+        let none = stand_in::StandIns::none();
+        self.start(process, reach, clock, sink, none, self.limits, Some(denied))
     }
 
     /// Start the gateway of a browser, which is held to a browser's limits and may be
@@ -633,9 +704,10 @@ impl EgressHost {
         sink: Arc<dyn EgressSink>,
     ) -> io::Result<EgressGateway> {
         let none = stand_in::StandIns::none();
-        self.start(process, reach, clock, sink, none, BROWSER_LIMITS)
+        self.start(process, reach, clock, sink, none, BROWSER_LIMITS, None)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn start(
         &self,
         process: ProcessId,
@@ -644,7 +716,15 @@ impl EgressHost {
         sink: Arc<dyn EgressSink>,
         stand_ins: stand_in::StandIns,
         limits: EgressLimits,
+        denied: Option<Arc<dyn DeniedPlaces>>,
     ) -> io::Result<EgressGateway> {
+        // An open way out with nothing to judge it by is shut.
+        let reach = Reach {
+            open: denied
+                .as_ref()
+                .map_or_else(Default::default, |_| reach.open),
+            ..reach
+        };
         let directory = self.directory().map_err(io::Error::other)?;
         let (termination, authority_bundle) = if stand_ins.is_empty() {
             (None, None)
@@ -678,10 +758,12 @@ impl EgressHost {
         let shared = Arc::new(Shared {
             termination,
             reach: Mutex::new(reach),
+            denied,
             pins: Mutex::default(),
             told: tokio::sync::watch::Sender::new(()),
             resolver: Arc::clone(&self.resolver),
             connector: Arc::clone(&self.connector),
+            near: self.near,
             limits,
             clock,
             sink,
@@ -1005,12 +1087,15 @@ struct Shared {
     termination: Option<terminate::Termination>,
     /// Told more as it runs, for a browser; fixed for every other process.
     reach: Mutex<Reach>,
+    /// What policy denies of it, where it is open.
+    denied: Option<Arc<dyn DeniedPlaces>>,
     /// The machines known by their own certificate, by name and port, likewise.
     pins: Mutex<std::collections::HashMap<(String, u16), certificate::Pin>>,
     /// Marked as either is changed, by which what is open and no longer let is ended.
     told: tokio::sync::watch::Sender<()>,
     resolver: Arc<dyn Resolver>,
     connector: Arc<dyn Connector>,
+    near: fn(IpAddr) -> Near,
     limits: EgressLimits,
     clock: Arc<dyn Clock>,
     sink: Arc<dyn EgressSink>,
@@ -1042,6 +1127,7 @@ enum Reason {
     StandInElsewhere,
     StandInRevoked,
     ServerNotVerified,
+    DeniedByRule,
 }
 
 impl Reason {
@@ -1055,6 +1141,7 @@ impl Reason {
             Self::StandInElsewhere => EgressDenialReason::StandInElsewhere,
             Self::StandInRevoked => EgressDenialReason::StandInRevoked,
             Self::ServerNotVerified => EgressDenialReason::ServerNotVerified,
+            Self::DeniedByRule => EgressDenialReason::DeniedByRule,
         }
     }
 
@@ -1085,6 +1172,12 @@ impl Reason {
                 502,
                 "Bad Gateway",
                 "the server's certificate could not be verified, for",
+            ),
+            Self::DeniedByRule => (
+                403,
+                "Forbidden",
+                "a rule of the person's or this computer's denies it, or denies a name that an \
+                 address asked for by itself may be",
             ),
         }
     }
@@ -1420,18 +1513,20 @@ impl Shared {
             }
         };
         // Every address checked before any is used.
-        let reached = self.reach().reached(&requested, &addresses);
+        let reached = (self.reach())
+            .reached(&requested, &addresses, self.near)
+            .map_err(|refused| (Reason::AddressRefused, refused))
+            .and_then(|reached| {
+                self.but_what_is_denied(&requested, reached)
+                    .map_err(|refused| (Reason::DeniedByRule, refused))
+            });
         let addresses = match reached {
             Ok(addresses) => addresses,
-            Err(refused) => {
-                self.refuse(&host, port, Reason::AddressRefused, refused);
+            Err((reason, refused)) => {
+                self.refuse(&host, port, reason, refused);
                 drop(established);
-                self.answer(
-                    &mut stream,
-                    Reason::AddressRefused,
-                    &format!("{host}:{port}"),
-                )
-                .await;
+                self.answer(&mut stream, reason, &format!("{host}:{port}"))
+                    .await;
                 return;
             }
         };
@@ -1443,11 +1538,11 @@ impl Shared {
                 .connect(to, self.limits.connect_timeout)
                 .await
             {
-                server = Some(connected);
+                server = Some((connected, to.ip()));
                 break;
             }
         }
-        let Some(mut server) = server else {
+        let Some((mut server, at)) = server else {
             tracing::debug!(%host, port, "the egress gateway could not reach a granted destination");
             drop(established);
             self.close_answered(
@@ -1571,13 +1666,13 @@ impl Shared {
                     pending,
                     eof: false,
                 };
-                let ended = self.tunnel(searched, server, &host, port).await;
+                let ended = self.tunnel(searched, server, &host, port, at).await;
                 if found.load(Ordering::SeqCst) {
                     self.refuse(&host, port, Reason::StandInElsewhere, None);
                 }
                 ended
             }
-            (Ended::Closed, None) => self.tunnel(stream, server, &host, port).await,
+            (Ended::Closed, None) => self.tunnel(stream, server, &host, port, at).await,
             (ended, _) => ended,
         };
         if matches!(ended, Ended::Exhausted(_)) {
@@ -1628,7 +1723,9 @@ impl Shared {
         let counted = |direction: Direction, n: u64| self.counted(host, port, direction, n);
         let idle = self.limits.idle;
         let relayed = relay::relay(browser, machine, &self.budget, idle, &counted);
-        let ended = self.while_let(relayed, self.lets_go_on(host, port)).await;
+        let ended = self
+            .while_let(relayed, self.lets_go_on(host, port, None))
+            .await;
         if matches!(ended, Ended::Exhausted(_)) {
             self.refuse(host, port, Reason::LimitReached, None);
         }
@@ -1642,6 +1739,7 @@ impl Shared {
         server: tokio::net::TcpStream,
         host: &str,
         port: u16,
+        at: IpAddr,
     ) -> Ended
     where
         C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
@@ -1649,10 +1747,30 @@ impl Shared {
         let counted = |direction: Direction, n: u64| self.counted(host, port, direction, n);
         let relayed = relay::relay(client, server, &self.budget, self.limits.idle, &counted);
         // One that began before its machine was known by its certificate is held to none.
-        let goes_on = self.lets_go_on(host, port);
+        let goes_on = self.lets_go_on(host, port, Some(at));
         let is_let =
             || goes_on() && !(self.pins()).contains_key(&(host.to_ascii_lowercase(), port));
         self.while_let(relayed, is_let).await
+    }
+
+    /// `addresses`, where `requested` is, without those a rule denies; or the one that leaves none.
+    fn but_what_is_denied(
+        &self,
+        requested: &NetworkDestination,
+        addresses: Vec<IpAddr>,
+    ) -> Result<Vec<IpAddr>, Option<IpAddr>> {
+        let Some(denied) = &self.denied else {
+            return Ok(addresses);
+        };
+        let first = addresses.first().copied();
+        let left: Vec<IpAddr> = (addresses.into_iter())
+            .filter(|address| !denied.denies(requested, *address))
+            .collect();
+        if left.is_empty() {
+            Err(first)
+        } else {
+            Ok(left)
+        }
     }
 
     fn pins(
@@ -1664,7 +1782,8 @@ impl Shared {
     /// Whether what is open to `host` and `port` may stay so, asked as often as what this was told
     /// changes: to a machine of a person's own network, for as long as it is let as one, whatever
     /// pages may load of the web.
-    fn lets_go_on(&self, host: &str, port: u16) -> impl Fn() -> bool {
+    /// And, where its way out is open, to any place for as long as no rule denies it, `at` where it is.
+    fn lets_go_on(&self, host: &str, port: u16, at: Option<IpAddr>) -> impl Fn() -> bool {
         let target = host
             .parse()
             .map_or_else(|_| Target::Name(host.to_owned()), Target::Address);
@@ -1674,6 +1793,11 @@ impl Shared {
         let was_near = is_near(&self.reach());
         move || {
             let reach = self.reach();
+            if let (Some(denied), Some(to), Some(at)) = (&self.denied, &to, at)
+                && denied.denies(to, at)
+            {
+                return false;
+            }
             to.as_ref().is_some_and(|to| {
                 if was_near {
                     covered(&reach.local_network, to)
@@ -1692,9 +1816,12 @@ impl Shared {
     ) -> Ended {
         let mut told = self.told.subscribe();
         tokio::pin!(relayed);
+        // Nothing tells it of a rule made meanwhile, so where rules are what it is judged by it looks.
+        let looks_again = self.denied.is_some();
         while is_let() {
             tokio::select! {
                 ended = &mut relayed => return ended,
+                () = tokio::time::sleep(JUDGED_AGAIN), if looks_again => {}
                 changed = told.changed() => if changed.is_err() {
                     return relayed.await;
                 },
@@ -1704,11 +1831,29 @@ impl Shared {
     }
 }
 
+/// Whether `name`'s last part is a number, in tens, in eights or in sixteens.
+fn ends_in_a_number(name: &str) -> bool {
+    let last = name
+        .trim_end_matches('.')
+        .rsplit('.')
+        .next()
+        .unwrap_or_default();
+    let lowered = last.to_ascii_lowercase();
+    let digits = lowered.strip_prefix("0x");
+    digits.map_or_else(
+        || !lowered.is_empty() && lowered.bytes().all(|b| b.is_ascii_digit()),
+        |digits| digits.bytes().all(|b| b.is_ascii_hexdigit()),
+    )
+}
+
 /// What `target:port` asks for, as a destination a grant could cover;
 /// `None` for what no grant names.
 fn requested(target: &Target, port: u16) -> Option<NetworkDestination> {
     let port = Port::new(port).ok()?;
     Some(match target {
+        // An address written some other way, `0x5d.184.215.14` or `1572395790`, which a resolver reads as
+        // one and no rule does: no name of a site's ends so.
+        Target::Name(name) if ends_in_a_number(name) => return None,
         Target::Name(name) => NetworkDestination::Host {
             // Of one label too, which only a grant of a person's own network
             // covers.
@@ -1985,6 +2130,83 @@ impl EgressSink for LedgerSink {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A server let reach the web reaches no machine of its person's own network, one let reach that no
+    // site, and neither this computer itself or a cloud's own address, whatever name leads there.
+    #[test]
+    fn what_is_let_reach_the_web_or_an_own_network_reaches_that_alone() {
+        let (public, own, here, metadata) = (
+            "93.184.216.34".parse::<IpAddr>().unwrap(),
+            "192.168.1.13".parse::<IpAddr>().unwrap(),
+            "127.0.0.1".parse::<IpAddr>().unwrap(),
+            "169.254.169.254".parse::<IpAddr>().unwrap(),
+        );
+        let asked = NetworkDestination::Host {
+            host: HostName::on_own_network("somewhere.example").unwrap(),
+            port: Port::new(443).unwrap(),
+        };
+        // This computer, and another of the same house, at addresses the whole internet may reach.
+        fn near(address: IpAddr) -> Near {
+            match address.to_string().as_str() {
+                "93.184.216.5" | "192.168.1.2" => Near::Here,
+                "93.184.216.9" | "192.168.1.13" => Near::Beside,
+                _ => Near::Away,
+            }
+        }
+        let [this, mine, beside] =
+            ["93.184.216.5", "192.168.1.2", "93.184.216.9"].map(|at| at.parse().unwrap());
+        let reached = |web, own_network, addresses: &[IpAddr]| {
+            let reach = Reach {
+                open: oath_core::egress::OpenNetwork { web, own_network },
+                ..Reach::default()
+            };
+            let covered = reach.covers(&asked, false);
+            covered
+                .then(|| reach.reached(&asked, addresses, near).ok())
+                .flatten()
+        };
+        for (web, own_network, may) in [
+            (false, false, [false, false]),
+            (true, false, [true, false]),
+            (false, true, [false, true]),
+            (true, true, [true, true]),
+        ] {
+            assert_eq!(reached(web, own_network, &[public]).is_some(), may[0]);
+            assert_eq!(reached(web, own_network, &[own]).is_some(), may[1]);
+            let house = reached(web, own_network, &[beside]).is_some();
+            assert_eq!(house, web && own_network, "a machine of the house");
+            for never in [here, metadata, this, mine] {
+                assert_eq!(reached(web, own_network, &[never]), None, "{never}");
+            }
+        }
+        assert_eq!(
+            reached(true, false, &[public, own]),
+            None,
+            "a name at both is refused whole"
+        );
+        assert_eq!(reached(false, true, &[public, own]), Some(vec![own]));
+    }
+
+    // An address is one however it is written, and is never taken for a name.
+    #[test]
+    fn an_address_written_as_a_number_is_no_name() {
+        for written in [
+            "0x5d.0xb8.0xd8.0x22",
+            "1572395790",
+            "0135.0270.0330.042",
+            "93.184.55330",
+            "a.0x",
+        ] {
+            let asked = requested(&Target::Name(written.to_owned()), 443);
+            assert_eq!(asked, None, "{written}");
+        }
+        for name in ["example.com", "nas", "x1.y2", "0x.example"] {
+            assert!(
+                requested(&Target::Name(name.to_owned()), 443).is_some(),
+                "{name}"
+            );
+        }
+    }
 
     #[test]
     fn a_hosts_directory_name_reads_back_only_as_a_host_writes_it() {

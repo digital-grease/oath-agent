@@ -913,6 +913,45 @@ impl From<MemoryKindArg> for oath_protocol::dto::MemoryKind {
     }
 }
 
+/// What a server your editor passed may do, beside running in its sandbox.
+#[derive(Debug, Clone, Copy, clap::Args)]
+struct ServerReachArgs {
+    /// Let a server your editor passed read its session's folder, and what its command names.
+    #[arg(long)]
+    read: bool,
+    /// Let it write in its session's folder, which it then reads too.
+    #[arg(long)]
+    write: bool,
+    /// Let it reach any site of the web.
+    #[arg(long)]
+    web: bool,
+    /// Let it reach any machine of your own network.
+    #[arg(long)]
+    own_network: bool,
+}
+
+impl ServerReachArgs {
+    /// What was said of it; none where nothing was.
+    const fn given(self) -> Option<oath_protocol::dto::EditorServerReach> {
+        let Self {
+            read,
+            write,
+            web,
+            own_network,
+        } = self;
+        if read || write || web || own_network {
+            Some(oath_protocol::dto::EditorServerReach {
+                read,
+                write,
+                web,
+                own_network,
+            })
+        } else {
+            None
+        }
+    }
+}
+
 #[derive(Debug, Subcommand)]
 enum ExtensionCommand {
     /// Install the executable skill in a directory: copy it into the data
@@ -972,6 +1011,19 @@ enum ExtensionCommand {
         /// The integration, by its configured name.
         integration: String,
     },
+    /// The MCP servers your editors passed that you let run, each in its folder, and what you let it do there:
+    /// it runs unasked whenever an editor passes the same one in a session of that folder.
+    ///
+    /// With `--forget`, the one of that name is no longer let run in this folder, or in `--folder`, and what
+    /// it kept there is taken away. One that runs now is stopped in its editor, with `/servers disable`.
+    Servers {
+        /// Forget this one, by its name as its editor has it.
+        #[arg(long, value_name = "NAME")]
+        forget: Option<String>,
+        /// The folder it is let run in, where it is not this one.
+        #[arg(long, requires = "forget", value_name = "FOLDER")]
+        folder: Option<PathBuf>,
+    },
     /// Enable an extension at the digest it has now: a project's executable
     /// skill or MCP server takes part only once a person enables it, and its
     /// digest is pinned in the project's `.oath/extensions.lock`.
@@ -987,6 +1039,8 @@ enum ExtensionCommand {
         /// default, or `safe`. Never the full trace.
         #[arg(long, value_enum)]
         visibility: Option<TraceVisibilityArg>,
+        #[command(flatten)]
+        reach: ServerReachArgs,
     },
     /// Disable an extension.
     Disable {
@@ -3384,6 +3438,9 @@ fn run(cli: &Cli) -> Result<(), CliError> {
         // An integration's held-back tools, listed and accepted: the
         // integration found by its name in the listing, through the daemon or
         // in this process, as every extension command is.
+        Command::Extension(ExtensionCommand::Servers { forget, folder }) => {
+            editor_servers(cli, forget.as_deref(), folder.as_deref())
+        }
         Command::Extension(ExtensionCommand::Tools {
             action,
             integration,
@@ -3447,7 +3504,9 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                     extension,
                     digest,
                     visibility,
+                    reach,
                 } => Request::ExtensionEnable(oath_protocol::command::ExtensionEnableParams {
+                    reach: reach.given(),
                     extension_id: *extension,
                     digest: digest.clone(),
                     visibility: visibility.map(Into::into),
@@ -3463,6 +3522,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                     })
                 }
                 ExtensionCommand::Install { .. }
+                | ExtensionCommand::Servers { .. }
                 | ExtensionCommand::Login { .. }
                 | ExtensionCommand::Logout { .. }
                 | ExtensionCommand::Tools { .. } => unreachable!("answered above"),
@@ -5353,6 +5413,75 @@ fn required_model(run: &RunArgs) -> Result<ModelSource, CliError> {
         refuse_without_a_deployment(true)?;
     }
     Ok(model)
+}
+
+/// `oath extension servers`: the servers a person's editors passed that they let run, or `forget` one of
+/// them in `folder`.
+fn editor_servers(
+    cli: &Cli,
+    forget: Option<&str>,
+    folder: Option<&std::path::Path>,
+) -> Result<(), CliError> {
+    use oath_core::text::reveal;
+    let db = Arc::new(open_database(cli)?);
+    if let Some(name) = forget {
+        let folder = match folder {
+            Some(folder) => folder.to_path_buf(),
+            None => std::env::current_dir().unwrap_or_default(),
+        };
+        // One that is gone is named as it was.
+        let folder = std::fs::canonicalize(&folder).unwrap_or(folder);
+        let folder = folder.to_string_lossy();
+        let writer = EventWriter::new(Arc::clone(&db), Arc::new(SystemClock), 16);
+        let state = paths::data_dir(cli.data_dir.clone()).ok_or(CliError::NoDataDirectory)?;
+        let forgotten = oath_runtime::extensions::forget_editor_server(
+            &writer,
+            &SystemClock,
+            oath_core::principal::LOCAL_USER,
+            (&folder, name),
+            &state,
+        )
+        .map_err(CliError::Runtime)?;
+        if forgotten {
+            println!(
+                "{} no longer runs in {} unasked",
+                reveal(name),
+                reveal(&folder)
+            );
+        } else {
+            println!(
+                "no server called {} is let run in {}: `oath extension servers` lists them",
+                reveal(name),
+                reveal(&folder)
+            );
+        }
+        return Ok(());
+    }
+    let reader = db.reader().map_err(CliError::Store)?;
+    let all = oath_store::repository::editor_server::all(&reader).map_err(CliError::Store)?;
+    if all.is_empty() {
+        println!("you let no MCP server of an editor's run");
+    }
+    for one in all {
+        let may: Vec<&str> = [
+            (one.reach.read || one.reach.write, "read the project"),
+            (one.reach.write, "write in it"),
+            (one.reach.web, "reach the web"),
+            (one.reach.own_network, "reach your own network"),
+        ]
+        .into_iter()
+        .filter_map(|(may, what)| may.then_some(what))
+        .collect();
+        let may = if may.is_empty() {
+            "nothing more than it is run from".to_owned()
+        } else {
+            may.join(", ")
+        };
+        println!("{}  in {}", reveal(&one.name), reveal(&one.folder));
+        println!("    may: {may}");
+        println!("    {}", one.digest);
+    }
+    Ok(())
 }
 
 pub(crate) fn open_database(cli: &Cli) -> Result<Database, CliError> {

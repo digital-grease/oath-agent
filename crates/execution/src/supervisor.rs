@@ -159,6 +159,9 @@ pub struct Elevated {
     pub loads: crate::egress::Loads,
     /// The folder a browser and its host pass files by.
     pub files: Option<PathBuf>,
+    /// What its person gave a server their editor passed; `None` for every other process. Its sandbox
+    /// has the person's toolchain too, which is where such a server's program is found.
+    pub given: Option<crate::given::Given>,
 }
 
 impl Elevated {
@@ -171,7 +174,9 @@ impl Elevated {
     /// Whether anything outside its sandbox is reached through a gateway.
     #[must_use]
     pub fn has_network(&self) -> bool {
-        self.browser.is_some() || !(self.destinations.is_empty() && self.local_network.is_empty())
+        self.browser.is_some()
+            || !(self.destinations.is_empty() && self.local_network.is_empty())
+            || (self.given.as_ref()).is_some_and(|given| !given.network.is_shut())
     }
 
     /// Whether it holds nothing of its own.
@@ -182,6 +187,7 @@ impl Elevated {
             && self.secrets.is_empty()
             && self.stand_ins.is_empty()
             && self.secret_paths.is_empty()
+            && self.given.is_none()
     }
 
     /// The scrubber for what a process holding these prints: each value and
@@ -190,6 +196,10 @@ impl Elevated {
     /// besides.
     #[must_use]
     pub fn scrubber(&self) -> crate::scrub::Scrubber {
+        // A server of an editor's holds nothing else.
+        if let Some(given) = &self.given {
+            return given.scrubber();
+        }
         crate::scrub::Scrubber::for_values(
             self.secrets
                 .iter()
@@ -210,6 +220,7 @@ impl std::fmt::Debug for Elevated {
                 &self.secrets.iter().map(|(r, _)| r).collect::<Vec<_>>(),
             )
             .field("stand_ins", &self.stand_ins)
+            .field("given", &self.given)
             .finish()
     }
 }
@@ -486,16 +497,22 @@ impl ProcessSupervisor {
     async fn place_toolchain(
         &self,
         protection: &crate::protected::Protection,
+        given: Option<(Vec<PathBuf>, Vec<String>, Option<PathBuf>)>,
     ) -> Option<crate::sandbox::toolchain::Placed> {
-        let toolchain = self.toolchain.now()?;
-        if toolchain.is_empty() && toolchain.refused().is_empty() {
+        let toolchain = self.toolchain.now().unwrap_or_default();
+        if toolchain.is_empty() && toolchain.refused().is_empty() && given.is_none() {
             return None;
         }
         let secrets = protection.classification().secrets().rules();
         let reserved = self.reserved.now();
-        tokio::task::spawn_blocking(move || toolchain.place(&secrets, &reserved))
-            .await
-            .ok()
+        tokio::task::spawn_blocking(move || match given {
+            Some((shown, path, home)) => {
+                toolchain.place_for_a_server(&secrets, &reserved, &shown, &path, home.as_deref())
+            }
+            None => toolchain.place(&secrets, &reserved),
+        })
+        .await
+        .ok()
     }
 
     /// The same supervisor, each sandbox's spec saying what `landlock`, the
@@ -891,8 +908,10 @@ impl ProcessSupervisor {
         launch: Launch<'_>,
     ) -> CapabilityResult<crate::background::Channelled> {
         // An extension's own process runs no person's build: its sandbox
-        // binds no toolchain ("a command or a kernel").
-        self.start_channel(launch, false).await
+        // binds no toolchain ("a command or a kernel"). A server of their
+        // editor's does, whose program is often found there.
+        let toolchain = launch.elevated.given.is_some();
+        self.start_channel(launch, toolchain).await
     }
 
     async fn start_channel(
@@ -1203,10 +1222,14 @@ impl ProcessSupervisor {
     ) -> std::io::Result<SandboxedChild> {
         // The values go in the launcher's environment, by the backend, and
         // never on a command line.
+        let given: Vec<(String, &oath_core::secret::Secret)> = (elevated.given.iter())
+            .flat_map(crate::given::Given::values)
+            .collect();
         let secrets: Vec<(&str, &oath_core::secret::Secret)> = elevated
             .secrets
             .iter()
             .map(|(reference, value)| (reference.variable.as_str(), value))
+            .chain(given.iter().map(|(name, value)| (name.as_str(), *value)))
             .collect();
         self.backend
             .spawn_with_secrets(prepared, sandbox, cwd, command, stdin, &secrets)
@@ -1270,6 +1293,20 @@ impl ProcessSupervisor {
         mark.dispatched(Vec::new()).inspect_err(|_| {
             self.ended(launch.context, process_id, empty_end(ProcessStatus::Failed));
         })
+    }
+
+    /// The person's toolchain, and the directories nothing is shown of, as this host holds them now.
+    #[must_use]
+    pub fn places(
+        &self,
+    ) -> (
+        Arc<crate::sandbox::toolchain::Toolchain>,
+        crate::reserved::ReservedDirectories,
+    ) {
+        (
+            self.toolchain.now().unwrap_or_default(),
+            self.reserved.now(),
+        )
     }
 
     /// The processes this supervisor holds.
@@ -1430,6 +1467,7 @@ impl ProcessSupervisor {
         if let Some(pages) = elevated.browser {
             spec = crate::sandbox::with_browser(spec, pages);
         }
+        spec.given = elevated.given.as_ref().map(crate::given::Given::recorded);
         spec = crate::sandbox::with_gateway(
             spec,
             &elevated.destinations,
@@ -1446,7 +1484,14 @@ impl ProcessSupervisor {
         // each folder judged again and walked for its secrets, and the
         // build cache.
         let placed = if toolchain {
-            self.place_toolchain(protection).await
+            let given = (elevated.given.as_ref()).map(|given| {
+                (
+                    given.folders.clone(),
+                    given.path.clone(),
+                    given.home.clone(),
+                )
+            });
+            self.place_toolchain(protection, given).await
         } else {
             None
         };
@@ -1551,10 +1596,23 @@ impl ProcessSupervisor {
                 destinations: elevated.destinations.clone(),
                 local_network: elevated.local_network.clone(),
                 loads: elevated.loads,
+                open: (elevated.given.as_ref())
+                    .map(|given| given.network)
+                    .unwrap_or_default(),
             };
             let clock = Arc::clone(&self.clock);
             let opened = if elevated.browser.is_some() {
                 host.open_for_a_browser(process_id, reach, clock, sink)
+            } else if !reach.open.is_shut() {
+                let denied = crate::authority::PolicyBroker::new(
+                    Arc::clone(self.writer.database()),
+                    Arc::clone(&self.writer),
+                    Arc::clone(&self.clock),
+                    Vec::new(),
+                    crate::authority::SupportedCapabilities::this_build(),
+                )
+                .denied_places(context);
+                host.open_openly(process_id, reach, clock, sink, denied)
             } else {
                 host.open_holding(process_id, reach, clock, sink, stand_ins)
             };

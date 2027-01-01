@@ -494,6 +494,21 @@ pub const CLIENT_COMMANDS: &[ClientCommand] = &[
         example: ":waiting",
     },
     ClientCommand {
+        name: ":servers",
+        aliases: &[],
+        arguments: "[enable <name> [with read, write, web, network] | disable <name>]",
+        help: "the MCP servers your editor passes the session: what each runs and is given, letting one run \
+               and do what you say, or stopping it",
+        line_shell: Offered::No(
+            "`oath extension list` lists every server, and `oath extension enable` lets one run",
+        ),
+        client: Offered::No(
+            "`oath extension list` lists every server, and `oath extension enable` lets one run",
+        ),
+        editor: EDITOR,
+        example: ":servers",
+    },
+    ClientCommand {
         name: ":proposals",
         aliases: &[],
         arguments: "[yes|no|undo] [<number>]",

@@ -666,8 +666,8 @@ impl Adapter {
         if let Some(session) = self.state().sessions.get_mut(&session_id) {
             session.servers = Some(servers.clone());
         }
-        let notices = self.offer(&client, session_id, servers).await;
-        let waits = crate::waiting::of_snapshot(&snapshot);
+        let (notices, mut waits) = self.offer(&client, session_id, servers).await;
+        waits.extend(crate::waiting::of_snapshot(&snapshot));
         Ok(Reply {
             result: Ok(to_value(&NewSessionResponse {
                 session_id: session_id.to_string(),
@@ -778,7 +778,7 @@ impl Adapter {
                 })
                 .collect()
         };
-        let waits = if gone {
+        let mut waits = if gone {
             Vec::new()
         } else {
             let mut waits = Self::what_waits(&client, &snapshot, true).await.waits;
@@ -791,7 +791,11 @@ impl Adapter {
             if let Some(session) = self.state().sessions.get_mut(&session_id) {
                 session.servers = Some(servers.clone());
             }
-            notices.extend(self.offer(&client, self.host_of(session_id), servers).await);
+            let (said, servers) = self.offer(&client, self.host_of(session_id), servers).await;
+            notices.extend(said);
+            // As they are now, and not as they were before this offer.
+            waits.retain(|one| !one.key.starts_with(crate::waiting::SERVER));
+            waits.extend(servers);
         }
         Ok(Reply {
             result: Ok(to_value(&ConfigOptionsResponse {
@@ -894,14 +898,14 @@ impl Adapter {
             .await;
     }
 
-    /// Offer the editor's MCP servers, saying what became of each that does
-    /// not take part.
+    /// Offer the editor's MCP servers: what is said of those that are not taken, and what waits of the
+    /// rest for their person to let it run.
     async fn offer(
         &self,
         client: &Client,
         session_id: SessionId,
         servers: Vec<EditorServer>,
-    ) -> Vec<Notice> {
+    ) -> (Vec<Notice>, Vec<Waits>) {
         let offered = client
             .call(Request::SessionOfferServers(SessionOfferServersParams {
                 session_id,
@@ -909,33 +913,33 @@ impl Adapter {
             }))
             .await;
         match offered {
-            Ok(Response::SessionOfferServers(result)) => result
-                .servers
-                .into_iter()
-                .filter_map(|server| match (server.refused, server.extension_id) {
-                    (Some(why), _) => Some(Notice {
-                        severity: "warning",
-                        title: format!("The MCP server `{}` was not taken", server.name),
-                        description: Some(why),
-                    }),
-                    (None, Some(extension)) if !server.takes_part => Some(Notice {
-                        severity: "info",
-                        title: format!("The MCP server `{}` waits to be enabled", server.name),
-                        description: Some(format!(
-                            "Nothing is sent to it until you enable it: \
-                             `oath --daemon extension enable {extension} --digest {}`",
-                            server.digest.unwrap_or_default()
-                        )),
-                    }),
-                    _ => None,
-                })
-                .collect(),
-            Ok(_) => Vec::new(),
-            Err(error) => vec![Notice {
-                severity: "warning",
-                title: "The editor's MCP servers were not offered".to_owned(),
-                description: Some(host_error(error).message),
-            }],
+            Ok(Response::SessionOfferServers(result)) => (
+                (result.servers.iter())
+                    .filter_map(|server| {
+                        let why = server.refused.as_ref()?;
+                        Some(Notice {
+                            severity: "warning",
+                            title: format!(
+                                "Your editor's MCP server `{}` was not taken",
+                                oath_core::text::reveal(&server.name)
+                            ),
+                            description: Some(why.clone()),
+                        })
+                    })
+                    .collect(),
+                (result.servers.iter())
+                    .filter_map(crate::waiting::of_server)
+                    .collect(),
+            ),
+            Ok(_) => (Vec::new(), Vec::new()),
+            Err(error) => (
+                vec![Notice {
+                    severity: "warning",
+                    title: "The editor's MCP servers were not offered".to_owned(),
+                    description: Some(host_error(error).message),
+                }],
+                Vec::new(),
+            ),
         }
     }
 
@@ -1300,6 +1304,11 @@ impl Adapter {
             self.is_known_of(ticket);
             return self.show_waiting(session_id).await;
         }
+        if let Some(rest) = crate::undo::after(&text, "/servers") {
+            let asked = crate::waiting::of_servers(rest).map_err(RpcError::invalid_params)?;
+            self.is_known_of(ticket);
+            return self.ask_of_servers(session_id, asked).await;
+        }
         if let Some(rest) = crate::undo::after(&text, "/browser") {
             if !rest.trim().is_empty() {
                 return Err(RpcError::invalid_params("/browser takes nothing after it"));
@@ -1645,6 +1654,12 @@ impl Adapter {
                 .attach(&client, session_id, cwd, cursor, true)
                 .await
                 .is_ok();
+            // Its editor's servers are held in the host's memory alone, which another has none of.
+            let servers = (self.state().sessions.get(&session_id))
+                .and_then(|session| Some((session.host, session.servers.clone()?)));
+            if shown && let Some((host, servers)) = servers {
+                let _ = self.offer(&client, host, servers).await;
+            }
             // Followed again: a restore made while the connection was down
             // continues the conversation elsewhere.
             if shown && let Err(error) = self.refollow(&client, session_id).await {
@@ -2024,6 +2039,36 @@ impl Adapter {
         }
     }
 
+    /// Tell the session's person of each of `servers` that did not start, once for each why.
+    async fn tell_of_servers(
+        &self,
+        session_id: SessionId,
+        servers: &[oath_protocol::command::OfferedServerEntry],
+    ) {
+        for server in servers {
+            let (Some(id), Some(why), false) = (server.extension_id, &server.failed, server.runs)
+            else {
+                continue;
+            };
+            let is_new = (self.state().sessions.get_mut(&session_id))
+                .is_some_and(|session| session.told_failed.insert((id, why.clone())));
+            if is_new {
+                let notice = Notice {
+                    severity: "warning",
+                    title: format!(
+                        "Your editor's MCP server `{}` did not start",
+                        oath_core::text::reveal(&server.name)
+                    ),
+                    description: Some(format!(
+                        "{}. `/servers` says what it is, and what you may let it do",
+                        oath_core::text::reveal(why.trim_end_matches('.'))
+                    )),
+                };
+                self.tell(session_id, notice).await;
+            }
+        }
+    }
+
     /// Say `text` as the agent says a thing.
     async fn say(&self, session_id: SessionId, text: String) {
         let update = SessionUpdate::AgentMessageChunk {
@@ -2278,6 +2323,8 @@ impl Adapter {
         }
         loop {
             if let Ok(snapshot) = self.snapshot(client, session_id).await {
+                self.tell_of_servers(session_id, &snapshot.editor_servers)
+                    .await;
                 let forms = self.state().forms;
                 let waits = Self::what_waits(client, &snapshot, forms).await;
                 self.put_to_them(client, session_id, waits, true).await;
@@ -2328,6 +2375,77 @@ impl Adapter {
         let waits = Self::what_waits(&client, &snapshot, true).await;
         self.say(session_id, crate::waiting::all(&snapshot, &waits.waits))
             .await;
+        Ok(PromptResponse {
+            stop_reason: StopReason::EndTurn,
+        })
+    }
+
+    /// `/servers`: the MCP servers the editor passes the session, listed, let run or stopped, in their
+    /// person's own words where no form is shown.
+    async fn ask_of_servers(
+        self: &Arc<Self>,
+        session_id: SessionId,
+        asked: crate::waiting::OfServers,
+    ) -> Result<PromptResponse, RpcError> {
+        use crate::waiting::OfServers;
+        use oath_protocol::command::{ExtensionDisableParams, ExtensionEnableParams};
+        self.held(session_id)?;
+        let client = self.host(None).await?;
+        self.refollow(&client, session_id).await?;
+        self.usable(session_id)?;
+        // As they are now: a file one runs may have changed since they were last offered.
+        let offered = (self.state().sessions.get(&session_id))
+            .and_then(|session| Some((session.host, session.servers.clone()?)));
+        let shown = self.snapshot(&client, session_id).await?.editor_servers;
+        let servers = match offered {
+            Some((host, servers)) => {
+                let _ = self.offer(&client, host, servers).await;
+                self.snapshot(&client, session_id).await?.editor_servers
+            }
+            None => shown.clone(),
+        };
+        let find = |name: &str| {
+            (servers.iter().find(|server| server.called == name))
+                .and_then(|server| Some((server, server.extension_id?)))
+                .ok_or_else(|| {
+                    RpcError::invalid_params(format!(
+                        "your editor passes no MCP server called `{name}` here: `/servers` lists them"
+                    ))
+                })
+        };
+        let said = match asked {
+            OfServers::List => translate::fenced(&crate::waiting::servers(&servers)),
+            OfServers::Enable(name, reach) => {
+                let (server, extension_id) = find(&name)?;
+                let was = shown.iter().find(|was| was.called == name);
+                if was.is_some_and(|was| was.digest == server.digest) {
+                    let enable = Request::ExtensionEnable(ExtensionEnableParams {
+                        extension_id,
+                        digest: server.digest.clone(),
+                        visibility: None,
+                        reach: server.url.is_none().then_some(reach),
+                    });
+                    client.call(enable).await.map_err(host_error)?;
+                    format!("[`{name}` takes part from your agent's next turn.]")
+                } else {
+                    // What they said yes to is not what it is now.
+                    format!(
+                        "[`{name}` changed since you were shown it, and is not let run. As it is now, for \
+                         you to say so again:]\n{}",
+                        translate::fenced(&crate::waiting::servers(std::slice::from_ref(server)))
+                    )
+                }
+            }
+            OfServers::Disable(name) => {
+                let (_, extension_id) = find(&name)?;
+                let disable = Request::ExtensionDisable(ExtensionDisableParams { extension_id });
+                client.call(disable).await.map_err(host_error)?;
+                format!("[`{name}` is stopped, and takes no part.]")
+            }
+        };
+        self.say(session_id, said).await;
+        // Its form is taken back, where one stands.
+        self.look_again(&client, session_id).await;
         Ok(PromptResponse {
             stop_reason: StopReason::EndTurn,
         })
@@ -3010,7 +3128,9 @@ impl Adapter {
             .get(&session_id)
             .and_then(|session| session.servers.clone());
         if let Some(servers) = servers {
-            for notice in self.offer(client, continues, servers).await {
+            // What waits of them is looked at as the conversation goes on there.
+            let (notices, _) = self.offer(client, continues, servers).await;
+            for notice in notices {
                 self.tell(session_id, notice).await;
             }
         }

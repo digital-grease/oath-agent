@@ -1830,23 +1830,22 @@ pub struct SessionOfferServersParams {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "transport", rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum EditorServer {
-    /// A local server, by its absolute program. It is given no environment,
-    /// so one with any is refused.
+    /// A local server, by its program.
     Stdio {
-        /// Its name, as an integration's.
+        /// Its name, for people to read.
         name: String,
-        /// Its program, an absolute path.
+        /// Its program: a whole path, or a name that is looked for where a person's programs are.
         command: String,
         /// Its arguments.
         #[serde(default)]
         args: Vec<String>,
-        /// Its environment.
+        /// Its variables; what each holds is held for the session and never recorded.
         #[serde(default)]
         env: Vec<NamedValue>,
     },
     /// A remote server, over streamable HTTP.
     Http {
-        /// Its name, as an integration's.
+        /// Its name, for people to read.
         name: String,
         /// Its endpoint: `https`, or `http` to loopback.
         url: String,
@@ -1892,8 +1891,8 @@ pub struct SessionOfferServersResult {
     pub servers: Vec<OfferedServerEntry>,
 }
 
-/// What became of one server an editor offered.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+/// What became of one server an editor offered, and what its person is told of it before they let it run.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct OfferedServerEntry {
     /// Its name, as offered.
     pub name: String,
@@ -1905,6 +1904,78 @@ pub struct OfferedServerEntry {
     pub takes_part: bool,
     /// Why it was not taken, when it was not.
     pub refused: Option<String>,
+    /// What it is called here, by an agent and in a command.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub called: String,
+    /// Its command, as its editor gave it; empty for a remote one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub command: Vec<String>,
+    /// Its address, for a remote one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// Its program on this computer, for a local one that was found.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program: Option<String>,
+    /// The folders it is run from, which it is shown whatever it is let do.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sees: Vec<String>,
+    /// The folders its person's settings show every command of theirs, which it sees too.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub toolchains: Vec<String>,
+    /// The files of the session's folder it runs, by their paths there: it runs them as they are now, and
+    /// one that changes is asked about again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub runs_of_folder: Vec<String>,
+    /// The folders of the session's folder its variables have it load code from, by their paths there, or
+    /// `all`: what is in them is run as it is whenever it starts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub loads_from_folder: Vec<String>,
+    /// The name of its program, where that is one that runs what the folder it is started in says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by_the_folder: Option<String>,
+    /// What its command and its variables name besides, which it sees once it may read.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub names: Vec<String>,
+    /// Which of those look like a secret's, those of the session's folder by their paths there.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secret: Vec<String>,
+    /// What they name and it is never shown, and why.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hidden: Vec<NotGiven>,
+    /// The variables it is given. What each holds is told to nobody.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub variables: Vec<GivenVariable>,
+    /// Those it is not given, and why.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left_out: Vec<NotGiven>,
+    /// What its person lets it do, where it is a local one that takes part.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reach: Option<crate::dto::EditorServerReach>,
+    /// Whether its process runs now, for a local one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub runs: bool,
+    /// Why it did not start when it was last to, for a local one that has not since.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed: Option<String>,
+}
+
+/// Something of a server's that it is not given or shown.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct NotGiven {
+    /// What.
+    pub what: String,
+    /// Why, in words that follow it.
+    pub why: String,
+}
+
+/// A variable a server is given.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct GivenVariable {
+    /// Its name.
+    pub name: String,
+    /// Whether it says what code the server loads.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub chooses_code: bool,
 }
 
 /// Parameters for [`Method::ConfigInspect`]: none, so every client asks
@@ -2503,6 +2574,10 @@ pub struct ExtensionEnableParams {
     /// refused for any other extension.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub visibility: Option<crate::dto::TraceExport>,
+    /// What a local server the person's editor passed may do, nothing beyond what it is run from
+    /// where it is absent; refused for any other extension.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reach: Option<crate::dto::EditorServerReach>,
 }
 
 /// Parameters for [`Method::ExtensionDisable`].

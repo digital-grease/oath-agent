@@ -445,6 +445,7 @@ mod tests {
                 "programs",
                 "proposals",
                 "redo",
+                "servers",
                 "tell",
                 "undo",
                 "waiting"
@@ -490,6 +491,7 @@ mod tests {
                     || after(&typed, "/browser").is_some()
                     || after(&typed, "/proposals").is_some()
                     || after(&typed, "/waiting").is_some()
+                    || after(&typed, "/servers").is_some()
                     || crate::adapter::saying(&typed).is_ok_and(|(words, _)| words != typed),
                 "{typed} is not read as a command"
             );

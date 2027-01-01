@@ -313,6 +313,84 @@ impl PolicyBroker {
         Ok(self.policy_for(request)?.verdict)
     }
 
+    /// What policy denies `context`'s process of an open way out, asked as each place is reached.
+    #[must_use]
+    pub fn denied_places(
+        self,
+        context: &crate::capability::CapabilityContext,
+    ) -> Arc<dyn crate::egress::DeniedPlaces> {
+        Arc::new(DeniedByPolicy {
+            broker: self,
+            context: crate::capability::CapabilityContext {
+                operation: None,
+                ..*context
+            },
+        })
+    }
+
+    /// Whether a rule denies `context`'s holder `capability` over `scope`; one that cannot be read does.
+    #[must_use]
+    pub fn denies(
+        &self,
+        context: &crate::capability::CapabilityContext,
+        capability: Capability,
+        scope: oath_core::capability::ResourceScope,
+    ) -> bool {
+        let request = CapabilityRequest {
+            principal_id: context.principal_id,
+            agent_id: context.agent_id,
+            task_id: context.task_id,
+            session_id: Some(context.session_id),
+            workspace_id: Some(context.workspace_id),
+            capability,
+            resource_scope: scope,
+            operation: None,
+            process: None,
+            launching: None,
+            publishing: None,
+        };
+        self.policy_verdict(&request).map_or(true, |verdict| {
+            matches!(verdict, PolicyVerdict::Deny { .. })
+        })
+    }
+
+    /// Whether a rule denies `context`'s holder `capability` over a place at `port` that it names, rather
+    /// than an address; one that cannot be read does.
+    fn denies_a_name(
+        &self,
+        context: &crate::capability::CapabilityContext,
+        capability: &Capability,
+        port: oath_core::egress::Port,
+    ) -> bool {
+        use oath_core::capability::{PolicyMatcher, ResourceMatch, ResourceScope};
+        use oath_core::egress::NetworkDestination;
+        let rules =
+            (self.db.reader()).and_then(|reader| policy::list_for_capability(&reader, capability));
+        let Ok(rules) = rules else {
+            return true;
+        };
+        let named = rules.iter().flat_map(|rule| match &rule.matcher {
+            PolicyMatcher::Capability {
+                resource:
+                    ResourceMatch::Scope {
+                        resource_scope: ResourceScope::Network { destinations },
+                    },
+                ..
+            } if rule.effect == oath_core::capability::PolicyEffect::Deny => &destinations[..],
+            _ => &[],
+        });
+        named
+            .filter(|place| {
+                place.port() == port && !matches!(place, NetworkDestination::AddressRange { .. })
+            })
+            .any(|place| {
+                let scope = ResourceScope::Network {
+                    destinations: vec![place.clone()],
+                };
+                self.denies(context, capability.clone(), scope)
+            })
+    }
+
     fn policy_for(
         &self,
         request: &CapabilityRequest,
@@ -1404,6 +1482,54 @@ impl PolicyBroker {
             }
         }
         Ok(matches!(evaluation.verdict, PolicyVerdict::Allow { .. }))
+    }
+}
+
+/// [`PolicyBroker::denied_places`].
+struct DeniedByPolicy {
+    broker: PolicyBroker,
+    context: crate::capability::CapabilityContext,
+}
+
+impl crate::egress::DeniedPlaces for DeniedByPolicy {
+    fn denies(
+        &self,
+        requested: &oath_core::egress::NetworkDestination,
+        address: std::net::IpAddr,
+    ) -> bool {
+        use oath_core::egress::{AddressRange, NetworkDestination};
+        let address = oath_core::address::canonical(address);
+        let capability = if oath_core::address::on_own_network(address) {
+            "network.lan"
+        } else {
+            "network.connect"
+        };
+        let capability: Capability = capability
+            .parse()
+            .expect("a built-in capability name is valid");
+        let prefix = if address.is_ipv4() { 32 } else { 128 };
+        let Ok(range) = AddressRange::new(address, prefix) else {
+            return true;
+        };
+        let port = requested.port();
+        // What a rule denies by name may be at any address, so one asked for by its address alone is
+        // denied where there is such a rule: by the name it is judged.
+        if matches!(requested, NetworkDestination::AddressRange { .. })
+            && self.broker.denies_a_name(&self.context, &capability, port)
+        {
+            return true;
+        }
+        [
+            requested.clone(),
+            NetworkDestination::AddressRange { range, port },
+        ]
+        .into_iter()
+        .any(|place| {
+            let scope = oath_core::capability::ResourceScope::Network {
+                destinations: vec![place],
+            };
+            self.broker.denies(&self.context, capability.clone(), scope)
+        })
     }
 }
 

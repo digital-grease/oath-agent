@@ -516,6 +516,7 @@ fn a_projects_enabled_code_is_disabled_when_its_digest_changes() {
                     extension_id: tracker.id,
                     identity: tracker.identity.clone(),
                     enabled_by: oath_core::principal::LOCAL_USER,
+                    reach: None,
                 }),
             )
             .build(),

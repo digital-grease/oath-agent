@@ -102,6 +102,8 @@ pub(crate) struct Session {
     pub(crate) sign_ins: HashMap<ExtensionId, AskedSignIn>,
     /// Whether what waits is being looked at, one look at a time.
     pub(crate) looks: Looks,
+    /// Why each of its editor's servers that did not start did not, where its person was told.
+    pub(crate) told_failed: HashSet<(oath_core::ids::ExtensionId, String)>,
     /// What else waits that its person was told of, by its key: the form it is put to them by, where
     /// one is.
     pub(crate) waits: HashMap<String, Option<i64>>,
@@ -758,6 +760,7 @@ impl Session {
             asked: HashMap::new(),
             sign_ins: HashMap::new(),
             looks: Looks::default(),
+            told_failed: HashSet::new(),
             waits: HashMap::new(),
             quiet: 0,
             look: false,

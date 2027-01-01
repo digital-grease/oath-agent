@@ -258,6 +258,7 @@ fn disabling_records_the_person_and_drops_the_lock_entry() {
         lab.clock.as_ref(),
         tracker,
         LOCAL_USER,
+        None,
     )
     .unwrap();
     assert_eq!(disabled.status, ExtensionStatus::Disabled);

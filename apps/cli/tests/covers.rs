@@ -217,6 +217,13 @@ impl Shown {
                 what: What::Secret,
             }])
             .collect();
+        let placed = oath_execution::sandbox::toolchain::Placed {
+            folders: vec![(
+                "/home/agent/.tool".to_owned(),
+                self.folder.with_file_name("tool"),
+            )],
+            ..Default::default()
+        };
         let watching = Watching::start(
             Plan {
                 shown: vec![
@@ -228,7 +235,7 @@ impl Shown {
                     )
                     .unwrap(),
                 ],
-                judge: Judge::of(Some(&self.walk), Some(&Default::default())),
+                judge: Judge::of(Some(&self.walk), Some(&placed)),
                 shares: None,
                 covers,
                 held: self.folder.with_file_name("held"),

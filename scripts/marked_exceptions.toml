@@ -235,6 +235,12 @@ count = 1
 reason = "each argument is a separate input the function needs; a struct built only to carry them into this one call would be a type with no meaning of its own"
 
 [[exception]]
+file = "crates/execution/src/egress/mod.rs"
+marker = "#[allow(clippy::too_many_arguments)]"
+count = 1
+reason = "each argument is a separate input the function needs; a struct built only to carry them into this one call would be a type with no meaning of its own"
+
+[[exception]]
 file = "crates/execution/src/egress/terminate.rs"
 marker = "#[allow(clippy::too_many_arguments)]"
 count = 1
@@ -422,6 +428,12 @@ reason = "run by a_host_without_a_delegated_cgroup_runs_nothing_and_records_it, 
 
 [[exception]]
 file = "crates/extensions/src/discovery.rs"
+marker = "#[allow(clippy::too_many_arguments)]"
+count = 1
+reason = "each argument is a separate input the function needs; a struct built only to carry them into this one call would be a type with no meaning of its own"
+
+[[exception]]
+file = "crates/extensions/src/enablement.rs"
 marker = "#[allow(clippy::too_many_arguments)]"
 count = 1
 reason = "each argument is a separate input the function needs; a struct built only to carry them into this one call would be a type with no meaning of its own"

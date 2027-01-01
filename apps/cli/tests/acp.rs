@@ -174,8 +174,7 @@ impl Host {
         .granting(
             tool_capabilities()
                 .into_iter()
-                // A host that signs in reads its catalog.
-                .chain(sessions.is_some().then_some("integration.catalog.read"))
+                .chain(["integration.catalog.read"])
                 .map(str::to_owned)
                 .collect::<Vec<_>>(),
         )
@@ -1477,7 +1476,8 @@ async fn an_editors_servers_are_offered_and_the_person_told_what_became_of_each(
                 { "type": "http", "name": "issues", "url": "https://issues.example.com/mcp",
                   "headers": [{ "name": "Authorization", "value": "Bearer editor-token" }] },
                 { "name": "local", "command": "/usr/bin/env", "args": [],
-                  "env": [{ "name": "TOKEN", "value": "kept-from-the-sandbox" }] },
+                  "env": [{ "name": "TOKEN", "value": "its-persons-to-it" }] },
+                { "name": "nowhere", "command": "bin/none", "args": [], "env": [] },
             ] }),
             &mut before,
         )
@@ -1488,32 +1488,26 @@ async fn an_editors_servers_are_offered_and_the_person_told_what_became_of_each(
         "nothing is said of a session before the editor knows it"
     );
     let session = created["sessionId"].as_str().unwrap().to_owned();
-    let mut notices = Vec::new();
-    while notices.len() < 2 {
-        let message = editor
-            .until(|m| m["params"]["update"]["sessionUpdate"] == "notice")
-            .await;
-        assert_eq!(message["params"]["sessionId"], session.as_str());
-        notices.push(message["params"]["update"].clone());
+    let refused = editor
+        .until(|m| m["params"]["update"]["sessionUpdate"] == "notice")
+        .await;
+    assert_eq!(refused["params"]["sessionId"], session.as_str());
+    let refused = &refused["params"]["update"];
+    assert_eq!(refused["severity"], "warning");
+    assert!(refused["title"].as_str().unwrap().contains("nowhere"));
+    // What asks something of them is never a notice, which an editor may not show.
+    for (name, more) in [
+        ("issues", "goes there, with the headers"),
+        ("local", "Your editor gives it TOKEN"),
+    ] {
+        let waits = told(&mut editor, &format!("MCP server `{name}` run?")).await;
+        assert!(waits.contains(more), "{waits}");
+        assert!(
+            waits.contains(&format!("`/servers enable {name}`")),
+            "{waits}"
+        );
+        assert!(!waits.contains("editor-token") && !waits.contains("its-persons-to-it"));
     }
-    let waiting = notices
-        .iter()
-        .find(|n| n["severity"] == "info")
-        .expect("one waits to be enabled");
-    assert!(waiting["title"].as_str().unwrap().contains("issues"));
-    assert!(
-        waiting["description"]
-            .as_str()
-            .unwrap()
-            .contains("extension enable")
-    );
-    let refused = notices
-        .iter()
-        .find(|n| n["severity"] == "warning")
-        .expect("one was not taken");
-    assert!(refused["title"].as_str().unwrap().contains("local"));
-    let shown = serde_json::to_string(&notices).unwrap();
-    assert!(!shown.contains("editor-token") && !shown.contains("kept-from-the-sandbox"));
     editor.close().await;
     host.stop().await;
 }

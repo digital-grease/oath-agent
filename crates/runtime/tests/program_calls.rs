@@ -593,6 +593,7 @@ pub(crate) mod records {
             task_id: Some(task.task_id),
             spec_digest: digest(),
             spec: SandboxSpec {
+                given: None,
                 shared_loopback: false,
                 landlock: None,
                 secrets: Vec::new(),

@@ -144,6 +144,7 @@ impl Lab {
             &self.host,
             Some(LOCAL_USER),
             Request::ExtensionEnable(ExtensionEnableParams {
+                reach: None,
                 extension_id: self.reviewer().extension_id,
                 digest,
                 visibility: None,

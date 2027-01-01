@@ -299,6 +299,15 @@ pub trait Renderer: Send {
         // person accepted them, offered to no model until the person
         // accepts each: the integration and the commands that show and
         // accept it.
+        for server in &snapshot.editor_servers {
+            if let (false, Some(extension)) = (server.takes_part, server.extension_id) {
+                self.line(&format!(
+                    "waits     server `{}` of your editor's; `oath extension enable {extension}` lets it \
+                     run, with `--read`, `--write`, `--web` or `--own-network` for more",
+                    reveal(&server.name),
+                ));
+            }
+        }
         for held in &snapshot.held_back_tools {
             self.line(&format!(
                 "held back {} of integration {}: its server changed it since you accepted it, \
@@ -1656,6 +1665,7 @@ mod tests {
             pending_sign_ins: Vec::new(),
             unaccepted_instructions: Vec::new(),
             untrusted_instructions: Vec::new(),
+            editor_servers: Vec::new(),
             held_back_tools: Vec::new(),
             continued_in: None,
             cursor: oath_protocol::cursor::EventCursor::BEGINNING,
@@ -1721,6 +1731,7 @@ mod tests {
         // its names revealed.
         let held = SessionSnapshot {
             pending_sign_ins: Vec::new(),
+            editor_servers: Vec::new(),
             held_back_tools: vec![oath_protocol::dto::HeldBackTool {
                 integration_id: integration,
                 integration: "tracker".to_owned(),
@@ -1936,6 +1947,7 @@ mod tests {
             pending_sign_ins: Vec::new(),
             unaccepted_instructions: Vec::new(),
             untrusted_instructions: Vec::new(),
+            editor_servers: Vec::new(),
             held_back_tools: Vec::new(),
             continued_in: None,
             cursor: oath_protocol::cursor::EventCursor::BEGINNING,
@@ -2660,6 +2672,7 @@ mod tests {
             pending_sign_ins: Vec::new(),
             unaccepted_instructions: Vec::new(),
             untrusted_instructions: Vec::new(),
+            editor_servers: Vec::new(),
             held_back_tools: Vec::new(),
             continued_in: None,
             cursor: oath_protocol::cursor::EventCursor::BEGINNING,

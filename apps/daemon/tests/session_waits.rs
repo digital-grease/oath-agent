@@ -261,6 +261,7 @@ fn left_running(harness: &Harness, session_id: SessionId, process_id: ProcessId)
         )
         .unwrap(),
         spec: oath_core::sandbox::SandboxSpec {
+            given: None,
             shared_loopback: false,
             landlock: None,
             path: Vec::new(),

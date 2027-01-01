@@ -41,6 +41,7 @@ use oath_execution::capability::process::{
     ProcessGrantRequest, StartRequest,
 };
 use oath_execution::egress::forwarder::Forwarder;
+use oath_execution::egress::own_network::Near;
 use oath_execution::egress::seam::{MappedConnector, ScriptedResolver};
 use oath_execution::egress::{EgressHost, EgressLimits, LIMITS};
 use oath_execution::sandbox::SandboxBackend;
@@ -268,13 +269,23 @@ impl Lab {
                 .standing(SocketAddr::new(NAS.parse().unwrap(), server.port), local)
                 .standing(SocketAddr::from(([192, 168, 1, 99], server.port)), local),
         );
-        let host = Arc::new(EgressHost::with_seam(
-            &egress_root,
-            test_forwarder(),
-            Arc::clone(&resolver) as _,
-            Arc::clone(&connector) as _,
-            limits,
-        ));
+        let host = Arc::new(
+            EgressHost::with_seam(
+                &egress_root,
+                test_forwarder(),
+                Arc::clone(&resolver) as _,
+                Arc::clone(&connector) as _,
+                limits,
+            )
+            .with_near(|address| {
+                // None of the addresses here is this machine's, wherever the tests are run.
+                if address.is_loopback() {
+                    Near::Here
+                } else {
+                    Near::Away
+                }
+            }),
+        );
         Self {
             world,
             workspace,
@@ -360,6 +371,9 @@ impl Lab {
                 .unwrap(),
             ),
         );
+        let masks = self.world.dir.path().join("masks");
+        std::fs::create_dir_all(&masks).unwrap();
+        let supervisor = supervisor.with_masks_in(masks);
         let supervisor = match &self.landlock {
             Some(landlock) => supervisor.with_landlock(landlock.clone()),
             None => supervisor,
@@ -1487,6 +1501,304 @@ fn a_forwarder_that_cannot_start_refuses_the_sandbox() {
     );
     assert!(!lab.workspace.join("ran").exists());
     assert!(lab.sockets().is_empty());
+}
+
+/// Asks its proxy for a way to each place it is given, and says how each was answered.
+#[cfg(target_os = "linux")]
+const ASKS: &str = r#"
+import os, socket, sys
+host, port = os.environ["HTTPS_PROXY"].split("//")[1].strip("/").split(":")
+for to in sys.argv[1:]:
+    way = socket.create_connection((host, int(port)))
+    way.sendall(f"CONNECT {to} HTTP/1.1\r\nHost: {to}\r\n\r\n".encode())
+    print(way.recv(64).split()[1].decode(), flush=True)
+    way.close()
+"#;
+
+/// The server's process a test starts, run by `script` and given `network`.
+#[cfg(target_os = "linux")]
+async fn a_server(
+    lab: &Lab,
+    supervisor: &ProcessSupervisor,
+    script: &str,
+    args: Vec<String>,
+    network: oath_core::egress::OpenNetwork,
+) -> oath_execution::background::Channelled {
+    let context = CapabilityContext {
+        operation: None,
+        ..lab.context(lab.operation("mcp"))
+    };
+    supervisor
+        .start_extension(oath_execution::supervisor::Launch {
+            context: &context,
+            access: oath_execution::sandbox::WorkspaceAccess::Hidden,
+            workspace_root: &lab.workspace,
+            cwd: "/home/agent".into(),
+            command: oath_core::process::CommandLine {
+                program: "/usr/bin/python3".into(),
+                args: ["-c".to_owned(), script.to_owned()]
+                    .into_iter()
+                    .chain(args)
+                    .collect(),
+            },
+            timeout: Duration::MAX,
+            cancel: None,
+            python_runtime: None,
+            extensions: Vec::new(),
+            dispatch: None,
+            protection: oath_execution::protected::Protection::default(),
+            elevated: oath_execution::supervisor::Elevated {
+                given: Some(oath_execution::given::Given {
+                    network,
+                    ..oath_execution::given::Given::default()
+                }),
+                ..oath_execution::supervisor::Elevated::none()
+            },
+        })
+        .await
+        .unwrap()
+}
+
+/// A rule that denies `capability` over `place`.
+#[cfg(target_os = "linux")]
+fn denying(lab: &Lab, capability: &str, place: &str) -> oath_core::capability::PolicyRule {
+    use oath_core::capability::{
+        PolicyEffect, PolicyLayer, PolicyMatcher, PolicyRule, PolicyScope, ResourceMatch,
+    };
+    PolicyRule {
+        id: lab.world.ids.next_id(),
+        scope: PolicyScope::Global,
+        effect: PolicyEffect::Deny,
+        matcher: PolicyMatcher::Capability {
+            capability: capability.parse().unwrap(),
+            resource: ResourceMatch::Scope {
+                resource_scope: ResourceScope::Network {
+                    destinations: vec![place.parse().unwrap()],
+                },
+            },
+        },
+        constraints: Default::default(),
+        source: PolicyLayer::User,
+        priority: 0,
+        trusted: true,
+        approved_by: None,
+        provenance: None,
+        created_at: lab.world.now(),
+        revoked_at: None,
+    }
+}
+
+const WEB: oath_core::egress::OpenNetwork = oath_core::egress::OpenNetwork {
+    web: true,
+    own_network: false,
+};
+
+// A server its person let reach the web reaches any site nobody was asked about, and no machine of their
+// network, nor this computer; let reach their network, it reaches that; and neither reaches what a rule
+// of theirs denies, by its name or by the address a name may be at.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_open_way_out_leads_anywhere_it_was_opened_to_but_where_a_rule_denies() {
+    use oath_core::egress::OpenNetwork;
+    use tokio::io::AsyncReadExt as _;
+    let lab = Lab::new();
+    let p = lab.port();
+    let supervisor = lab.supervisor(true);
+    let asked = |network: OpenNetwork| -> Vec<String> {
+        let places = [
+            "service.example.com",
+            "service6.example.com",
+            PUBLIC,
+            "nas",
+            "loopback.example.com",
+            "metadata.example.com",
+        ];
+        let places = places.iter().map(|place| format!("{place}:{p}")).collect();
+        runtime().block_on(async {
+            let mut channelled = a_server(&lab, &supervisor, ASKS, places, network).await;
+            let mut said = String::new();
+            channelled.stdout.read_to_string(&mut said).await.unwrap();
+            channelled.control.ended().await;
+            said.lines().map(str::to_owned).collect()
+        })
+    };
+    assert_eq!(asked(WEB), ["200", "200", "200", "403", "403", "403"]);
+    let both = OpenNetwork {
+        own_network: true,
+        ..WEB
+    };
+    assert_eq!(asked(both), ["200", "200", "200", "200", "403", "403"]);
+    lab.world.store_rule(&denying(
+        &lab,
+        "network.connect",
+        &format!("service6.example.com:{p}"),
+    ));
+    // The address may be the name's, which nothing here says.
+    assert_eq!(asked(both), ["200", "403", "403", "200", "403", "403"]);
+    let refused = lab
+        .events()
+        .into_iter()
+        .filter_map(|event| match event.payload {
+            DomainEvent::EgressDenied(denied) => Some((denied.host, denied.reason)),
+            _ => None,
+        });
+    let by_rule: Vec<String> = refused
+        .filter(|(_, reason)| *reason == EgressDenialReason::DeniedByRule)
+        .map(|(host, _)| host)
+        .collect();
+    assert_eq!(by_rule, ["service6.example.com", PUBLIC]);
+}
+
+/// Holds a connection to the place it is given, saying when it is open and when it ends.
+const HOLDS: &str = r#"
+import os, socket, sys
+host, port = os.environ["HTTPS_PROXY"].split("//")[1].strip("/").split(":")
+way = socket.create_connection((host, int(port)))
+way.sendall(f"CONNECT {sys.argv[1]} HTTP/1.1\r\n\r\n".encode())
+print(way.recv(64).split()[1].decode(), flush=True)
+while way.recv(64):
+    pass
+print("ended", flush=True)
+"#;
+
+// What is open when a person says no to a place does not stay so.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_connection_that_is_open_ends_when_a_rule_comes_to_deny_its_place() {
+    use tokio::io::{AsyncBufReadExt as _, BufReader};
+    let lab = Lab::new();
+    let place = format!("service.example.com:{}", lab.port());
+    let supervisor = lab.supervisor(true);
+    runtime().block_on(async {
+        let args = vec![place.clone()];
+        let channelled = a_server(&lab, &supervisor, HOLDS, args, WEB).await;
+        let mut said = BufReader::new(channelled.stdout).lines();
+        assert_eq!(said.next_line().await.unwrap().as_deref(), Some("200"));
+        lab.world
+            .store_rule(&denying(&lab, "network.connect", &place));
+        let ended = tokio::time::timeout(Duration::from_secs(30), said.next_line()).await;
+        assert_eq!(ended.unwrap().unwrap().as_deref(), Some("ended"));
+        channelled.control.ended().await;
+    });
+}
+
+/// Says what it may read, keeps a word in its home, and says what was there.
+const LOOKS: &str = r#"
+import os, sys
+for at in sys.argv[1:]:
+    try:
+        print(open(at).read().strip() or "nothing", flush=True)
+    except OSError as error:
+        print(type(error).__name__, flush=True)
+kept = os.path.join(os.environ["HOME"], "kept")
+print(open(kept).read() if os.path.exists(kept) else "new", flush=True)
+open(kept, "w").write("kept")
+print(os.path.exists("/home/agent/.cache/oath-build"), flush=True)
+"#;
+
+// A server is shown the folders it is run from with what is secret in them masked, by the whole way to each
+// and not by its name alone, and a file its person named, whatever it holds; its home is its own and is
+// there when it runs again; and the cache their builds run what is in is not its.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_server_sees_what_it_is_shown_and_keeps_its_own_home() {
+    use tokio::io::AsyncReadExt as _;
+    let lab = Lab::new();
+    // Nothing of this host's is shown over a sandbox's own places, `/tmp` among them.
+    let at = tempfile::Builder::new()
+        .prefix("oath-given-")
+        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+        .unwrap();
+    let at = std::fs::canonicalize(at.path()).unwrap();
+    let file = |name: &str, text: &str| {
+        let file = at.join(name);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, text).unwrap();
+        file
+    };
+    let shown = [
+        file("server/main.py", "its code"),
+        file("server/.env", "a secret"),
+        file(".docker/config.json", "a sign-in"),
+        file("app/.env", "what it was named"),
+        file("app/other.txt", "not its"),
+    ];
+    let reserved = oath_execution::reserved::ReservedDirectories::with_homes(
+        [at.join("nobody")],
+        Vec::<(std::path::PathBuf, &str)>::new(),
+    );
+    let toolchain = oath_execution::sandbox::toolchain::Toolchain::judge(
+        &oath_execution::sandbox::toolchain::ToolchainDeclaration {
+            cache: true,
+            ..Default::default()
+        },
+        None,
+        &reserved,
+        Some(&at.join("builds")),
+    );
+    assert!(toolchain.cache().is_some());
+    let supervisor = lab.supervisor(true);
+    supervisor.take(Some(Arc::new(toolchain)), reserved);
+    let context = CapabilityContext {
+        operation: None,
+        ..lab.context(lab.operation("mcp"))
+    };
+    let run = || {
+        runtime().block_on(async {
+            let mut channelled = supervisor
+                .start_extension(oath_execution::supervisor::Launch {
+                    context: &context,
+                    access: oath_execution::sandbox::WorkspaceAccess::Hidden,
+                    workspace_root: &lab.workspace,
+                    cwd: "/home/agent".into(),
+                    command: oath_core::process::CommandLine {
+                        program: "/usr/bin/python3".into(),
+                        args: ["-c".to_owned(), LOOKS.to_owned()]
+                            .into_iter()
+                            .chain(shown.iter().map(|at| at.to_str().unwrap().to_owned()))
+                            .collect(),
+                    },
+                    timeout: Duration::MAX,
+                    cancel: None,
+                    python_runtime: None,
+                    extensions: Vec::new(),
+                    dispatch: None,
+                    protection: oath_execution::protected::Protection::default(),
+                    elevated: oath_execution::supervisor::Elevated {
+                        given: Some(oath_execution::given::Given {
+                            folders: vec![
+                                at.join("server"),
+                                at.join(".docker"),
+                                at.join("app/.env"),
+                            ],
+                            home: Some(at.join("homes/one")),
+                            ..oath_execution::given::Given::default()
+                        }),
+                        ..oath_execution::supervisor::Elevated::none()
+                    },
+                })
+                .await
+                .unwrap();
+            let mut said = String::new();
+            channelled.stdout.read_to_string(&mut said).await.unwrap();
+            channelled.control.ended().await;
+            said.lines().map(str::to_owned).collect::<Vec<_>>()
+        })
+    };
+    let seen = |home: &str| {
+        [
+            "its code",
+            "nothing",
+            "nothing",
+            "what it was named",
+            "FileNotFoundError",
+            home,
+            "False",
+        ]
+        .map(str::to_owned)
+    };
+    assert_eq!(run(), seen("new"));
+    assert_eq!(run(), seen("kept"));
 }
 
 // The proxy variables are constants of the backend, named in the spec, and a

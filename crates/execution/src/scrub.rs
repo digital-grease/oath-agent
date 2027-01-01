@@ -229,6 +229,25 @@ impl Scrubber {
         out
     }
 
+    /// `bytes` with every form in it that is whole replaced, and nothing that only begins as one does:
+    /// for what is said in full, whose end is no form cut off.
+    #[must_use]
+    pub fn complete(&self, bytes: &[u8]) -> Vec<u8> {
+        let mut scrubber = self.clone();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut at = 0;
+        while at < bytes.len() {
+            if let Some(len) = scrubber.match_at(&bytes[at..]) {
+                scrubber.replace(&mut out, &bytes[at..at + len]);
+                at += len;
+            } else {
+                out.push(bytes[at]);
+                at += 1;
+            }
+        }
+        out
+    }
+
     /// The length of the longest form that `bytes` begins with.
     fn match_at(&self, bytes: &[u8]) -> Option<usize> {
         self.patterns
@@ -310,6 +329,109 @@ where
     Box::new(read)
 }
 
+/// The longest line read whole by [`messages`], past what a channel's reader takes of one.
+const MESSAGE_BYTES: usize = 5 * 1024 * 1024;
+
+/// What is looked for in the messages of a channel ([`messages`]).
+#[derive(Debug, Clone)]
+pub struct LookedFor {
+    /// In the words of each.
+    pub in_words: Scrubber,
+    /// In the names things are called by in each, a part of a message as much as its brackets are: what a
+    /// field or a tool is called, which method is asked for.
+    pub in_names: Scrubber,
+}
+
+/// The fields of a message whose word is what something is called by.
+const NAMES: [&str; 3] = ["method", "name", "$ref"];
+
+/// `reader`, a channel whose every line is a message of JSON, read message by message: what is looked for
+/// is taken out of the words of each, whole and never by how it begins, and out of its names only as
+/// `looked_for` says; and never out of what holds them together. A line that is no JSON, or too long to be
+/// read as one, is scrubbed as it is.
+#[must_use]
+pub fn messages<R>(reader: R, looked_for: LookedFor) -> Box<dyn tokio::io::AsyncRead + Unpin + Send>
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+{
+    use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _};
+    if !looked_for.in_words.is_active() {
+        return Box::new(reader);
+    }
+    let (mut write, read) = tokio::io::duplex(4 * LINES_CHUNK_BYTES);
+    tokio::spawn(async move {
+        let mut reader = tokio::io::BufReader::new(reader);
+        loop {
+            let mut line = zeroize::Zeroizing::new(Vec::new());
+            let most = u64::try_from(MESSAGE_BYTES).unwrap_or(u64::MAX);
+            match (&mut reader).take(most).read_until(b'\n', &mut line).await {
+                Ok(0) | Err(_) => return,
+                Ok(_) => {}
+            }
+            if write.write_all(&message(&looked_for, &line)).await.is_err() {
+                return;
+            }
+        }
+    });
+    Box::new(read)
+}
+
+/// One message, scrubbed.
+fn message(looked_for: &LookedFor, line: &[u8]) -> Vec<u8> {
+    let Ok(mut said) = serde_json::from_slice::<serde_json::Value>(line) else {
+        return Scrubber::whole(&looked_for.in_words, line);
+    };
+    if !words(looked_for, &mut said, false) {
+        return line.to_vec();
+    }
+    let mut out = serde_json::to_vec(&said).unwrap_or_default();
+    if line.ends_with(b"\n") {
+        out.push(b'\n');
+    }
+    out
+}
+
+/// Take what is looked for out of every word of `said`, or, where it `is_a_name`, what is looked for in
+/// one: whether any had it.
+fn words(looked_for: &LookedFor, said: &mut serde_json::Value, is_a_name: bool) -> bool {
+    use serde_json::Value;
+    let scrubbed = |by: &Scrubber, text: &str| {
+        let out = by.complete(text.as_bytes());
+        (out != text.as_bytes()).then(|| String::from_utf8_lossy(&out).into_owned())
+    };
+    match said {
+        Value::String(text) => {
+            let by = if is_a_name {
+                &looked_for.in_names
+            } else {
+                &looked_for.in_words
+            };
+            scrubbed(by, text).map(|out| *text = out).is_some()
+        }
+        Value::Array(all) => {
+            (all.iter_mut()).fold(false, |any, one| words(looked_for, one, is_a_name) | any)
+        }
+        Value::Object(all) => {
+            let named: Vec<(String, String)> = (all.keys())
+                .filter_map(|name| Some((name.clone(), scrubbed(&looked_for.in_names, name)?)))
+                .collect();
+            let mut any = !named.is_empty();
+            for (name, out) in named {
+                if let Some(value) = all.remove(&name) {
+                    all.insert(out, value);
+                }
+            }
+            for (name, value) in all.iter_mut() {
+                // A schema's list of what it requires is of names.
+                let of_names = NAMES.contains(&name.as_str()) || name == "required";
+                any |= words(looked_for, value, of_names && !value.is_object());
+            }
+            any
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -350,6 +472,44 @@ mod tests {
             passed.next_line().await.unwrap().unwrap(),
             "s3cr3t-value-41"
         );
+    }
+
+    // Read as a message first, a value is taken out of its words whatever way they are escaped, and
+    // nothing else of the message is touched; what is no message is scrubbed as it is.
+    #[tokio::test]
+    async fn a_message_is_read_before_a_value_is_taken_out_of_its_words() {
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+        let (mut process, host) = tokio::io::duplex(4096);
+        let token = b"a/b\"c-t0ken-1".as_slice();
+        let looked_for = LookedFor {
+            in_words: Scrubber::for_values([token, b"github".as_slice()]),
+            in_names: Scrubber::for_values([token]),
+        };
+        let mut lines = tokio::io::BufReader::new(messages(host, looked_for)).lines();
+        for (said, read) in [
+            (
+                r#"{"id":18446744073709551615,"of":["a\/b\"c-t0ken-1!"]}"#,
+                r#"{"id":18446744073709551615,"of":["[secret redacted]!"]}"#,
+            ),
+            (r#"{"id": 1.50, "ok": true}"#, r#"{"id": 1.50, "ok": true}"#),
+            // A tool and its arguments are still called what they are, and a word that only begins as
+            // one does is left.
+            (
+                r#"{"name":"search_github","required":["github"],"of":{"github":1},"text":"a/b githu"}"#,
+                r#"{"name":"search_github","required":["github"],"of":{"github":1},"text":"a/b githu"}"#,
+            ),
+            (
+                r#"{"name":"x","text":"my github"}"#,
+                r#"{"name":"x","text":"my [secret redacted]"}"#,
+            ),
+            (r#"not json: a/b"c-t0ken-1"#, "not json: [secret redacted]"),
+        ] {
+            process
+                .write_all(format!("{said}\n").as_bytes())
+                .await
+                .unwrap();
+            assert_eq!(lines.next_line().await.unwrap().unwrap(), read);
+        }
     }
 
     const VALUE: &[u8] = b"s3cr3t-t0ken-value";

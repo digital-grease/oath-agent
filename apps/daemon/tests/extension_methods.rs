@@ -191,6 +191,7 @@ fn an_enable_or_disable_is_a_persons_act() {
         .unwrap();
     let enable = || {
         Request::ExtensionEnable(ExtensionEnableParams {
+            reach: None,
             extension_id: tracker.extension_id,
             digest: Some(tracker.digest.clone()),
             visibility: None,
@@ -258,6 +259,7 @@ fn a_file_holding_hidden_characters_is_listed_and_enabled_with_them_named() {
         &lab.host,
         Some(LOCAL_USER),
         Request::ExtensionEnable(ExtensionEnableParams {
+            reach: None,
             extension_id: ledger.extension_id,
             digest: Some(ledger.digest.clone()),
             visibility: None,
@@ -337,6 +339,7 @@ fn a_listing_and_an_enable_show_a_servers_declaration_resolved() {
         &lab.host,
         Some(LOCAL_USER),
         Request::ExtensionEnable(ExtensionEnableParams {
+            reach: None,
             extension_id: fetch.extension_id,
             digest: Some(fetch.digest.clone()),
             visibility: None,

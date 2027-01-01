@@ -219,8 +219,17 @@ impl<T: Transport> McpClient<T> {
     /// Returns [`McpError`] when it does not initialize in time, or agrees to
     /// no revision this client speaks.
     pub async fn connect(transport: T) -> Result<Self, McpError> {
+        Self::connect_within(transport, INITIALIZE_TIMEOUT).await
+    }
+
+    /// The same, given `within` to start: for one that fetches what it runs before it does.
+    ///
+    /// # Errors
+    ///
+    /// As [`McpClient::connect`].
+    pub async fn connect_within(transport: T, within: Duration) -> Result<Self, McpError> {
         let next = AtomicU64::new(1);
-        let server = initialize(&transport, &next).await?;
+        let server = initialize(&transport, &next, within).await?;
         Ok(Self {
             transport,
             next,
@@ -256,7 +265,7 @@ impl<T: Transport> McpClient<T> {
     ) -> Result<Value, McpError> {
         match self.call_once(method, params.clone(), timeout).await {
             Err(McpError::SessionExpired) => {
-                initialize(&self.transport, &self.next).await?;
+                initialize(&self.transport, &self.next, INITIALIZE_TIMEOUT).await?;
                 self.call_once(method, params, timeout).await
             }
             other => other,
@@ -508,10 +517,14 @@ fn after_sending(error: McpError) -> McpError {
 }
 
 /// Initialize the connection, the `initialized` notification included,
-/// within [`INITIALIZE_TIMEOUT`] in all: a server that answers the
+/// `within` so long in all: a server that answers the
 /// notification and never ends its answer does not hold the host.
-async fn initialize<T: Transport>(transport: &T, next: &AtomicU64) -> Result<ServerInfo, McpError> {
-    tokio::time::timeout(INITIALIZE_TIMEOUT, initialize_unbounded(transport, next))
+async fn initialize<T: Transport>(
+    transport: &T,
+    next: &AtomicU64,
+    within: Duration,
+) -> Result<ServerInfo, McpError> {
+    tokio::time::timeout(within, initialize_unbounded(transport, next))
         .await
         .map_err(|_| McpError::Timeout)?
 }

@@ -296,6 +296,7 @@ fn start(
         task_id: Some(given.task_id),
         spec_digest: digest(3),
         spec: SandboxSpec {
+            given: None,
             shared_loopback: false,
             landlock: None,
             secrets: Vec::new(),
@@ -976,6 +977,7 @@ fn a_program_agent_takes_part_only_as_a_person_enabled_it() {
                 extension_id: program.id,
                 identity: program.identity.clone(),
                 enabled_by: h.world.next_id(),
+                reach: None,
             }),
             vec![StateMutation::RecordExtension(Box::new(program.clone()))],
         )

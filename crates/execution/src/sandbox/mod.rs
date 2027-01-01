@@ -560,6 +560,7 @@ pub fn with_toolchain(mut spec: SandboxSpec, placed: &toolchain::Placed) -> Sand
     let mut laid: Vec<SandboxMount> = placed
         .folders
         .iter()
+        .filter(|(target, _)| !placed.files.contains(target))
         .map(|(target, _)| symbolic(target, MountSource::Toolchain, MountAccess::ReadOnly))
         .collect();
     laid.extend(placed.masks.iter().map(|(target, kind)| {
@@ -574,6 +575,11 @@ pub fn with_toolchain(mut spec: SandboxSpec, placed: &toolchain::Placed) -> Sand
             MountAccess::ReadOnly,
         )
     }));
+    // Each over what is masked about it, and over its place in a folder that is shown.
+    laid.extend(
+        (placed.files.iter())
+            .map(|target| symbolic(target, MountSource::NamedFile, MountAccess::ReadOnly)),
+    );
     if let Some(cache) = &placed.cache {
         laid.push(symbolic(
             toolchain::CACHE_TARGET,
@@ -584,6 +590,12 @@ pub fn with_toolchain(mut spec: SandboxSpec, placed: &toolchain::Placed) -> Sand
             .extend(cache.variables.iter().map(|(name, _)| name.clone()));
     }
     spec.mounts.splice(at..at, laid);
+    if placed.home.is_some()
+        && let Some(home) = (spec.mounts.iter_mut())
+            .find(|m| m.target == HOME_TARGET && m.source == MountSource::PrivateTmpfs)
+    {
+        home.source = MountSource::ServerHome;
+    }
     spec.path.clone_from(&placed.path);
     spec
 }
@@ -984,6 +996,12 @@ pub fn with_covers(
     Ok((spec, Some(files)))
 }
 
+/// Whether `spec`'s process may reach any site or any machine of its person's own network, as a server of
+/// their editor's may.
+pub(crate) fn reaches_openly(spec: &SandboxSpec) -> bool {
+    (spec.given.as_ref()).is_some_and(|given| !given.network.is_shut())
+}
+
 /// `spec` with network through the egress gateway to `destinations`, and to
 /// `local_network` of its person's own: the
 /// `GATEWAY` policy naming them, which the digest covers; the proxy variables'
@@ -1003,7 +1021,11 @@ pub fn with_gateway(
     local_network: &[oath_core::egress::NetworkDestination],
     layout: &SystemLayout,
 ) -> SandboxSpec {
-    if destinations.is_empty() && local_network.is_empty() && spec.browser.is_none() {
+    if destinations.is_empty()
+        && local_network.is_empty()
+        && spec.browser.is_none()
+        && !reaches_openly(&spec)
+    {
         return spec;
     }
     spec.network = NetworkPolicy::Gateway {
@@ -1194,6 +1216,7 @@ pub fn derive_spec(
         }
     }
     SandboxSpec {
+        given: None,
         browser: None,
         shared_loopback: false,
         secrets: Vec::new(),
@@ -1251,7 +1274,7 @@ pub struct HostBindings {
     pub landlock: Option<landlock::Step>,
     /// Where a person's toolchain folders and build cache are, for
     /// [`MountSource::Toolchain`] and [`MountSource::BuildCache`], and the
-    /// cache's variables: `None` for a process that binds none, whose spec
+    /// cache's variables, and a server's own home, for [`MountSource::ServerHome`]: `None` for a process that binds none, whose spec
     /// naming either is then refused.
     pub toolchain: Option<toolchain::ToolchainBinding>,
     /// The network and the `/tmp` the process shares with the other commands of

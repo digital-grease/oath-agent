@@ -3063,15 +3063,15 @@
       "description": "An MCP server a person's editor configured, as ACP's `session/new`\npasses it.",
       "oneOf": [
         {
-          "description": "A local server, by its absolute program. It is given no environment,\nso one with any is refused.",
+          "description": "A local server, by its program.",
           "type": "object",
           "properties": {
             "name": {
-              "description": "Its name, as an integration's.",
+              "description": "Its name, for people to read.",
               "type": "string"
             },
             "command": {
-              "description": "Its program, an absolute path.",
+              "description": "Its program: a whole path, or a name that is looked for where a person's programs are.",
               "type": "string"
             },
             "args": {
@@ -3083,7 +3083,7 @@
               "default": []
             },
             "env": {
-              "description": "Its environment.",
+              "description": "Its variables; what each holds is held for the session and never recorded.",
               "type": "array",
               "items": {
                 "$ref": "#/$defs/NamedValue"
@@ -3106,7 +3106,7 @@
           "type": "object",
           "properties": {
             "name": {
-              "description": "Its name, as an integration's.",
+              "description": "Its name, for people to read.",
               "type": "string"
             },
             "url": {
@@ -3951,6 +3951,17 @@
               "type": "null"
             }
           ]
+        },
+        "reach": {
+          "description": "What a local server the person's editor passed may do, nothing beyond what it is run from\nwhere it is absent; refused for any other extension.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EditorServerReach"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
@@ -3976,6 +3987,28 @@
           "const": "SAFE"
         }
       ]
+    },
+    "EditorServerReach": {
+      "description": "What a person lets a local server their editor passed do, said as they enable it.",
+      "type": "object",
+      "properties": {
+        "read": {
+          "description": "Read the session's folder, and what its command names besides.",
+          "type": "boolean"
+        },
+        "write": {
+          "description": "Write in the session's folder, which it then reads too.",
+          "type": "boolean"
+        },
+        "web": {
+          "description": "Reach any site of the web.",
+          "type": "boolean"
+        },
+        "own_network": {
+          "description": "Reach any machine of their own network.",
+          "type": "boolean"
+        }
+      }
     },
     "ExtensionDisableParams": {
       "description": "Parameters for [`Method::ExtensionDisable`].",

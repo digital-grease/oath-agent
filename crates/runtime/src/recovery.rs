@@ -375,6 +375,9 @@ impl HostRecovery {
             // when it found it linked to `uv`'s cache, set aside as a
             // folder's is, and what a host killed while it copied one left.
             remove_environments_made_again(state_dir);
+            // And the home of each server of an editor's that no person lets
+            // run any more.
+            crate::editor_servers::sweep_homes(&self.db, state_dir);
         }
         // And the egress gateways' sockets a dead host left, so a later
         // host finds no socket of a gateway nobody runs.

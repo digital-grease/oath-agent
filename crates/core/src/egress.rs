@@ -629,6 +629,30 @@ pub enum EgressDenialReason {
     /// A server the gateway terminates TLS for did not present a
     /// certificate the system's roots verify for the name asked.
     ServerNotVerified,
+    /// A rule denies the place, to a process whose way out is open to any site or
+    /// any machine and which nobody was asked about it for.
+    DeniedByRule,
+}
+
+/// What a server of its person's editor may reach beyond itself, which they said as they let it run: any
+/// site, any machine of their own network, or neither. Never this computer itself, by whatever address.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct OpenNetwork {
+    /// Any host at a public address that is none of its person's own network's.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub web: bool,
+    /// Any machine of its person's own network.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub own_network: bool,
+}
+
+impl OpenNetwork {
+    /// Whether it reaches nothing.
+    #[must_use]
+    pub const fn is_shut(self) -> bool {
+        !self.web && !self.own_network
+    }
 }
 
 #[cfg(test)]

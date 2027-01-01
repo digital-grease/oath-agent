@@ -229,7 +229,15 @@ fn enabling_an_installed_plugin_creates_its_rule_in_the_same_commit() {
     );
 
     // Disabling it revokes its rule with it.
-    let disabled = disable(&lab.db, &lab.writer, lab.clock.as_ref(), plugin, LOCAL_USER).unwrap();
+    let disabled = disable(
+        &lab.db,
+        &lab.writer,
+        lab.clock.as_ref(),
+        plugin,
+        LOCAL_USER,
+        None,
+    )
+    .unwrap();
     assert!(!disabled.takes_part());
     assert!(lab.visibility_of_rules(plugin).is_empty());
 }

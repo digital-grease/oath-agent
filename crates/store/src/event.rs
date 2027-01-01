@@ -282,6 +282,17 @@ pub enum StateMutation {
     /// with `extension.installed`, `extension.enabled` or
     /// `extension.disabled`.
     RecordExtension(Box<oath_core::extension::Extension>),
+    /// Record what a person lets a server their editor passed do in its session's folder. Commits with
+    /// `extension.enabled`.
+    EnableEditorServer(Box<crate::repository::editor_server::EnabledServer>),
+    /// Forget that it is enabled there, as it ever was. Commits with `extension.disabled`, or with
+    /// `extension.editor_server.forgotten`.
+    ForgetEditorServer {
+        /// The folder.
+        folder: String,
+        /// The server, by its name as its editor has it.
+        name: String,
+    },
     /// Record an integration's configuration as read. Commits with its
     /// extension's `extension.installed`.
     RecordIntegration(Box<oath_core::extension::Integration>),
@@ -1709,10 +1720,10 @@ fn apply_mutation(
 ) -> StoreResult<()> {
     use repository::{
         agent, agent_message, approval, budget, catalog, changeset, constraint, context,
-        credential, extension, grant, inference, instruction, kernel, kernel_environment, memory,
-        operation, person_question, plugin, policy, principal, process, program_task, projection,
-        remote_task, restore, runtime_checkpoint, sandbox, session, session_deletion,
-        setting_proposal, taint, task, trust, working_memory, workspace,
+        credential, editor_server, extension, grant, inference, instruction, kernel,
+        kernel_environment, memory, operation, person_question, plugin, policy, principal, process,
+        program_task, projection, remote_task, restore, runtime_checkpoint, sandbox, session,
+        session_deletion, setting_proposal, taint, task, trust, working_memory, workspace,
     };
 
     match mutation {
@@ -2082,6 +2093,10 @@ fn apply_mutation(
         StateMutation::InsertAgentMessage(m) => agent_message::insert(tx, m)?,
         StateMutation::MarkAgentMessageRead(id) => agent_message::mark_read(tx, *id, now)?,
         StateMutation::RecordExtension(e) => extension::record(tx, e)?,
+        StateMutation::EnableEditorServer(server) => editor_server::enable(tx, server, now)?,
+        StateMutation::ForgetEditorServer { folder, name } => {
+            editor_server::forget(tx, folder, name)?
+        }
         StateMutation::RecordIntegration(i) => extension::record_integration(tx, i)?,
         StateMutation::RecordRemoteAgent(a) => extension::record_remote_agent(tx, a)?,
         StateMutation::InsertRemoteTask(t) => remote_task::insert(tx, t)?,
