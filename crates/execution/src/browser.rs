@@ -271,6 +271,29 @@ const ALWAYS: [&str; 17] = [
     "--hide-scrollbars",
 ];
 
+/// Said of a browser that could not make the sandbox of its own it keeps each page in, and that does
+/// not go without one.
+pub const NO_SANDBOX_OF_ITS_OWN: &str =
+    "it could not make its own sandbox inside oath's, and does not go without one";
+
+/// Why a browser did not start, of all it `said` on its standard error: what it gave as the reason,
+/// which the report of a crash comes after, or the last it said where it gave none.
+#[must_use]
+pub fn why_not_started(said: &str) -> Option<String> {
+    let fatal = said
+        .lines()
+        .filter_map(|line| line.split_once(":FATAL:"))
+        .filter_map(|(_, rest)| rest.split_once("] "))
+        .map(|(_, reason)| reason.trim())
+        .find(|reason| !reason.is_empty());
+    if fatal.is_some_and(|reason| reason.to_lowercase().contains("sandbox")) {
+        return Some(NO_SANDBOX_OF_ITS_OWN.to_owned());
+    }
+    let last = || said.lines().map(str::trim).rfind(|line| !line.is_empty());
+    let reason: String = fatal.or_else(last)?.chars().take(300).collect();
+    Some(format!("it said \"{reason}\""))
+}
+
 /// Its person's home, where their own Flatpaks are.
 fn home() -> Option<PathBuf> {
     std::env::var_os("HOME")
@@ -358,6 +381,38 @@ mod tests {
         );
         assert_eq!(found.mounts().len(), 1);
         assert_eq!(Browser::first_of(Vec::new()), Err(NoBrowser::NotFound));
+    }
+
+    // A browser that gave up is quoted by its reason, wherever the report of its crash left it; one
+    // with no sandbox of its own is said to have none, and never how to go without.
+    #[test]
+    fn why_a_browser_did_not_start_is_its_reason_and_not_the_end_of_its_crash() {
+        let crash = |reason: &str| {
+            format!(
+                "[0101/235604.829468:WARNING:chrome/app/chrome_main_linux.cc:84] Read channel\n\
+                 [2:2:0101/235604.835242:FATAL:content/browser/some_host_linux.cc:145] {reason}\n\
+                 #0 0x5601655e4842 content::Init()\nCrash keys:\n  \"pid\" = \"2\"\n\n\
+                 [end of stack trace]\n"
+            )
+        };
+        for reason in [
+            "No usable sandbox! If you are certain, --no-sandbox",
+            "The SUID sandbox helper binary was found, but is not configured correctly.",
+        ] {
+            assert_eq!(
+                why_not_started(&crash(reason)).as_deref(),
+                Some(NO_SANDBOX_OF_ITS_OWN)
+            );
+        }
+        assert_eq!(
+            why_not_started(&crash("Check failed: memory.")).as_deref(),
+            Some("it said \"Check failed: memory.\"")
+        );
+        assert_eq!(
+            why_not_started("libnss3.so: cannot open shared object file\n\n").as_deref(),
+            Some("it said \"libnss3.so: cannot open shared object file\"")
+        );
+        assert_eq!(why_not_started(" \n"), None);
     }
 
     // No page of the web is let past the gateway to this computer, and its own agent's

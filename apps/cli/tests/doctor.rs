@@ -1108,6 +1108,50 @@ fn doctor_starts_the_browser_agents_would_have() {
     assert!(!told.contains("browser_unready"), "{told}");
 }
 
+// A browser that refuses what it is asked as it starts, and does not end by itself, is ended before
+// doctor goes on: what it said is told, and nothing doctor made to try it with is left behind.
+#[test]
+fn doctor_leaves_nothing_of_a_browser_that_did_not_start() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let machine = Machine::new();
+    let browser = machine.path("home/chrome");
+    std::fs::write(
+        &browser,
+        "#!/bin/sh\necho 'no usable sandbox here' >&2\nhead -c 1 <&3 >/dev/null\n\
+         while :; do\n\
+         for n in 1 2 3 4 5 6 7 8 9; do\n\
+         printf '{\"id\":%s,\"error\":{\"code\":-32000,\"message\":\"not here\"}}\\000' \"$n\" >&4\n\
+         done\nsleep 0.1\ndone\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&browser, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        machine.path("home/.config/oath/config.toml"),
+        format!(
+            "schema_version = 1\n[browser]\nexecutable = \"{}\"\n",
+            browser.display()
+        ),
+    )
+    .unwrap();
+    let output = machine
+        .with_bus()
+        .args(["doctor", "--environment"])
+        .output()
+        .unwrap();
+    let told = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        told.contains("one is there and does not start for your agents: ")
+            && told.contains("no usable sandbox here"),
+        "{told}"
+    );
+    let left: Vec<_> = std::fs::read_dir(machine.path("run/oath/egress"))
+        .expect("it was given a gateway")
+        .flatten()
+        .map(|entry| entry.path())
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+}
+
 // `--run` runs a program with the person's toolchain laid over its sandbox, its
 // folders read-only and its `PATH` entries first, a secret path in a folder
 // masked; doctor makes no build cache, and reports one that exists as

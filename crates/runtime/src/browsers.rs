@@ -578,6 +578,13 @@ struct Live {
     _place: Taken,
 }
 
+/// End one that is still there, and return once nothing of it is: its sandbox, its gateway and what
+/// was recorded of its end.
+async fn gone(control: &oath_execution::background::ChannelControl) {
+    control.stop();
+    control.ended().await;
+}
+
 fn failed(detail: impl Into<String>) -> CapabilityError {
     CapabilityError::ProcessFailed {
         detail: detail.into(),
@@ -937,9 +944,11 @@ impl Browsers {
         let opened = match opened {
             Ok(opened) => opened.with_meaning(host.meaning.now()),
             Err(why) => {
-                control.stop();
-                tracing::warn!(browser = %browser.label, said = %control.stderr_tail(2_000),
-                               "a browser did not start");
+                gone(&control).await;
+                let said = control.stderr_tail(oath_execution::background::MAX_READ_BYTES);
+                let why = oath_execution::browser::why_not_started(&said)
+                    .map_or_else(|| why.to_string(), |said| format!("{why}: {said}"));
+                tracing::warn!(browser = %browser.label, %why, "a browser did not start");
                 return Err(failed(format!("{} did not start: {why}", browser.label)));
             }
         };
@@ -956,7 +965,7 @@ impl Browsers {
                     .sign_in(&site.name, &taken.record.with, &taken.keeps)
                     .await;
                 if let Err(why) = signed_in {
-                    control.stop();
+                    gone(&control).await;
                     return Err(failed(format!(
                         "the browser could not be signed in to {}: {why}",
                         site.name
@@ -978,11 +987,15 @@ impl Browsers {
             taken,
             _place: place,
         };
-        match pages {
-            BrowserPages::Own => {}
-            BrowserPages::Web | BrowserPages::Near => self.tell(&live, &sites)?,
+        let let_there = match pages {
+            BrowserPages::Own => Ok(()),
+            BrowserPages::Web | BrowserPages::Near => self.tell(&live, &sites),
             // Its pages are held to them already, and to nowhere else whoever says so.
-            BrowserPages::SignedIn => self.reach_found(&live, &sites).await?,
+            BrowserPages::SignedIn => self.reach_found(&live, &sites).await,
+        };
+        if let Err(error) = let_there {
+            gone(&live.control).await;
+            return Err(error);
         }
         let run = BrowserRun {
             id: live.id,
@@ -1002,7 +1015,7 @@ impl Browsers {
             vec![StateMutation::InsertBrowserRun(Box::new(run))],
         );
         if let Err(error) = recorded {
-            live.control.stop();
+            gone(&live.control).await;
             return Err(error);
         }
         self.watch_the_idle();
@@ -1212,8 +1225,7 @@ impl Browsers {
         // It ends itself; one that does not is ended.
         let ended = tokio::time::timeout(Duration::from_secs(5), live.control.ended()).await;
         if ended.is_err() {
-            live.control.stop();
-            live.control.ended().await;
+            gone(&live.control).await;
         }
         let event = NewEvent::builder(
             StreamRef::session(session),
