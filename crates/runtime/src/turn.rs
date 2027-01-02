@@ -3960,6 +3960,13 @@ impl<'a> TurnRunner<'a> {
                     summary.every_action_refused = false;
                     summary.made_progress |= ended;
                 }
+                HarnessAction::DirectToolCall(call) if call.name == crate::tools::EXEC_WAIT => {
+                    let further = self
+                        .wait_for_command(handle, turn_id, progress, budget, call)
+                        .await?;
+                    summary.every_action_refused = false;
+                    summary.made_progress |= further;
+                }
                 HarnessAction::TaskStateProposal(call) => {
                     let effect = self.apply_proposal(handle, turn_id, progress, call)?;
                     summary.every_action_refused = false;

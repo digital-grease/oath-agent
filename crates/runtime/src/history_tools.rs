@@ -79,11 +79,28 @@ pub struct SearchRequest {
     #[serde(default)]
     pub limit: Option<usize>,
     /// Only events of this task.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "one_or_none")]
     pub task: Option<TaskId>,
     /// Only events of this agent.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "one_or_none")]
     pub agent: Option<AgentId>,
+}
+
+/// An identity a caller may leave out, or give as an empty word, as a model does for what it has
+/// nothing to say of.
+fn one_or_none<'de, D, T>(reader: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    use serde::de::Error as _;
+    match Option::<serde_json::Value>::deserialize(reader)? {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(word)) if word.trim().is_empty() => Ok(None),
+        Some(given) => serde_json::from_value(given)
+            .map(Some)
+            .map_err(D::Error::custom),
+    }
 }
 
 /// `history.read(from, to?, limit?)`.
@@ -93,7 +110,7 @@ pub struct ReadRequest {
     /// The first event to return.
     pub from: EventId,
     /// The last, when given.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "one_or_none")]
     pub to: Option<EventId>,
     /// At most this many, and never more than [`MAX_READ_EVENTS`].
     #[serde(default)]
@@ -559,5 +576,21 @@ mod tests {
         assert_eq!(bounded(None, MAX_READ_EVENTS), 50);
         assert_eq!(bounded(Some(0), MAX_READ_EVENTS), 1);
         assert_eq!(bounded(Some(7), MAX_SEARCH_RESULTS), 7);
+    }
+
+    // What a model leaves out it may also give as an empty word; what is no identity is refused.
+    #[test]
+    fn an_identity_left_out_or_given_empty_is_none() {
+        let asked = |more: &str| {
+            serde_json::from_str::<SearchRequest>(&format!("{{\"query\": \"cargo\"{more}}}"))
+        };
+        for more in ["", ", \"task\": null", ", \"task\": \"\", \"agent\": \" \""] {
+            let asked = asked(more).unwrap();
+            assert_eq!((asked.task, asked.agent), (None, None), "{more}");
+        }
+        let task = TaskId::generate();
+        let given = asked(&format!(", \"task\": \"{task}\"")).unwrap();
+        assert_eq!(given.task, Some(task));
+        assert!(asked(", \"agent\": \"agent_\"").is_err());
     }
 }

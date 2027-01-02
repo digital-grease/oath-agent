@@ -52,7 +52,8 @@ use oath_execution::capability::filesystem::{
     FilesystemCapability, PatchRequest, ReadRequest, SearchRequest,
 };
 use oath_execution::capability::process::{
-    ControlOutcome, ExecRequest, ProcessCapability, ProcessControl, ProcessElevation, StartRequest,
+    ControlOutcome, DEFAULT_TIMEOUT_MS, ExecRequest, MAX_TIMEOUT_MS, MAX_UNWAITED_TIMEOUT_MS,
+    ProcessCapability, ProcessControl, ProcessElevation, StartRequest,
 };
 use oath_execution::{
     Authorization, CapabilityContext, CapabilityError, DispatchMark, ResultPayload,
@@ -309,6 +310,9 @@ pub struct OtherWorkers {
 /// Ends a command its model was told is still running: carried out by the loop, which holds it.
 pub(crate) const EXEC_END: &str = "exec.end";
 
+/// The tool that waits for a command that runs on, which the loop carries out too.
+pub(crate) const EXEC_WAIT: &str = "exec.wait";
+
 /// An agent program's request to search the web itself while it works: no
 /// model's tool, and refused in any catalogue but a program's.
 pub(crate) const PROGRAM_SEARCH: &str = "program.search";
@@ -341,6 +345,21 @@ impl ToolOutcome {
             taints: Vec::new(),
             needs_sign_in: false,
             to_find: Vec::new(),
+        }
+    }
+
+    /// A call the host did not begin, for `why`, which is all it came to.
+    pub(crate) fn not_begun(
+        operation_id: OperationId,
+        call: &oath_inference::contract::ToolCall,
+        why: String,
+    ) -> Self {
+        Self {
+            status: OperationStatus::Failed,
+            error: Some(truncate(&why)),
+            observation: truncate(&why),
+            error_kind: Some("failed"),
+            ..Self::goes_on(operation_id, call)
         }
     }
 }
@@ -1548,7 +1567,10 @@ impl ToolCatalog {
                             "items": { "type": "string" }
                         },
                         "cwd": { "type": "string" },
-                        "timeout_ms": { "type": "integer", "minimum": 1 },
+                        "timeout_ms": {
+                            "type": "integer", "minimum": 1, "maximum": MAX_UNWAITED_TIMEOUT_MS,
+                            "description": exec_timeout_words()
+                        },
                         "reads_only": { "type": "boolean" },
                         "wait_seconds": { "type": "integer", "minimum": 0 },
                         "grants": process_grants_schema(),
@@ -1566,6 +1588,23 @@ impl ToolCatalog {
                     "required": ["call"],
                     "additionalProperties": false,
                     "properties": { "call": { "type": "string" } }
+                }),
+            },
+            ToolDescriptor {
+                name: EXEC_WAIT.into(),
+                description: "Wait for a command of yours that you were told is still running: \
+                              until it ends, or for seconds, whichever is first. Name the call \
+                              it runs as, or none to wait for whichever ends first. What it \
+                              came to is given with the answer. One call waits as long as you \
+                              need: never sleep, or look again and again, for one."
+                    .into(),
+                input_schema: serde_json::json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "call": { "type": "string" },
+                        "seconds": { "type": "integer", "minimum": 1 }
+                    }
                 }),
             },
             ToolDescriptor {
@@ -4045,6 +4084,14 @@ enum PreparedRequest {
     },
 }
 
+/// How long a command may run, as its tool says it.
+fn exec_timeout_words() -> String {
+    format!(
+        "The most it may run: {DEFAULT_TIMEOUT_MS} where you say nothing, up to {MAX_TIMEOUT_MS}, \
+         or up to {MAX_UNWAITED_TIMEOUT_MS} with wait_seconds."
+    )
+}
+
 /// Whether a child working in a view of `mode` is offered the direct tool
 /// `name`: never a background process or a signal, `patch` only in an
 /// `OVERLAY_RW` view it may change, and `exec` there or in an `EPHEMERAL` one
@@ -4053,7 +4100,7 @@ fn child_offered(mode: oath_core::workspace::WorkspaceMode, name: &str) -> bool 
     use oath_core::workspace::WorkspaceMode as Mode;
     match name {
         "patch" => mode == Mode::OverlayRw,
-        "exec" | EXEC_END => matches!(mode, Mode::OverlayRw | Mode::Ephemeral),
+        "exec" | EXEC_END | EXEC_WAIT => matches!(mode, Mode::OverlayRw | Mode::Ephemeral),
         _ => !name.starts_with("process."),
     }
 }
@@ -4871,6 +4918,7 @@ mod tests {
                 "patch",
                 "exec",
                 "exec.end",
+                "exec.wait",
                 "process.start",
                 "process.read",
                 "process.stdin",

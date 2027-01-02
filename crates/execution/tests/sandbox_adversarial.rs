@@ -1630,6 +1630,40 @@ fn a_socket_the_sandbox_makes_is_reached_from_inside() {
     }
 }
 
+#[test]
+fn a_file_goes_from_folder_to_folder_restricted_or_not() {
+    // A file, or a folder, is moved to another folder and given a second name there by one call
+    // each, in the workspace and in `/tmp`. A compiler writes each thing it makes in a folder of
+    // its own and moves it into place, and takes a refusal for a failure, where `mv` copies.
+    // Landlock refuses it to whatever it restricts unless a rule allows it.
+    use oath_execution::sandbox::landlock::{Landlock, Probe, probe};
+    let lab = Lab::new();
+    let script = "import os\n\
+                  for top in ('/workspace', '/tmp'):\n    \
+                  os.makedirs(top + '/made/deep')\n    \
+                  os.makedirs(top + '/kept')\n    \
+                  open(top + '/made/one', 'w').write('1')\n    \
+                  for call, old, new in ((os.rename, 'made/one', 'kept/one'),\n                           \
+                  (os.link, 'kept/one', 'made/two'), (os.rename, 'made/deep', 'kept/deep')):\n        \
+                  try:\n            \
+                  call(top + '/' + old, top + '/' + new)\n            \
+                  print('WENT', top, new)\n        \
+                  except OSError as error:\n            \
+                  print('REFUSED', top, new, error.errno)\n";
+    std::fs::write(lab.workspace.join("move.py"), script).unwrap();
+    for landlock in [
+        Landlock::new(probe(), Some(test_landlock_step())),
+        Landlock::new(Probe::Unavailable, None),
+    ] {
+        for made in ["made", "kept"] {
+            let _ = std::fs::remove_dir_all(lab.workspace.join(made));
+        }
+        let shell = lab.restricted_sh(FULL, landlock, "python3 /workspace/move.py; echo DONE");
+        assert_eq!(shell.out.matches("WENT").count(), 6, "{}", shell.out);
+        assert!(!shell.out.contains("REFUSED"), "{}", shell.out);
+    }
+}
+
 /// Run, in a sandbox restricted as `landlock` says, a shell that says it is
 /// ready, waits for the host to make `late.sock` in the workspace, and
 /// connects to it; and the host, which makes it only once the sandbox said
@@ -1660,7 +1694,9 @@ fn a_socket_made_after_launch(
         landlock,
         "touch /workspace/ready; i=0; \
              while [ ! -S /workspace/late.sock ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done; \
-             python3 /workspace/connect.py /workspace/late.sock; echo DONE",
+             python3 /workspace/connect.py /workspace/late.sock; \
+             mkdir -p /workspace/away && mv -f /workspace/late.sock /workspace/away/late.sock; \
+             python3 /workspace/connect.py /workspace/away/late.sock; echo DONE",
     );
     let listener = host.join().unwrap();
     let reached = !nothing_reached(&listener);
@@ -1695,6 +1731,12 @@ fn with_landlocks_right_a_socket_made_after_launch_is_refused() {
     assert!(shell.out.contains("DONE"), "{}", shell.out);
     assert!(
         shell.out.contains("REFUSED /workspace/late.sock 13"),
+        "{}",
+        shell.out
+    );
+    // Nor from another folder it is moved to, which a sandbox may do with any file.
+    assert!(
+        shell.out.contains("REFUSED /workspace/away/late.sock 13"),
         "{}",
         shell.out
     );

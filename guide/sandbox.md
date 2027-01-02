@@ -108,7 +108,11 @@ cache = true
 - `cache = true` gives every sandbox one writable build cache,
   `~/.cache/oath/build-cache`, outside every folder, with `CARGO_HOME`,
   `UV_CACHE_DIR`, `PIP_CACHE_DIR`, `npm_config_cache`, `GOMODCACHE` and
-  `GOCACHE` pointed into it, so a second build needs no download.
+  `GOCACHE` pointed into it, so a second build needs no download. The first
+  one does, whatever `~/.cargo` holds: your agent asks you for the sites it
+  needs, `index.crates.io` and `static.crates.io` for Rust. Leave `cache` out
+  if what your project needs is downloaded already: cargo then reads
+  `~/.cargo` itself, needs no network, and can add nothing to it.
   `cache_environment` replaces those six with the variables it names,
   each a directory inside the cache. Every session's sandboxes share it.
   `oath sandbox cache clear` empties it, and `oath doctor` says how large

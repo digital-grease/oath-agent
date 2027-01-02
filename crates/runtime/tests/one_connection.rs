@@ -163,6 +163,46 @@ async fn what_the_server_does_not_hold_is_said_whole() {
     );
 }
 
+// What a server says of itself before it answers is no part of an answer: a setting it refuses
+// after that is left out and the call made again, as a request's is, and the turn never knows. An
+// answer that fails once it has begun says why, in the server's words.
+#[tokio::test]
+async fn a_refusal_after_what_a_server_says_of_itself_is_still_a_refusal() {
+    let refused = "prompt_cache_breakpoint is not supported on this model";
+    let server = Speaking::start(
+        vec![
+            Does::Refuses(400, refused),
+            Does::Answers(vec![reads("call_a")]),
+            Does::Answers(vec![says("it uses make")]),
+        ],
+        true,
+    )
+    .await;
+    let outcome = turn(&live(&server, "websocket")).await;
+    assert_eq!(
+        outcome.outcome,
+        LoopOutcome::TurnComplete,
+        "{:?}",
+        outcome.failure
+    );
+    let heard = server.heard();
+    assert!(heard.iter().all(|one| one.over == Some(1)), "{heard:?}");
+    let marked: Vec<bool> = heard
+        .iter()
+        .map(|one| one.body.to_string().contains("prompt_cache_breakpoint"))
+        .collect();
+    assert_eq!(marked, [true, false, false]);
+
+    let server = Speaking::start(vec![Does::Fails(400, "no_code_oath_knows")], true).await;
+    let outcome = turn(&live(&server, "websocket")).await;
+    let failure = format!("{:?}", outcome.failure);
+    assert!(failure.contains("it cannot go on"), "{failure}");
+    assert!(
+        failure.contains("refused the request as malformed"),
+        "{failure}"
+    );
+}
+
 // Lost with a call sent, the connection may have cost what the call was admitted, and the turn
 // goes on by requests, saying again what the server did with its pictures; one that cannot be had
 // costs nothing, and is not asked for again; and none is asked for where the deployment says so.

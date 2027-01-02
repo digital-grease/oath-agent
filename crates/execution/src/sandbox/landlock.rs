@@ -40,6 +40,13 @@
 //! the sandbox made, in the workspace or its private `/tmp`, is reached as
 //! before.
 //!
+//! Any restriction of a filesystem right also refuses to move or link a file
+//! from one folder to another, handled or not (`LANDLOCK_ACCESS_FS_REFER`),
+//! with `EXDEV`, as between two disks. A compiler moves what it makes so, and
+//! takes that for a failure, so a rule at `/` allows it: what a sandbox may
+//! write is for its mounts to say. The kernel still refuses a move that would
+//! give a file a right it had not where it was.
+//!
 //! # The probe
 //!
 //! The host asks the kernel once, at its start ([`probe`]): a ruleset
@@ -265,7 +272,8 @@ pub fn run(arguments: &[OsString]) -> i32 {
 }
 
 /// Restrict this process: connecting to a pathname socket made outside its
-/// new domain refused, but at each of `allowed`; required whole.
+/// new domain refused, but at each of `allowed`; required whole. Nothing else
+/// is refused it.
 #[cfg(target_os = "linux")]
 fn restrict(allowed: &[OsString]) -> Result<(), String> {
     use landlock::{
@@ -274,8 +282,12 @@ fn restrict(allowed: &[OsString]) -> Result<(), String> {
     };
     let mut ruleset = Ruleset::default()
         .set_compatibility(CompatLevel::HardRequirement)
-        .handle_access(AccessFs::ResolveUnix)
+        .handle_access(AccessFs::ResolveUnix | AccessFs::Refer)
         .and_then(Ruleset::create)
+        .map_err(|e| e.to_string())?;
+    let all = PathFd::new("/").map_err(|e| e.to_string())?;
+    ruleset = ruleset
+        .add_rule(PathBeneath::new(all, AccessFs::Refer))
         .map_err(|e| e.to_string())?;
     for path in allowed {
         let fd = PathFd::new(path).map_err(|e| e.to_string())?;

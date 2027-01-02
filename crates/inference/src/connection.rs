@@ -327,9 +327,23 @@ impl OverConnection<'_> {
                     return Err(TransportError::Timeout(timeout));
                 }
             }
-            let text = match tokio::time::timeout(self.first_event, line.socket.next()).await {
-                Ok(Some(Ok(text))) => text,
-                Ok(Some(Err(error))) => return lost(error.to_string()),
+            let begun = async {
+                loop {
+                    let text = line.socket.next().await?;
+                    let event = match &text {
+                        Ok(text) => serde_json::from_str::<Value>(text).unwrap_or_default(),
+                        Err(_) => Value::Null,
+                    };
+                    // What a server says of itself first is neither an answer nor a refusal, as
+                    // a ChatGPT plan's `codex.response.metadata`, which comes before either.
+                    if text.is_err() || is_of_an_answer(&event) {
+                        return Some((text, event));
+                    }
+                }
+            };
+            let (text, event) = match tokio::time::timeout(self.first_event, begun).await {
+                Ok(Some((Ok(text), event))) => (text, event),
+                Ok(Some((Err(error), _))) => return lost(error.to_string()),
                 Ok(None) => {
                     return lost("the server ended the connection before it answered".to_owned());
                 }
@@ -338,7 +352,6 @@ impl OverConnection<'_> {
                     return Err(TransportError::Silent(self.first_event));
                 }
             };
-            let event: Value = serde_json::from_str(&text).unwrap_or_default();
             if event["type"] != "error" {
                 return Ok(Began::Answering { line, text });
             }
@@ -358,6 +371,12 @@ impl OverConnection<'_> {
             }
         }
     }
+}
+
+/// Whether `event` is an answer's, or an error in place of one.
+fn is_of_an_answer(event: &Value) -> bool {
+    let kind = event["type"].as_str().unwrap_or_default();
+    kind == "error" || kind.starts_with("response.")
 }
 
 /// Whether nothing has ended `socket` since it was last read, what its server said meanwhile let

@@ -22,11 +22,36 @@ const PRIVATE_SINCE: &str = "ended by the host because this task has read privat
 /// wait.
 const SOON_DONE: Duration = Duration::from_secs(1);
 
+/// How long a wait that ended nothing was for a turn to be further for it, and not one of many
+/// steps in a row that came to nothing. **Provisional**: a command is worth looking at again after
+/// it, and a model that asks each second is not waiting.
+const WORTH_WAITING: Duration = Duration::from_secs(10);
+
 /// Wait until `raised` is, which may be never.
 async fn raised(mut raised: tokio::sync::watch::Receiver<bool>) {
     if raised.wait_for(|raised| *raised).await.is_err() {
         std::future::pending::<()>().await;
     }
+}
+
+/// Why one more command cannot be let run on beside `commands`, where it cannot: each of those
+/// that still runs, as its model is told it, and how to have room.
+fn no_room(commands: &[Command]) -> Option<String> {
+    let still: Vec<&Command> = commands.iter().filter(|one| !one.has_ended()).collect();
+    if still.len() < MOST {
+        return None;
+    }
+    let mut said = format!(
+        "{} of your commands still run, the most that may beside your turn, so this one was not \
+         begun. Wait for one with `exec.wait`, or end one with `exec.end`, then ask again; or \
+         leave out wait_seconds to wait this one out. They are:",
+        still.len()
+    );
+    for command in still {
+        said.push_str("\n- ");
+        said.push_str(&command.in_a_line());
+    }
+    Some(said)
 }
 
 /// What became of one of the reads run together.
@@ -54,8 +79,14 @@ impl<'a> TurnRunner<'a> {
         let wait = prepared
             .command()
             .and_then(|request| request.wait_seconds)
-            .filter(|_| progress.commands.len() < MOST)
             .map(Duration::from_secs);
+        // It could not be let go, and its model said it would not wait it out: told before it
+        // begins, not by a silence as long as the command.
+        if wait.is_some()
+            && let Some(why) = no_room(&progress.commands)
+        {
+            return Ok(Some(ToolOutcome::not_begun(operation_id, call, why)));
+        }
         let command = self.begin(
             handle,
             turn_id,
@@ -116,7 +147,7 @@ impl<'a> TurnRunner<'a> {
         call: &oath_inference::contract::ToolCall,
         command: Command,
     ) {
-        let then = "Go on with what does not need it, or end your answer to wait for it.";
+        let then = "Go on with what does not need it.";
         progress.results.push(Observation {
             asked: Some(Asked {
                 arguments: call.arguments.clone(),
@@ -338,17 +369,9 @@ impl<'a> TurnRunner<'a> {
         progress: &TurnProgress,
         left: Option<Duration>,
     ) {
-        let out_of_time = async {
-            match left {
-                Some(left) => tokio::time::sleep(left).await,
-                None => std::future::pending().await,
-            }
-        };
         tokio::select! {
-            () = out_of_time => {}
             () = self.one_ends(progress) => {}
-            () = self.spoken_to(turn_id) => {}
-            () = self.cancellation.cancelled() => {}
+            () = self.the_turn_is_wanted(turn_id, left) => {}
         }
     }
 
@@ -384,6 +407,128 @@ impl<'a> TurnRunner<'a> {
             .push(situation::observation_fragment(call.name.clone(), &said).answering(answered));
         self.collect_commands(handle, turn_id, progress, budget)?;
         Ok(!failed)
+    }
+
+    /// Carry out `exec.wait`: until the command it names has ended, or any has where it names
+    /// none, or the time it gives has passed, or the turn has something else to hear. Says
+    /// whether the turn is further for it.
+    pub(super) async fn wait_for_command(
+        &self,
+        handle: &SessionHandle,
+        turn_id: TurnId,
+        progress: &mut TurnProgress,
+        budget: &mut TurnBudget,
+        call: &oath_inference::contract::ToolCall,
+    ) -> Result<bool, StopReason> {
+        let began = std::time::Instant::now();
+        let asked = WaitFor::read(&call.arguments, &progress.commands);
+        let (said, failed, further) = match asked {
+            Err(why) => (why, true, false),
+            Ok(asked) => {
+                let named = asked.named();
+                let ended =
+                    |one: &&Command| one.has_ended() && named.is_none_or(|named| one.id() == named);
+                let it_ends = async {
+                    match progress
+                        .commands
+                        .iter()
+                        .find(|one| Some(one.id().as_str()) == named)
+                    {
+                        Some(command) => command.ended().await,
+                        None => self.one_ends(progress).await,
+                    }
+                };
+                let waited_out = async {
+                    match asked.seconds {
+                        Some(seconds) => tokio::time::sleep(Duration::from_secs(seconds)).await,
+                        None => std::future::pending().await,
+                    }
+                };
+                let left = budget.running_left(self.clock.now());
+                tokio::select! {
+                    biased;
+                    () = it_ends => {}
+                    () = waited_out => {}
+                    () = self.the_turn_is_wanted(turn_id, left) => {}
+                }
+                let over: Vec<String> = progress
+                    .commands
+                    .iter()
+                    .filter(ended)
+                    .map(Command::id)
+                    .collect();
+                let waited = began.elapsed();
+                if over.is_empty() {
+                    let mut said =
+                        format!("still running after you waited {} s:", waited.as_secs());
+                    for command in &progress.commands {
+                        said.push_str("\n- ");
+                        said.push_str(&command.in_a_line());
+                    }
+                    (said, false, waited >= WORTH_WAITING)
+                } else {
+                    (
+                        format!("{} has ended; what it came to follows", over.join(" and ")),
+                        false,
+                        true,
+                    )
+                }
+            }
+        };
+        let answered = loop_call(turn_id, progress, call, failed);
+        progress
+            .observations
+            .push(situation::observation_fragment(call.name.clone(), &said).answering(answered));
+        self.collect_commands(handle, turn_id, progress, budget)?;
+        Ok(further)
+    }
+
+    /// Wait until the turn's person has said something to it, it is cancelled, or it has run for
+    /// all it may, `left` of it.
+    async fn the_turn_is_wanted(&self, turn_id: TurnId, left: Option<Duration>) {
+        let out_of_time = async {
+            match left {
+                Some(left) => tokio::time::sleep(left).await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            () = out_of_time => {}
+            () = self.spoken_to(turn_id) => {}
+            () = self.cancellation.cancelled() => {}
+        }
+    }
+}
+
+/// What `exec.wait` is asked.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WaitFor {
+    /// The call the command runs as; none, or none said, for whichever ends first.
+    #[serde(default)]
+    call: Option<String>,
+    /// The most to wait.
+    #[serde(default)]
+    seconds: Option<u64>,
+}
+
+impl WaitFor {
+    /// The one it names, where it names one.
+    fn named(&self) -> Option<&str> {
+        self.call.as_deref().filter(|call| !call.is_empty())
+    }
+
+    /// It, read from `arguments` and held to what runs: what its model is told otherwise.
+    fn read(arguments: &str, commands: &[Command]) -> Result<Self, String> {
+        let asked: Self = serde_json::from_str(arguments)
+            .map_err(|error| format!("invalid arguments: {error}"))?;
+        match asked.named() {
+            _ if commands.is_empty() => Err("no command of yours still runs".to_owned()),
+            Some(named) if !commands.iter().any(|one| one.id() == named) => {
+                Err(format!("no command of yours still runs as {named:?}"))
+            }
+            _ => Ok(asked),
+        }
     }
 }
 

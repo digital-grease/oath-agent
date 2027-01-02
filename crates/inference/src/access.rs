@@ -443,11 +443,63 @@ pub(crate) fn clock_said(
     let size = apart.unsigned_abs();
     let size = if size < 120 {
         format!("{size} seconds")
-    } else {
+    } else if size < 3_600 {
         format!("{} minutes", size / 60)
+    } else {
+        let (count, unit) = if size < 86_400 {
+            (size / 3_600, "hour")
+        } else {
+            (size / 86_400, "day")
+        };
+        format!("{count} {unit}{}", if count == 1 { "" } else { "s" })
     };
     format!(
         "this machine's clock is {size} {} the provider's",
         if apart > 0 { "ahead of" } else { "behind" }
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use oath_core::time::Timestamp;
+
+    use super::*;
+
+    // A computer that keeps its clock in another zone's time is off by hours, and one whose battery
+    // has run down by days: each is said as a person would.
+    #[test]
+    fn how_far_a_clock_is_off_is_said_in_the_largest_unit_it_fills() {
+        let epoch = Timestamp::UNIX_EPOCH;
+        assert_eq!(
+            clock_said(epoch, None),
+            "this machine's clock is not the provider's"
+        );
+        assert_eq!(
+            clock_said(epoch, Some(epoch)),
+            "this machine's clock is the provider's to half a minute"
+        );
+        for (seconds, size) in [
+            (30, "30 seconds"),
+            (119, "119 seconds"),
+            (120, "2 minutes"),
+            (3_599, "59 minutes"),
+            (3_600, "1 hour"),
+            (18_000, "5 hours"),
+            (86_399, "23 hours"),
+            (86_400, "1 day"),
+            (172_800, "2 days"),
+        ] {
+            let later = epoch.saturating_add(Duration::from_secs(seconds));
+            assert_eq!(
+                clock_said(later, Some(epoch)),
+                format!("this machine's clock is {size} ahead of the provider's")
+            );
+            assert_eq!(
+                clock_said(epoch, Some(later)),
+                format!("this machine's clock is {size} behind the provider's")
+            );
+        }
+    }
 }

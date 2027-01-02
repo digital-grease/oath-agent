@@ -8,7 +8,8 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    # A release's branch too: it is known to pass before it is tagged, and a tag stays.
+    branches: [main, "release-*"]
   pull_request:
   # The release workflow runs this whole gate on its tag first.
   workflow_call:

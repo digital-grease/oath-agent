@@ -196,6 +196,125 @@ async fn a_command_that_runs_on_is_ended_by_its_name() {
     assert!(last.contains("has ended"), "{last}");
 }
 
+// Four of a turn's commands may run on beside it. One more that its model would not wait out is not
+// begun, and its model is told so at once, with what each of the four is at, where it would have
+// heard nothing for as long as the command runs. One that has ended makes room for another.
+#[tokio::test]
+async fn a_command_there_is_no_room_to_let_run_on_is_not_begun_and_its_model_is_told() {
+    let wire = Wire::Responses;
+    // The first is waited for long enough to have printed.
+    let held = |says: &str, wait: u64| {
+        command(
+            &format!("{says}; while [ ! -e go ]; do sleep 0.05; done"),
+            wait,
+        )
+    };
+    let replies = vec![
+        calling(&[
+            held("echo one", 2),
+            held("echo two", 0),
+            held("echo three", 0),
+            held("true", 0),
+        ]),
+        calling(&[command("echo > begun", 0)]),
+        // Waited out, it may be one more.
+        calling(&[(
+            "exec",
+            json!({ "argv": ["/bin/sh", "-c", "echo > go; echo waited out"] }),
+        )]),
+        wire.text("they are ending"),
+        calling(&[command("echo there was room", 30)]),
+        wire.text("done"),
+    ];
+    let live = Live::start(wire, replies, false).await;
+    let began = std::time::Instant::now();
+    assert_eq!(
+        turn(&live, Cancellation::new()).await,
+        LoopOutcome::TurnComplete
+    );
+    assert!(began.elapsed() < Duration::from_secs(40), "told at once");
+    let bodies = live.bodies();
+    let told = &pairs(wire, &bodies[2])[4].3;
+    for said in [
+        "4 of your commands still run",
+        "this one was not begun",
+        "`exec.end`",
+        "echo one; while",
+        "which printed last: one",
+        "echo three; while",
+        "which has printed nothing yet",
+    ] {
+        assert!(told.contains(said), "{said}: {told}");
+    }
+    assert!(!live.folder().join("begun").exists());
+    let last = bodies.last().unwrap().to_string();
+    assert!(last.contains("waited out"), "{last}");
+    assert!(last.contains("there was room"), "{last}");
+}
+
+// One call waits for what runs on: for the time it gives, and is told what still runs and what each
+// printed last; for the one it names; or for whichever ends first. What ended is given with it. A
+// name that is none of its, and a wait for nothing, are said to be.
+#[tokio::test]
+async fn a_model_waits_for_its_command_in_one_call() {
+    let wire = Wire::Responses;
+    let wait = |asked: Value| calling(&[("exec_wait", asked)]);
+    let replies = vec![
+        calling(&[
+            command(
+                "echo one; while [ ! -e go ]; do sleep 0.05; done; echo built",
+                1,
+            ),
+            command("while [ ! -e stop ]; do sleep 0.05; done; echo stopped", 0),
+        ]),
+        wait(json!({ "call": "", "seconds": 1 })),
+        wait(json!({ "call": "call_none" })),
+        calling(&[
+            ("exec", json!({ "argv": ["/bin/sh", "-c", "echo > go"] })),
+            ("exec_wait", json!({})),
+        ]),
+        calling(&[
+            ("exec", json!({ "argv": ["/bin/sh", "-c", "echo > stop"] })),
+            ("exec_wait", json!({ "seconds": 50 })),
+        ]),
+        wait(json!({})),
+        wire.text("done"),
+    ];
+    let live = Live::start(wire, replies, false).await;
+    let began = std::time::Instant::now();
+    assert_eq!(
+        turn(&live, Cancellation::new()).await,
+        LoopOutcome::TurnComplete
+    );
+    assert!(began.elapsed() < Duration::from_secs(40), "none slept");
+    let bodies = live.bodies();
+    let told = |body: usize, at: usize| pairs(wire, &bodies[body])[at].3.clone();
+    let still = told(2, 2);
+    assert!(
+        still.contains("still running after you waited 1 s"),
+        "{still}"
+    );
+    assert!(still.contains("printed last: one"), "{still}");
+    assert!(still.contains("while [ ! -e stop ]"), "{still}");
+    assert!(
+        told(3, 3).contains("no command of yours still runs as"),
+        "{}",
+        told(3, 3)
+    );
+    let after = told(4, 5);
+    assert!(
+        after.contains("has ended; what it came to follows"),
+        "{after}"
+    );
+    assert!(bodies[4].to_string().contains("built"), "{}", bodies[4]);
+    assert!(bodies[5].to_string().contains("stopped"), "{}", bodies[5]);
+    let nothing = bodies[6].to_string();
+    assert!(
+        nothing.contains("no command of yours still runs"),
+        "{nothing}"
+    );
+}
+
 // Waiting beside a command that runs on, for what its person is asked or must allow, a turn goes on
 // as soon as it has it, the command still running; and it hears its person, or ends, at once, the
 // command with it.

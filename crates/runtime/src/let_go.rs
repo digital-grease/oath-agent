@@ -35,6 +35,11 @@ pub(crate) const MOST: usize = 4;
 /// **Provisional**: the lines a person would look at to see how far it is.
 const SO_FAR_BYTES: usize = 1024;
 
+/// How much of a command, and of the last line it printed, is told where several are told of.
+///
+/// **Provisional**: enough to know one from another.
+const IN_A_LINE_CHARS: usize = 160;
+
 /// What runs a turn's commands beside the rest of its work.
 #[derive(Default)]
 pub(crate) struct Commands<'a> {
@@ -87,6 +92,20 @@ struct Shared {
     /// Why that could not be recorded, which stops the turn.
     unrecorded: Mutex<Option<RuntimeError>>,
     printed: Printed,
+}
+
+/// `text` in a line, cut where it is long.
+fn shortened(text: &str) -> String {
+    let mut line: String = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(IN_A_LINE_CHARS + 1)
+        .collect();
+    if line.chars().count() > IN_A_LINE_CHARS {
+        line.pop();
+        line.push('…');
+    }
+    line
 }
 
 /// One command of a turn, running.
@@ -252,12 +271,42 @@ impl Command {
         crate::observation::call_id(self.operation_id)
     }
 
+    /// It in a line: its name, how long it has run, what it runs, and the last line it printed.
+    pub(crate) fn in_a_line(&self) -> String {
+        let argv = serde_json::from_str::<serde_json::Value>(&self.call.arguments)
+            .ok()
+            .and_then(|asked| {
+                let words = asked["argv"]
+                    .as_array()?
+                    .iter()
+                    .filter_map(|word| word.as_str());
+                Some(words.collect::<Vec<_>>().join(" "))
+            })
+            .unwrap_or_default();
+        let so_far = self.shared.printed.latest(SO_FAR_BYTES);
+        let last = so_far
+            .lines()
+            .rev()
+            .map(str::trim)
+            .find(|line| !line.is_empty());
+        format!(
+            "{}, for {} s: `{}`, {}",
+            self.id(),
+            self.began.elapsed().as_secs(),
+            shortened(&argv),
+            last.map_or_else(
+                || "which has printed nothing yet".to_owned(),
+                |last| format!("which printed last: {}", shortened(last))
+            )
+        )
+    }
+
     /// The answer to its call while it runs on, `then` saying what follows.
     pub(crate) fn still_running(&self, then: &str) -> String {
         let seconds = self.began.elapsed().as_secs();
         let mut said = format!(
             "still running after {seconds} s, as {}; what it comes to is given to you when it \
-             ends, and `exec.end` ends it sooner. {then}",
+             ends. `exec.wait` waits for it, and `exec.end` ends it sooner. {then}",
             self.id()
         );
         let so_far = self.shared.printed.latest(SO_FAR_BYTES);

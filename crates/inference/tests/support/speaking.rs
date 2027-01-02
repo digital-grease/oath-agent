@@ -1,6 +1,7 @@
 //! A server of the Responses API that keeps connections, as OpenAI's says it does: it remembers
 //! the last answer it gave on each, takes what is new after it, and refuses the rest as OpenAI's
-//! does: an answer it does not hold, and an output for a call it does not know.
+//! does: an answer it does not hold, and an output for a call it does not know. Before it answers
+//! or refuses it says something of itself, as a ChatGPT plan's does.
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
@@ -21,6 +22,8 @@ pub(crate) enum Does {
     Answers(Vec<Value>),
     /// Refuse it, with this status and code.
     Refuses(u16, &'static str),
+    /// Begin to answer, and then fail with this status and code.
+    Fails(u16, &'static str),
     /// End the connection, or give a request no answer, having taken the call.
     HangsUp,
     /// End the connection part way through an answer that says this.
@@ -191,7 +194,7 @@ impl Session {
                 "application/json",
                 json!({ "error": { "code": code, "message": code } }).to_string(),
             ),
-            Does::HangsUp | Does::BreaksOff(_) => return,
+            Does::HangsUp | Does::BreaksOff(_) | Does::Fails(..) => return,
         };
         let head = format!(
             "HTTP/1.1 {status} Said\r\ncontent-type: {kind}\r\ncontent-length: {}\r\n\
@@ -295,6 +298,14 @@ impl Session {
                     vec![json!({ "type": "error", "status": status,
                                  "error": { "code": code, "message": code } })]
                 }
+                Does::Fails(status, code) => {
+                    held = None;
+                    let mut all = events("resp_failed", &[]);
+                    all.truncate(1);
+                    all.push(json!({ "type": "error", "status": status,
+                                     "error": { "code": code, "message": "it cannot go on" } }));
+                    all
+                }
                 Does::HangsUp => return,
                 Does::BreaksOff(text) => {
                     let mut all = events("resp_lost", &[says(text)]);
@@ -305,7 +316,9 @@ impl Session {
                     return;
                 }
             };
-            for event in sent {
+            // What a ChatGPT plan's says of itself, before an answer and before a refusal.
+            let first = json!({ "type": "codex.response.metadata", "headers": {} });
+            for event in std::iter::once(first).chain(sent) {
                 if frames.send(Message::text(event.to_string())).await.is_err() {
                     return;
                 }

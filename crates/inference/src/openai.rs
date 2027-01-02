@@ -1582,7 +1582,7 @@ fn normalize_answer(
 ) -> Result<InferenceResult, ProviderError> {
     match body["status"].as_str().unwrap_or_default() {
         "completed" | "incomplete" => {}
-        "failed" => return Err(failed(&body["error"])),
+        "failed" => return Err(failed(&body["error"], None)),
         other => {
             return Err(ProviderError::new(
                 ErrorClass::Unknown,
@@ -1920,8 +1920,9 @@ fn let_go(body: &Value, carried: &[(String, u32)]) -> Vec<u32> {
 }
 
 /// A response that failed with this `error`, normalized by its code: one that
-/// ended `failed`, or an error that came in its stream.
-fn failed(error: &Value) -> ProviderError {
+/// ended `failed`, or an error that came in its stream, by the `status` it
+/// gives where its code is none that is known.
+fn failed(error: &Value, status: Option<u16>) -> ProviderError {
     let code = error["code"].as_str().unwrap_or_default().to_owned();
     if let Some((class, said)) = plan_error(&code) {
         return ProviderError::new(class, with_param(said, error))
@@ -1930,7 +1931,8 @@ fn failed(error: &Value) -> ProviderError {
     }
     // The table a response refused before it streamed is read by, so one code
     // is one class whenever it comes.
-    let (class, said) = crate::codes::openai(error).unwrap_or((ErrorClass::Unknown, ""));
+    let (class, said) = crate::codes::openai(error)
+        .unwrap_or_else(|| (status.map_or(ErrorClass::Unknown, status_class), ""));
     let message = bounded(error["message"].as_str().unwrap_or("the response failed"));
     let mut normalized = ProviderError::new(class, crate::codes::before(said, &message))
         .with_provider_param(&error["param"])
@@ -2121,7 +2123,14 @@ impl crate::sse::Assembler for ResponsesStream {
                     .map_err(|error| error.with_usage(usage).reported())?,
                 );
             }
-            "error" => return Err(failed(&data).with_usage(self.usage)),
+            // A stream has what went wrong in the event itself, and a connection within it.
+            "error" => {
+                let within = Some(&data["error"]).filter(|error| error.is_object());
+                let status = data["status"]
+                    .as_u64()
+                    .and_then(|status| u16::try_from(status).ok());
+                return Err(failed(within.unwrap_or(&data), status).with_usage(self.usage));
+            }
             // The rest say what the terminal event carries whole.
             _ => {}
         }
