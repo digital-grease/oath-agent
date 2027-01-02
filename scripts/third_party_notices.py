@@ -541,8 +541,11 @@ def generate(meta: dict, allowed: set[str], kept: dict[str, str]) -> tuple[str, 
 # What runs this script: the release's Package step writes the file into the
 # archive, beside the licences and before the archive is made, the crates
 # fetched first, on a Python that has tomllib; CI runs both checks, the
-# crates fetched first; `just check` runs `just notices`.
-RELEASE_PYTHON = "- uses: actions/setup-python@v5"
+# crates fetched first; `just check` runs `just notices`. The workflows pin
+# each action to a commit, its version in a comment Renovate keeps current,
+# so setup-python's line is matched at whichever commit it names.
+RELEASE_PYTHON = re.compile(r"- uses: actions/setup-python@\S+(?: # .*)?")
+RELEASE_PYTHON_SAYS = "- uses: actions/setup-python@<a commit or version>"
 RELEASE_LINES = [
     'cp README.md LICENSE-MIT LICENSE-APACHE "dist/${name}/"',
     "cargo fetch --locked",
@@ -556,9 +559,16 @@ CHECKS = [
 ]
 
 
-def positions(text: str, wanted: list[str]) -> list[int]:
+def is_line(line: str, wanted: "str | re.Pattern[str]") -> bool:
+    """`line`, stripped, is `wanted`: equal to it, or matching it whole."""
+    if isinstance(wanted, re.Pattern):
+        return wanted.fullmatch(line) is not None
+    return line == wanted
+
+
+def positions(text: str, wanted: list) -> list[int]:
     lines = [line.strip() for line in text.splitlines()]
-    return [lines.index(line) if line in lines else -1 for line in wanted]
+    return [next((i for i, line in enumerate(lines) if is_line(line, w)), -1) for w in wanted]
 
 
 def wiring_problems(release: str, ci: str, justfile: str) -> list[str]:
@@ -566,7 +576,7 @@ def wiring_problems(release: str, ci: str, justfile: str) -> list[str]:
     at = positions(release, [RELEASE_PYTHON, *RELEASE_LINES])
     if -1 in at or at != sorted(at) or at[-1] - at[1] != len(RELEASE_LINES) - 1:
         problems.append(
-            f"release.yml does not set up Python with {RELEASE_PYTHON!r} and then, "
+            f"release.yml does not set up Python with {RELEASE_PYTHON_SAYS!r} and then, "
             f"in its Package step, run these together and in order: {RELEASE_LINES}"
         )
     at = positions(ci, CHECKS)
@@ -946,14 +956,20 @@ def self_test() -> int:
     # What runs this script, from this repository's own files.
     release, ci, justfile = RELEASE.read_text(), CI.read_text(), JUSTFILE.read_text()
 
-    def without(text: str, line: str) -> str:
-        return "\n".join(each for each in text.splitlines() if each.strip() != line)
+    def without(text: str, line) -> str:
+        return "\n".join(each for each in text.splitlines() if not is_line(each.strip(), line))
 
     found = wiring_problems(release, ci, justfile)
     hold(f"this repository's wiring, found {found}", not found)
     for line in [RELEASE_PYTHON, *RELEASE_LINES]:
-        hold(f"release.yml without {line!r} refused",
+        said = RELEASE_PYTHON_SAYS if line is RELEASE_PYTHON else line
+        hold(f"release.yml without {said!r} refused",
              bool(wiring_problems(without(release, line), ci, justfile)))
+    for form in ["- uses: actions/setup-python@v5",
+                 "- uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0"]:
+        hold(f"setup-python as {form!r} accepted", RELEASE_PYTHON.fullmatch(form) is not None)
+    for form in ["- uses: actions/setup-node@v4", "- uses: actions/setup-python", "# - uses: actions/setup-python@v5"]:
+        hold(f"{form!r} not taken for setup-python", RELEASE_PYTHON.fullmatch(form) is None)
     late = without(release, RELEASE_LINES[2]).replace(
         RELEASE_LINES[3], f"{RELEASE_LINES[3]}\n{RELEASE_LINES[2]}"
     )
