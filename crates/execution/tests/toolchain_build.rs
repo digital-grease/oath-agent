@@ -263,7 +263,9 @@ fn a_crate_with_a_dependency_builds_with_the_persons_toolchain_and_again_with_no
         &declared,
         Some(&home),
         &ReservedDirectories::default(),
-        Some(&world.dir.path().join("another/oath/build-cache")),
+        // On the disk things are built on: `/tmp` may be kept in memory, with too little room for
+        // anything to be brought.
+        Some(&own.parent().unwrap().join("another/oath/build-cache")),
     ));
     assert!(toolchain.refused().is_empty(), "{:?}", toolchain.refused());
     let afresh = hosted(toolchain);
