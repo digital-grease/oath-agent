@@ -23,6 +23,7 @@
 //! CPU limits its spec names ([`cgroup`]), both delivered by the launch's
 //! trampoline. A host that cannot give a sandbox either runs nothing.
 
+mod brought;
 pub mod bubblewrap;
 #[cfg(target_os = "linux")]
 pub mod cgroup;

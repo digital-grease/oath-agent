@@ -318,6 +318,18 @@ pub struct BuildCache {
     pub variables: Vec<(String, String)>,
 }
 
+impl BuildCache {
+    /// The directory beneath it that `variable` names, where one does.
+    fn directory(&self, variable: &str) -> Option<PathBuf> {
+        let (_, value) = self.variables.iter().find(|(name, _)| name == variable)?;
+        let beneath = Path::new(value).strip_prefix(CACHE_TARGET).ok()?;
+        beneath
+            .components()
+            .all(|part| matches!(part, std::path::Component::Normal(_)))
+            .then(|| beneath.to_owned())
+    }
+}
+
 /// What a person's toolchain is for one host: the folders judged at its
 /// start, those refused and why, the `PATH` entries, the build cache, and
 /// each folder's kept walk.
@@ -332,6 +344,8 @@ pub struct Toolchain {
     /// the launch passes, when set ([`Self::walked_by`]).
     secrets: Option<Arc<SecretRules>>,
     walks: Mutex<HashMap<PathBuf, Kept>>,
+    /// What was brought over to the cache from the folders.
+    brought: super::brought::Brought,
     /// How many walks were made, for a test of the kept one.
     #[cfg(test)]
     walks_made: std::sync::atomic::AtomicUsize,
@@ -572,8 +586,9 @@ impl Toolchain {
     /// it listed holds; its cargo configurations judged by their content; the
     /// `PATH` entries of the folders bound; and the cache. A folder that no
     /// longer holds, whose walk fails, or whose cargo configuration is a link,
-    /// is left out of this launch, the host's log saying why. Blocking: a walk
-    /// lists the folder.
+    /// is left out of this launch, the host's log saying why. What a folder
+    /// bound holds of what the cache is for is brought over to it first
+    /// (`super::brought`). Blocking: a walk lists the folder.
     #[must_use]
     pub fn place(&self, secrets: &Arc<SecretRules>, reserved: &ReservedDirectories) -> Placed {
         let secrets = self.secrets.as_ref().unwrap_or(secrets);
@@ -608,6 +623,12 @@ impl Toolchain {
             .filter(|(index, _)| bound.contains(index))
             .map(|(_, entry)| entry.clone())
             .collect();
+        if let Some(cache) = &self.cache {
+            for (_, folder) in &placed.folders {
+                self.brought
+                    .bring(folder, &cache.host, |variable| cache.directory(variable));
+            }
+        }
         placed
     }
 

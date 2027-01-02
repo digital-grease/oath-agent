@@ -118,28 +118,32 @@ fn a_crate_with_a_dependency_builds_with_the_persons_toolchain_and_again_with_no
         .unwrap();
     rt.block_on(backend.probe())
         .expect("this host builds sandboxes");
-    let supervisor = ProcessSupervisor::new(
-        Arc::new(backend) as Arc<dyn SandboxBackend>,
-        world.writer.clone(),
-        world.clock.clone(),
-        Arc::new(
-            oath_store::artifact::LocalCasArtifactStore::open(
-                world.dir.path().join("artifacts"),
-                world.db.clone(),
-                world.clock.clone(),
-            )
-            .unwrap(),
-        ),
-    )
-    .with_reserved(reserved)
-    .with_toolchain(toolchain)
-    // As an installed host has it: what the kernel refuses a sandbox so restricted, a build may
-    // need.
-    .with_landlock(Landlock::new(probe(), Some(test_landlock_step())))
-    .with_egress(Arc::new(EgressHost::new(
-        world.dir.path().join("egress"),
-        forwarder(),
-    )));
+    let backend: Arc<dyn SandboxBackend> = Arc::new(backend);
+    let hosted = |toolchain: Arc<Toolchain>| {
+        ProcessSupervisor::new(
+            Arc::clone(&backend),
+            world.writer.clone(),
+            world.clock.clone(),
+            Arc::new(
+                oath_store::artifact::LocalCasArtifactStore::open(
+                    world.dir.path().join("artifacts"),
+                    world.db.clone(),
+                    world.clock.clone(),
+                )
+                .unwrap(),
+            ),
+        )
+        .with_reserved(ReservedDirectories::default())
+        .with_toolchain(toolchain)
+        // As an installed host has it: what the kernel refuses a sandbox so restricted, a build
+        // may need.
+        .with_landlock(Landlock::new(probe(), Some(test_landlock_step())))
+        .with_egress(Arc::new(EgressHost::new(
+            world.dir.path().join("egress"),
+            forwarder(),
+        )))
+    };
+    let supervisor = hosted(toolchain);
     let context = CapabilityContext {
         principal_id: world.principal_id,
         agent_id: world.agent_id,
@@ -148,7 +152,7 @@ fn a_crate_with_a_dependency_builds_with_the_persons_toolchain_and_again_with_no
         workspace_id: world.workspace_id,
         operation: None,
     };
-    let build = |elevated: Elevated, script: &str| {
+    let build_by = |supervisor: &ProcessSupervisor, elevated: Elevated, script: &str| {
         let launch = Launch {
             context: &context,
             access: WorkspaceAccess::ReadWrite,
@@ -168,6 +172,7 @@ fn a_crate_with_a_dependency_builds_with_the_persons_toolchain_and_again_with_no
         };
         rt.block_on(supervisor.run(launch)).expect("a sandbox ran")
     };
+    let build = |elevated: Elevated, script: &str| build_by(&supervisor, elevated, script);
     // The first build fetches its dependency through the gateway, as a
     // person's answer to the network question lets it.
     let destinations = ["index.crates.io:443", "static.crates.io:443"]
@@ -216,4 +221,62 @@ fn a_crate_with_a_dependency_builds_with_the_persons_toolchain_and_again_with_no
         "the registry is the cache's"
     );
     assert!(Path::new(&home).join(".rustup").is_dir());
+
+    // And the third, from a cache that holds nothing, needs none either where a folder the person
+    // shows holds what their own cargo fetched: it is brought over first. Outside `/tmp`, whose
+    // place inside is the sandbox's own.
+    let target = concat!(env!("CARGO_MANIFEST_DIR"), "/../../target");
+    std::fs::create_dir_all(target).unwrap();
+    let own = tempfile::tempdir_in(target).unwrap();
+    let own = std::fs::canonicalize(own.path()).unwrap().join("cargo");
+    std::fs::create_dir_all(&own).unwrap();
+    std::fs::rename(
+        world
+            .dir
+            .path()
+            .join("cache/oath/build-cache/cargo/registry"),
+        own.join("registry"),
+    )
+    .or_else(|_| {
+        // Another disk's.
+        let from = world
+            .dir
+            .path()
+            .join("cache/oath/build-cache/cargo/registry");
+        let status = std::process::Command::new("cp")
+            .arg("-a")
+            .args([&from, &own.join("registry")])
+            .status()?;
+        assert!(status.success());
+        Ok::<_, std::io::Error>(())
+    })
+    .unwrap();
+    let declared = ToolchainDeclaration {
+        toolchains: vec![
+            "~/.rustup".to_owned(),
+            "~/.cargo".to_owned(),
+            own.display().to_string(),
+        ],
+        ..declared
+    };
+    let toolchain = Arc::new(Toolchain::judge(
+        &declared,
+        Some(&home),
+        &ReservedDirectories::default(),
+        Some(&world.dir.path().join("another/oath/build-cache")),
+    ));
+    assert!(toolchain.refused().is_empty(), "{:?}", toolchain.refused());
+    let afresh = hosted(toolchain);
+    let third = build_by(
+        &afresh,
+        Elevated::none(),
+        "rm -rf target && cargo build --quiet 2>&1 && ./target/debug/built-in-the-sandbox",
+    );
+    assert_eq!(
+        (third.status, third.exit_code),
+        (ProcessStatus::Exited, Some(0)),
+        "{} {}",
+        text(&third.stdout),
+        text(&third.stderr)
+    );
 }
