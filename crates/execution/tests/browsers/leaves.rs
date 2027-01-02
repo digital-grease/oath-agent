@@ -312,11 +312,7 @@ fn a_stop_is_no_answer() {
 fn what_a_page_sends_in_the_moment_it_goes_is_not_sent_and_is_told_of() {
     on_pages_of(Whose::Web, |page| async move {
         for to in ["form", "slowly"] {
-            page.opens("chain").await;
-            page.told(json!({ "do": "left_click", "element": "button \"Sends at the end\"" }))
-                .await;
-            let goes = json!({ "do": "navigate", "url": format!("localhost:8130/{to}") });
-            let asks = page.sends_by_itself(&[goes]).await;
+            let asks = page.sends_as_it_goes(&format!("localhost:8130/{to}")).await;
             assert_eq!(asks.len(), 1, "{asks:?}");
             assert!(
                 asks[0].address.ends_with("/order-at-beforeunload"),
@@ -434,11 +430,7 @@ fn nothing_a_page_sends_as_it_goes_is_asked_about_by_another_way() {
         assert!(news.contains("/order-in-a-frame as it was left"), "{news}");
 
         page.browser.allow("pay.localhost");
-        page.opens("chain").await;
-        page.told(json!({ "do": "left_click", "element": "button \"Sends at the end\"" }))
-            .await;
-        let goes = json!({ "do": "navigate", "url": "pay.localhost:8130/form" });
-        let asks = page.sends_by_itself(&[goes]).await;
+        let asks = page.sends_as_it_goes("pay.localhost:8130/form").await;
         assert!(
             asks[0].address.ends_with("/order-at-beforeunload"),
             "{asks:?}"

@@ -31,3 +31,9 @@ retries = 0
 [[profile.default.overrides]]
 filter = 'test(/a_host_killed_while_its_sandbox_is_built/)'
 threads-required = "num-test-threads"
+
+# A browser is half a dozen processes of its own, and its tests are of what comes
+# in which order: one for each processor makes each late for all the others.
+[[profile.default.overrides]]
+filter = 'test(/^browsers::/) | test(/^watching_page::/)'
+threads-required = 2

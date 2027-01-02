@@ -644,7 +644,7 @@ fn more_than_a_thousand_protected_paths_refuse_the_launch() {
     // A thousand exactly still launches.
     std::fs::remove_dir_all(lab.workspace.join("r0")).unwrap();
     let outcome = lab.exec("touch /workspace/ran && echo RAN").unwrap();
-    assert!(stdout(&outcome).contains("RAN"));
+    assert!(stdout(&outcome).contains("RAN"), "{outcome:?}");
 }
 
 // "At prepare": a workspace binding that is or holds a reserved directory is

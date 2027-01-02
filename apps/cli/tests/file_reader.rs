@@ -243,7 +243,12 @@ async fn a_file_that_breaks_its_reader_ends_it_and_nothing_else() {
     for (script, limit, said) in [
         ("sleep 600", Duration::from_secs(2), "longer than 2 seconds"),
         ("cat /dev/zero", within, "more than an answer may be"),
-        ("tail /dev/zero", within, "of memory"),
+        // What `tail` holds of a file without lines is not the same in every system's.
+        (
+            "/usr/bin/python3 -c \"b'x' * (4 << 30)\"",
+            within,
+            "of memory",
+        ),
         (
             "echo what the file said; exit 0",
             within,

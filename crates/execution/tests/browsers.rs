@@ -216,7 +216,31 @@ impl Worked {
                 other => panic!("{step}: {other:?}"),
             }
         }
-        panic!("it sends something");
+        let news = self.browser.news().join("\n");
+        panic!("it sends something: {news}\n{}", self.sent().await);
+    }
+
+    /// Go `to` from a page that sends something as it begins to be left, and give what is asked about.
+    /// A browser at work on much else may say that a page goes before it says what that sends: that is
+    /// then not sent, and is told of, and it is gone from again.
+    async fn sends_as_it_goes(&self, to: &str) -> Vec<Change> {
+        for _ in 0..5 {
+            self.opens("chain").await;
+            self.told(json!({ "do": "left_click", "element": "button \"Sends at the end\"" }))
+                .await;
+            let goes = json!({ "do": "navigate", "url": to });
+            match self.steps(&[goes]).await.remove(0) {
+                Err(Stopped::Sends(changes)) => return changes,
+                Ok(_) => {}
+                other => panic!("{other:?}"),
+            }
+            let news = self.browser.news().join("\n");
+            assert!(
+                news.contains("/order-at-beforeunload as it was left, and it was not"),
+                "{news}"
+            );
+        }
+        panic!("it is never said in time");
     }
 
     /// Press what `name` finds, and give what its page would send of it.
