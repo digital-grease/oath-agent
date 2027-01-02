@@ -2990,10 +2990,11 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                 // as a turn that comes to wait on its person ends in process.
                 return headless::answered_while_paused(session.id(), *output);
             }
-            let outcome = run_turn_telling(cli, &runtime, |cancellation| {
+            let mut telling = telling(cli, session.id(), *output)?;
+            let outcome = run_turn_telling(cli, &runtime, &mut telling, |cancellation| {
                 SessionRuntime::resume(&runtime, session.id(), cancellation)
             })?;
-            report_turn(&outcome, session.id(), cli, *output)
+            report_turn(&outcome, session.id(), cli, *output, &mut telling)
         }
 
         Command::Session(SessionCommand::List {
@@ -3881,7 +3882,8 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             // A call from Python that asks its person, or needs their
             // sign-in, waits inside its execution, and so does this command,
             // saying so.
-            let outcome = run_turn_telling(cli, &runtime, |cancellation| {
+            let mut telling = telling(cli, session.id(), *output)?;
+            let outcome = run_turn_telling(cli, &runtime, &mut telling, |cancellation| {
                 runtime.prompt_declaring(
                     session.id(),
                     &instruction,
@@ -3892,7 +3894,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                     Some(oath_core::principal::LOCAL_USER),
                 )
             });
-            report_turn(&outcome?, session.id(), cli, *output)
+            report_turn(&outcome?, session.id(), cli, *output, &mut telling)
         }
 
         Command::Session(SessionCommand::Resume {
@@ -3990,11 +3992,12 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             let runtime =
                 build_runtime(cli, run)?.admitting_as(oath_core::session::TurnIntent::Unattended);
             // As the person: a paused session is resumed first.
-            let outcome = run_turn_telling(cli, &runtime, |cancellation| {
+            let mut telling = telling(cli, session.id(), *output)?;
+            let outcome = run_turn_telling(cli, &runtime, &mut telling, |cancellation| {
                 runtime.resume_as(oath_core::principal::LOCAL_USER, session.id(), cancellation)
             })?;
             match outcome {
-                Some(outcome) => report_turn(&outcome, session.id(), cli, *output),
+                Some(outcome) => report_turn(&outcome, session.id(), cli, *output, &mut telling),
                 None => {
                     println!("resumed; no turn was waiting");
                     Ok(())
@@ -5833,10 +5836,13 @@ fn run_then_shut_down<T>(
 /// sign in and decline, which the execution finds in the store when another
 /// terminal runs them. A Ctrl-C cancels the turn, which withdraws a question it
 /// waits on and ends a call held for a sign-in unsent; a second ends the
-/// command at once, as an interrupted process ends.
+/// command at once, as an interrupted process ends. Under `--json` the turn's
+/// frames are written as they are recorded, by `telling`, and everything else
+/// goes to standard error.
 fn run_turn_telling<T, Fut>(
     cli: &Cli,
     runtime: &InProcessSessionRuntime,
+    telling: &mut headless::Telling,
     turn: impl FnOnce(Cancellation) -> Fut,
 ) -> Result<T, CliError>
 where
@@ -5851,7 +5857,7 @@ where
         tokio::pin!(turn);
         let mut listening = true;
         let mut listening_for_sign_ins = true;
-        let mut listening_for_covers = true;
+        let mut listening_to_all = true;
         let mut interrupted = false;
         let outcome = loop {
             tokio::select! {
@@ -5859,25 +5865,26 @@ where
                 question = heard.recv(), if listening => match question {
                     Ok(question) => {
                         let sends = waiting_call(cli, &question).map(|pending| pending.arguments);
-                        for line in waiting_lines(&question, sends) {
-                            println!("{line}");
-                        }
+                        telling.say(&waiting_lines(&question, sends));
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => listening = false,
                 },
                 sign_in = sign_ins.recv(), if listening_for_sign_ins => match sign_in {
-                    Ok(sign_in) => print_waiting_sign_in(&sign_in),
+                    Ok(sign_in) => telling.say(&waiting_sign_in_lines(&sign_in)),
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => {
                         listening_for_sign_ins = false;
                     }
                 },
-                event = committed.recv(), if listening_for_covers => match event {
-                    Ok(event) => tell_changed_cover(&event),
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                event = committed.recv(), if listening_to_all => match event {
+                    Ok(event) => {
+                        tell_changed_cover(&event);
+                        telling.hear(&event);
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => telling.catch_up(),
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                        listening_for_covers = false;
+                        listening_to_all = false;
                     }
                 },
                 stop = tokio::signal::ctrl_c() => {
@@ -5893,6 +5900,7 @@ where
         runtime.shutdown().await;
         while let Ok(event) = committed.try_recv() {
             tell_changed_cover(&event);
+            telling.hear(&event);
         }
         Ok(outcome)
     })?
@@ -5994,19 +6002,21 @@ fn waiting_lines(
 /// nothing of the call was sent, and the commands another terminal runs to
 /// sign in or decline, which name no address. The command goes on by itself
 /// once either is given; nothing need be resumed.
-fn print_waiting_sign_in(sign_in: &oath_runtime::waits::WaitingSignIn) {
+fn waiting_sign_in_lines(sign_in: &oath_runtime::waits::WaitingSignIn) -> [String; 4] {
     let name = &sign_in.integration;
-    println!();
-    println!("waiting   sign-in to integration {name}");
-    println!(
-        "the code's call to {} waits for you to sign in, and nothing of it was sent",
-        sign_in.tool
-    );
-    println!(
-        "sign in from another terminal with `oath extension login {name}`, or decline with \
-         `oath extension login {name} --decline`, which fails the call; the code goes on \
-         either way. Or press Ctrl-C to cancel the turn"
-    );
+    [
+        String::new(),
+        format!("waiting   sign-in to integration {name}"),
+        format!(
+            "the code's call to {} waits for you to sign in, and nothing of it was sent",
+            sign_in.tool
+        ),
+        format!(
+            "sign in from another terminal with `oath extension login {name}`, or decline with \
+             `oath extension login {name} --decline`, which fails the call; the code goes on \
+             either way. Or press Ctrl-C to cancel the turn"
+        ),
+    ]
 }
 
 fn print_python(runtime: &oath_runtime::python::Runtime) {
@@ -6487,6 +6497,19 @@ fn block_on<T>(
         .map_err(CliError::Runtime)
 }
 
+/// What writes the frames of a turn of `session` this process runs.
+fn telling(
+    cli: &Cli,
+    session: SessionId,
+    output: headless::TurnOutput,
+) -> Result<headless::Telling, CliError> {
+    Ok(if output.json {
+        headless::Telling::json(Arc::new(open_database(cli)?), session)
+    } else {
+        headless::Telling::default()
+    })
+}
+
 /// Print how a turn ended, and end the command by the table a script reads
 /// ([`headless::EXIT_CODES`]): a turn that did not complete fails it with its
 /// code; one that waits ends it with `6` under `--no-wait`, and otherwise with
@@ -6497,6 +6520,7 @@ fn report_turn(
     session: SessionId,
     cli: &Cli,
     output: headless::TurnOutput,
+    telling: &mut headless::Telling,
 ) -> Result<(), CliError> {
     let (frames, mut ended) =
         headless::turn_of_store(&Arc::new(open_database(cli)?), session, outcome.turn_id)?;
@@ -6543,9 +6567,7 @@ fn report_turn(
         })
     };
     if output.json {
-        for frame in &frames {
-            headless::record(&headless::frame_record(frame));
-        }
+        telling.rest(&frames);
         if waits {
             headless::record(&serde_json::json!({
                 "type": "waiting",

@@ -522,7 +522,8 @@ fn speak(
         None => {
             crate::refuse_if_a_daemon_is_serving(cli)?;
             let runtime = crate::build_runtime(cli, run)?;
-            let reached = crate::run_turn_telling(cli, &runtime, |cancellation| {
+            let mut telling = crate::headless::Telling::default();
+            let reached = crate::run_turn_telling(cli, &runtime, &mut telling, |cancellation| {
                 let runtime = &runtime;
                 async move {
                     let reached = say(runtime).await?;

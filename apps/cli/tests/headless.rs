@@ -1272,3 +1272,157 @@ fn a_file_is_given_with_a_prompt_from_the_command_line() {
         .collect();
     assert_eq!(messages, [vec!["notes.txt"], vec!["notes.txt", "id_rsa"]]);
 }
+
+// In process too, `--json` writes each event as it is recorded and not once the turn has ended: a
+// program that reads them sees what the turn is at, and could stop it. Each is written once, in
+// order, and the result comes last.
+#[test]
+fn in_process_the_json_of_a_turn_comes_as_it_goes() {
+    use std::io::BufRead as _;
+
+    let lab = Lab::new();
+    std::fs::write(
+        lab.path("config/oath/policies/ask.toml"),
+        "schema_version = 1\n",
+    )
+    .unwrap();
+    let session = lab.session();
+    let waits = serde_json::json!({
+        "kind": "RESPOND", "finish_reason": "TOOL_CALL",
+        "items": [{ "kind": "TOOL_CALL", "call_id": "1", "name": "exec",
+                    "arguments": serde_json::json!({ "argv": ["/bin/sh", "-c",
+                        "while [ ! -e go ]; do sleep 0.05; done; echo went"] }).to_string() }]
+    });
+    let script = lab.script("waits.json", &[waits, answer("it went")]);
+    let mut prompting = Started::new(
+        lab.command(
+            None,
+            &[
+                "session",
+                "prompt",
+                &session,
+                "wait for it",
+                "--in-process",
+                "--json",
+                "--workspace",
+                &lab.repo(),
+                "--model-script",
+                &script,
+            ],
+        )
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap(),
+    );
+    let lines = std::io::BufReader::new(prompting.child().stdout.take().unwrap()).lines();
+    let mut records: Vec<serde_json::Value> = Vec::new();
+    for line in lines {
+        let record: serde_json::Value = serde_json::from_str(&line.unwrap()).expect("JSON alone");
+        if record["event"] == "tool.call.requested" {
+            // The command waits for this, so the turn has not ended.
+            std::fs::write(lab.path("repo/go"), "").unwrap();
+        }
+        records.push(record);
+    }
+    assert!(prompting.child().wait().unwrap().success());
+    assert!(lab.path("repo/go").exists(), "{records:?}");
+    let result = records.pop().unwrap();
+    assert_eq!(result["type"], "result", "{result}");
+    assert_eq!(result["outcome"], "TURN_COMPLETE", "{result}");
+    let at: Vec<u64> = records
+        .iter()
+        .map(|record| {
+            let cursor = record["cursor"].as_str().unwrap();
+            cursor.rsplit('_').next().unwrap().parse().unwrap()
+        })
+        .collect();
+    assert!(at.windows(2).all(|two| two[0] < two[1]), "{at:?}");
+    for event in [
+        "session.user_message.received",
+        "turn.started",
+        "turn.completed",
+    ] {
+        let told = records.iter().filter(|one| one["event"] == event).count();
+        assert_eq!(told, 1, "{event}: {records:?}");
+    }
+}
+
+// A worker that goes on before the turn that waits for it has frames of its own, and they are not
+// taken for the turn's: every frame of the turn a resume goes on with is written, its beginning
+// among them.
+#[test]
+fn a_resume_that_sets_a_worker_going_first_writes_the_turn_that_waited_whole() {
+    let lab = Lab::new();
+    let session = lab.session();
+    let delegate = serde_json::json!({
+        "kind": "RESPOND", "finish_reason": "TOOL_CALL",
+        "items": [{ "kind": "TOOL_CALL", "call_id": "1", "name": "agents.delegate",
+                    "arguments": serde_json::json!({
+                        "profile": "implementer", "objective": "run it",
+                        "budget": { "max_calls": 6 },
+                        "success_criteria": ["it ran"] }).to_string() }]
+    });
+    let join = serde_json::json!({
+        "kind": "RESPOND", "finish_reason": "TOOL_CALL",
+        "items": [{ "kind": "TOOL_CALL", "call_id": "2", "name": "agents.join",
+                    "arguments": "{}" }]
+    });
+    let run = |arguments: &[&str]| within(lab.command(None, arguments), Duration::from_secs(120));
+    let first = lab.script("first.json", &[delegate, join, exec()]);
+    let repo = lab.repo();
+    let waited = run(&[
+        "session",
+        "prompt",
+        &session,
+        "have it run",
+        "--in-process",
+        "--json",
+        "--no-wait",
+        "--workspace",
+        &repo,
+        "--model-script",
+        &first,
+    ]);
+    // The turn waits for its worker, and the worker for its person.
+    assert_eq!(waited.status.code(), Some(0), "{}", said(&waited));
+    assert_eq!(json_lines(&waited).last().unwrap()["outcome"], "WAITING");
+    let approval = {
+        let db =
+            oath_store::Database::open(oath_store::DatabaseConfig::new(lab.path("data/state.db")))
+                .unwrap();
+        let pending =
+            oath_store::repository::approval::list_pending(&db.reader().unwrap()).unwrap();
+        pending[0].id.to_string()
+    };
+    let resolved = lab.oath(None, &["approval", "resolve", &approval, "once"]);
+    assert!(resolved.status.success(), "{}", said(&resolved));
+    let then = lab.script(
+        "then.json",
+        &[answer("it ran"), answer("all done"), answer("more")],
+    );
+    let went = run(&[
+        "session",
+        "resume",
+        &session,
+        "--in-process",
+        "--json",
+        "--workspace",
+        &repo,
+        "--model-script",
+        &then,
+    ]);
+    let records = json_lines(&went);
+    let of = |event: &str| records.iter().filter(|one| one["event"] == event).count();
+    assert_eq!(of("turn.started"), 1, "{records:?}");
+    assert!(
+        records
+            .iter()
+            .any(|one| one["data"]["tool_name"] == "agents.delegate"),
+        "{records:?}"
+    );
+    assert!(
+        !records.iter().any(|one| one["data"]["tool_name"] == "exec"),
+        "a worker's are not the turn's: {records:?}"
+    );
+}

@@ -996,6 +996,145 @@ fn tell_waiting(session: SessionId, waits: &Waits, json: bool) {
     );
 }
 
+/// `envelope` as a daemon would send it, where it is one a client is told.
+fn frame_of(
+    db: &oath_store::Database,
+    envelope: &oath_core::event::EventEnvelope,
+) -> Option<EventFrame> {
+    let event = oath_protocol::public_name(&envelope.payload)?;
+    let mut data = oath_protocol::event_envelope_body(envelope)?;
+    if let Some(task) = envelope.task_id
+        && let Ok(Some(whose)) = oath_runtime::inspect::program_of(db, task)
+    {
+        oath_protocol::join_program(
+            &envelope.payload,
+            &mut data,
+            whose.program_task_id,
+            &whose.program,
+            &whose.objective,
+        );
+    }
+    Some(EventFrame {
+        protocol: oath_protocol::ProtocolVersion::CURRENT.major,
+        cursor: Some(EventCursor::from_global_seq(envelope.global_seq)),
+        event,
+        session_id: envelope.session_id,
+        turn_id: envelope.turn_id,
+        agent_id: envelope.agent_id,
+        recorded_at: Some(envelope.recorded_at),
+        data,
+    })
+}
+
+/// The frames of a turn this process runs, written under `--json` as each is
+/// recorded, as a daemon's are: a program that reads them sees the turn as it
+/// goes. What was not written by the turn's end is written then
+/// ([`Telling::rest`]), so none is lost and none told twice.
+#[derive(Default)]
+pub(crate) struct Telling {
+    /// The store they are read from and the session whose turn it is, where
+    /// `--json` asks for them.
+    json: Option<(Arc<oath_store::Database>, SessionId)>,
+    /// The turn, once it began or went on.
+    turn: Option<TurnId>,
+    /// The last frame written.
+    told: Option<EventCursor>,
+}
+
+impl Telling {
+    /// What writes them under `--json`.
+    pub(crate) fn json(db: Arc<oath_store::Database>, session: SessionId) -> Self {
+        Self {
+            json: Some((db, session)),
+            ..Self::default()
+        }
+    }
+
+    /// Say `lines` to the person at the terminal: on standard output, but where
+    /// that holds JSON lines and nothing else.
+    pub(crate) fn say(&self, lines: &[String]) {
+        for line in lines {
+            if self.json.is_some() {
+                eprintln!("{line}");
+            } else {
+                println!("{line}");
+            }
+        }
+    }
+
+    /// Write `event`, one this host has just recorded, where it is the turn's.
+    pub(crate) fn hear(&mut self, event: &oath_core::event::EventEnvelope) {
+        use oath_core::event::DomainEvent;
+        let Some((db, session)) = &self.json else {
+            return;
+        };
+        if event.session_id != Some(*session) {
+            return;
+        }
+        let Some(turn) = self.turn else {
+            // The turn is its session's own agent's. A worker's may begin, or go
+            // on, before it, where that one waits for the worker. What came
+            // before, a prompt or what a turn gone on with did, is read from
+            // the store.
+            let root = db
+                .reader()
+                .ok()
+                .and_then(|reader| oath_store::repository::session::get(&reader, *session).ok()?)
+                .and_then(|session| session.root_agent_id);
+            if root.is_none() || event.agent_id != root {
+                return;
+            }
+            self.turn = match &event.payload {
+                DomainEvent::TurnStarted(started) => Some(started.turn_id),
+                DomainEvent::TurnResumed(resumed) => Some(resumed.turn_id),
+                _ => None,
+            };
+            self.catch_up();
+            return;
+        };
+        let Some(frame) = frame_of(db, event) else {
+            return;
+        };
+        if turn_of(&frame) == Some(turn) || frame.event == PublicEvent::SandboxCoverChanged {
+            self.write(&frame);
+        }
+    }
+
+    /// Write what the store holds of the turn and was not written: after more
+    /// was recorded at once than could be heard.
+    pub(crate) fn catch_up(&mut self) {
+        let (Some(turn), Some((db, session))) = (self.turn, &self.json) else {
+            return;
+        };
+        match turn_of_store(db, *session, turn) {
+            Ok((frames, _)) => {
+                for frame in &frames {
+                    self.write(frame);
+                }
+            }
+            Err(error) => tracing::warn!(%error, "the turn's events could not be read"),
+        }
+    }
+
+    /// Write those of `frames`, the whole turn's, that were not.
+    pub(crate) fn rest(&mut self, frames: &[EventFrame]) {
+        for frame in frames {
+            self.write(frame);
+        }
+    }
+
+    fn write(&mut self, frame: &EventFrame) {
+        let later = match (self.told, frame.cursor) {
+            (Some(told), Some(at)) => told.is_before(at),
+            _ => true,
+        };
+        if later {
+            record(&frame_record(frame));
+            self.told = frame.cursor;
+        }
+    }
+}
+
 /// A turn this process ran, from its store: its frames, as a daemon would
 /// have sent them, and how it ended.
 ///
@@ -1018,6 +1157,13 @@ pub(crate) fn turn_of_store(
             ..oath_store::EventQuery::default()
         })
         .map_err(CliError::Store)?;
+    // What the turn answers, which was said before it began and is of no turn.
+    let answers = read.iter().find_map(|envelope| match &envelope.payload {
+        oath_core::event::DomainEvent::TurnStarted(started) if started.turn_id == turn => {
+            Some(started.trigger_event_id)
+        }
+        _ => None,
+    });
     let mut frames = Vec::new();
     let mut begun = false;
     let mut ended = Ended {
@@ -1025,36 +1171,16 @@ pub(crate) fn turn_of_store(
         ..Ended::default()
     };
     for envelope in &read {
-        let (Some(event), Some(mut data)) = (
-            oath_protocol::public_name(&envelope.payload),
-            oath_protocol::event_envelope_body(envelope),
-        ) else {
+        let Some(frame) = frame_of(db, envelope) else {
             continue;
-        };
-        if let Some(task) = envelope.task_id
-            && let Ok(Some(whose)) = oath_runtime::inspect::program_of(db, task)
-        {
-            oath_protocol::join_program(
-                &envelope.payload,
-                &mut data,
-                whose.program_task_id,
-                &whose.program,
-                &whose.objective,
-            );
-        }
-        let frame = EventFrame {
-            protocol: oath_protocol::ProtocolVersion::CURRENT.major,
-            cursor: Some(EventCursor::from_global_seq(envelope.global_seq)),
-            event,
-            session_id: envelope.session_id,
-            turn_id: envelope.turn_id,
-            agent_id: envelope.agent_id,
-            recorded_at: Some(envelope.recorded_at),
-            data,
         };
         // What changed under a running process is of no turn, and told with
         // the one it happened in.
         let meanwhile = begun && ended.outcome.is_none();
+        if answers == Some(envelope.id) && frame.event == PublicEvent::UserMessageReceived {
+            frames.push(frame);
+            continue;
+        }
         if turn_of(&frame) != Some(turn)
             && !(meanwhile && frame.event == PublicEvent::SandboxCoverChanged)
         {
