@@ -30,7 +30,7 @@ const COLUMNS: &str = "id, owner_agent_id, task_id, workspace_id, sandbox_id, op
      command, lifecycle_class, supervisor_backend, supervisor_identity_backend, \
      supervisor_identity_handle, status, started_at, ended_at, stdout_artifact_id, \
      stderr_artifact_id, exit_code, plugin_instance_id, limit_reached, \
-     applied_syscall_filter_name, applied_syscall_filter_version";
+     applied_syscall_filter_name, applied_syscall_filter_version, by_person";
 
 /// How a process ended, as `process.ended` records it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,6 +46,8 @@ pub struct ProcessEnd {
     pub stderr_artifact_id: Option<ArtifactId>,
     /// Which cgroup limit it reached, if any (migration 0035).
     pub limit_reached: Option<LimitReached>,
+    /// Whether its session's person stopped it (migration 0066).
+    pub by_person: bool,
 }
 
 /// Record a process.
@@ -71,7 +73,7 @@ pub(crate) fn insert(tx: &Transaction<'_>, process: &Process) -> StoreResult<()>
     let result = tx.execute(
         &format!(
             "INSERT INTO processes ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, \
-             ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)"
+             ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)"
         ),
         params![
             process.id.to_string(),
@@ -98,6 +100,7 @@ pub(crate) fn insert(tx: &Transaction<'_>, process: &Process) -> StoreResult<()>
             process.limit_reached.map(|l| enum_to_sql(&l)).transpose()?,
             filter_name,
             filter_version,
+            process.by_person,
         ],
     );
     result
@@ -133,8 +136,8 @@ pub(crate) fn end(
         .execute(
             "UPDATE processes
              SET status = ?1, ended_at = ?2, exit_code = ?3, stdout_artifact_id = ?4,
-                 stderr_artifact_id = ?5, limit_reached = ?6
-             WHERE id = ?7 AND ended_at IS NULL",
+                 stderr_artifact_id = ?5, limit_reached = ?6, by_person = ?7
+             WHERE id = ?8 AND ended_at IS NULL",
             params![
                 enum_to_sql(&end.status)?,
                 ended_at.to_rfc3339(),
@@ -142,6 +145,7 @@ pub(crate) fn end(
                 end.stdout_artifact_id.map(|a| a.to_string()),
                 end.stderr_artifact_id.map(|a| a.to_string()),
                 end.limit_reached.map(|l| enum_to_sql(&l)).transpose()?,
+                end.by_person,
                 &id,
             ],
         )
@@ -281,6 +285,67 @@ pub fn list_unended_for_session(
     Ok(out)
 }
 
+/// What the tool that keeps a program running records its operations as: what tells one from a
+/// command, a kernel and a server.
+const KEEPS: &str = "process.start";
+
+/// The programs a session's agents keep running in the background, oldest first, and after them
+/// the latest `ended` of those that have ended, newest first.
+///
+/// # Errors
+///
+/// Returns [`StoreError::CorruptRow`] if a stored value cannot be decoded.
+pub fn kept_for_session(
+    connection: &Connection,
+    session_id: SessionId,
+    ended: u32,
+) -> StoreResult<Vec<Process>> {
+    let mut out = Vec::new();
+    for (which, limit) in [
+        ("ended_at IS NULL ORDER BY started_at, id", -1),
+        (
+            "ended_at IS NOT NULL ORDER BY ended_at DESC, id DESC",
+            i64::from(ended),
+        ),
+    ] {
+        let mut statement = connection.prepare(&format!(
+            "SELECT {COLUMNS} FROM processes
+             WHERE task_id IN (SELECT id FROM tasks WHERE session_id = ?1)
+               AND operation_id IN (SELECT id FROM operations WHERE kind = ?2)
+               AND {which} LIMIT ?3"
+        ))?;
+        let mut rows = statement.query(params![session_id.to_string(), KEEPS, limit])?;
+        while let Some(row) = rows.next()? {
+            out.push(from_row(row)?);
+        }
+    }
+    Ok(out)
+}
+
+/// A program an agent keeps, or kept, running in the background, and the session it is of; none
+/// for any other process.
+///
+/// # Errors
+///
+/// Returns [`StoreError::CorruptRow`] if a stored value cannot be decoded.
+pub fn kept(
+    connection: &Connection,
+    process_id: ProcessId,
+) -> StoreResult<Option<(Process, SessionId)>> {
+    let mut statement = connection.prepare(
+        "SELECT tasks.session_id FROM processes
+         JOIN tasks ON tasks.id = processes.task_id
+         JOIN operations ON operations.id = processes.operation_id
+         WHERE processes.id = ?1 AND operations.kind = ?2",
+    )?;
+    let mut rows = statement.query([process_id.to_string(), KEEPS.to_owned()])?;
+    let Some(row) = rows.next()? else {
+        return Ok(None);
+    };
+    let session = id_from_sql::<SessionId>("tasks", "session_id", &column::<String>(row, 0)?)?;
+    Ok(get(connection, process_id)?.map(|process| (process, session)))
+}
+
 fn list_where(connection: &Connection, key: &str, value: &str) -> StoreResult<Vec<Process>> {
     let mut statement = connection.prepare(&format!(
         "SELECT {COLUMNS} FROM processes WHERE {key} = ?1 ORDER BY started_at, id"
@@ -349,5 +414,6 @@ fn from_row(row: &rusqlite::Row<'_>) -> StoreResult<Process> {
             .map(|raw| enum_from_sql(TABLE, "limit_reached", &raw))
             .transpose()?,
         applied_syscall_filter,
+        by_person: column(row, 21)?,
     })
 }

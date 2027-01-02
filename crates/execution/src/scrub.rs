@@ -103,35 +103,49 @@ impl Scrubber {
                 patterns.push(zeroize::Zeroizing::new(value.to_vec()));
             }
         }
-        for value in values {
-            if value.is_empty() {
-                continue;
-            }
-            if !patterns.iter().any(|p| **p == *value) {
-                patterns.push(zeroize::Zeroizing::new(value.to_vec()));
-            }
-            // The characters every whole six bits of the value fix.
-            let fixed = value.len() * 8 / 6;
-            for engine in [
-                &base64::engine::general_purpose::STANDARD_NO_PAD,
-                &base64::engine::general_purpose::URL_SAFE_NO_PAD,
-            ] {
-                let mut encoded = zeroize::Zeroizing::new(engine.encode(value).into_bytes());
-                encoded.truncate(fixed);
-                if !encoded.is_empty() && !patterns.iter().any(|p| **p == *encoded) {
-                    patterns.push(zeroize::Zeroizing::new(encoded.to_vec()));
-                }
-            }
-        }
-        // Longest first, so a value is replaced whole before a shorter form
-        // that is part of it is looked for.
-        patterns.sort_by_key(|p| std::cmp::Reverse(p.len()));
-        Self {
+        let mut scrubber = Self {
             patterns,
             held: zeroize::Zeroizing::new(Vec::new()),
             replacement,
             found: false,
+        };
+        scrubber.longest_first();
+        for value in values {
+            scrubber.also(value);
         }
+        scrubber
+    }
+
+    /// From now on `value` too, its bytes and its base64 forms: one given to a
+    /// process that already runs.
+    pub fn also(&mut self, value: &[u8]) {
+        if value.is_empty() {
+            return;
+        }
+        if !self.patterns.iter().any(|p| **p == *value) {
+            self.patterns.push(zeroize::Zeroizing::new(value.to_vec()));
+        }
+        // The characters every whole six bits of the value fix.
+        let fixed = value.len() * 8 / 6;
+        for engine in [
+            &base64::engine::general_purpose::STANDARD_NO_PAD,
+            &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+        ] {
+            let mut encoded = zeroize::Zeroizing::new(engine.encode(value).into_bytes());
+            encoded.truncate(fixed);
+            if !encoded.is_empty() && !self.patterns.iter().any(|p| **p == *encoded) {
+                self.patterns
+                    .push(zeroize::Zeroizing::new(encoded.to_vec()));
+            }
+        }
+        self.longest_first();
+    }
+
+    /// Longest first, so a value is replaced whole before a shorter form that is
+    /// part of it is looked for.
+    fn longest_first(&mut self) {
+        self.patterns
+            .sort_by_key(|pattern| std::cmp::Reverse(pattern.len()));
     }
 
     /// Whether it is holding back the start of a form, to release or

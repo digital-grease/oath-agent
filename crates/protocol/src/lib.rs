@@ -103,6 +103,9 @@
 //!   `session.title.set` ([`dto::TitledBy`]); the events of a session's pin, reasoning level and
 //!   speed, which a client shows as they are wherever they were set; what `model.list` says each
 //!   model takes, and the host's own level; and `session.list`'s `cursor` and `next_cursor`.
+//! * **Kept programs.** `process.list`, `process.look`, `process.act` and `process.type`
+//!   ([`processes`]): a person sees what the programs their agents keep running print, types to
+//!   one, and stops one alone.
 //! * **Browsers.** `browser.list`, `browser.look`, `browser.take_over`, `browser.give_back`,
 //!   `browser.input` and `browser.end` ([`watching`]): a person sees an agent's browser as it is,
 //!   takes it over, and gives it back.
@@ -132,6 +135,7 @@ pub mod error;
 pub mod event_body;
 pub mod event_name;
 pub mod inference_words;
+pub mod processes;
 pub mod program_words;
 pub mod prompt_command;
 pub mod proposal_words;

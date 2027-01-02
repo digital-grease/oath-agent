@@ -96,6 +96,7 @@ use tokio::io::{AsyncRead, AsyncWrite, BufReader};
 mod adapter;
 mod commands;
 mod giving;
+mod kept;
 mod options;
 mod page;
 mod rpc;

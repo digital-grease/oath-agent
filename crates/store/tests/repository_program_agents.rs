@@ -323,6 +323,7 @@ fn start(
         plugin_instance_id: None,
     };
     let process = Process {
+        by_person: false,
         applied_syscall_filter: None,
         limit_reached: None,
         id: h.world.next_id(),
@@ -1033,6 +1034,7 @@ fn deleting_a_session_removes_its_programs_tasks_and_says_which_had_started() {
         &h,
         StreamRef::task(finished.task_id),
         DomainEvent::ProcessEnded(oath_core::event::ProcessEnded {
+            by_person: false,
             limit_reached: None,
             process_id,
             status: ProcessStatus::Exited,
@@ -1043,6 +1045,7 @@ fn deleting_a_session_removes_its_programs_tasks_and_says_which_had_started() {
         vec![StateMutation::EndProcess {
             process_id,
             end: oath_store::repository::process::ProcessEnd {
+                by_person: false,
                 status: ProcessStatus::Exited,
                 exit_code: Some(0),
                 stdout_artifact_id: None,

@@ -84,6 +84,7 @@ fn process(h: &Harness, b: &Bootstrap) -> Process {
         plugin_instance_id: None,
     };
     let process = Process {
+        by_person: false,
         applied_syscall_filter: None,
         limit_reached: None,
         id: h.world.next_id(),

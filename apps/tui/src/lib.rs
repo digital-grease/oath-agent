@@ -114,6 +114,7 @@
 
 pub mod client;
 pub mod giving;
+pub mod kept;
 pub mod questions;
 pub mod render;
 pub mod shell;

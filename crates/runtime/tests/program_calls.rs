@@ -620,6 +620,7 @@ pub(crate) mod records {
             plugin_instance_id: None,
         };
         let process = Process {
+            by_person: false,
             applied_syscall_filter: None,
             limit_reached: None,
             id: ids.next(),

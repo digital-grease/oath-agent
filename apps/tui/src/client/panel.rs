@@ -43,7 +43,27 @@ pub struct Overlay {
     pub top: usize,
     /// A search of it, typed or kept.
     pub search: Option<OverlaySearch>,
+    /// The program whose output it shows as it comes, where it does.
+    pub follows: Option<Follows>,
 }
+
+/// The program an overlay follows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Follows {
+    /// Which following of it this is ([`crate::kept::Followed`]).
+    pub number: u64,
+    /// Whether it stays at its end as more comes: until its person looks further up.
+    pub at_end: bool,
+    /// Whether its last line is not finished, and is written again as more comes.
+    pub unfinished: bool,
+    /// Held for as long as it is open, which is how whoever asks for more knows.
+    pub open: std::sync::Arc<()>,
+}
+
+/// The most lines an overlay that follows a program keeps, the latest.
+///
+/// **Provisional**: as many as a terminal is likely to keep.
+const FOLLOWED_LINES: usize = 20_000;
 
 /// A search of an overlay.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -600,15 +620,73 @@ impl ClientState {
         Vec::new()
     }
 
+    /// How many of an overlay's lines are seen at once.
+    pub(crate) fn overlay_rows(&self) -> usize {
+        usize::from(self.areas().transcript.height.saturating_sub(2)).max(1)
+    }
+
+    /// `more` of what a program prints: a view of it, or added to the one that is open, which
+    /// stays where its person has it.
+    pub(crate) fn follow(&mut self, more: crate::kept::Followed) {
+        use super::state::drawable;
+        if let Some(open) = more.open {
+            self.overlay = Some(Overlay {
+                title: more.title,
+                lines: Vec::new(),
+                top: 0,
+                search: None,
+                follows: Some(Follows {
+                    number: more.number,
+                    at_end: true,
+                    unfinished: false,
+                    open,
+                }),
+            });
+        }
+        let rows = self.overlay_rows();
+        let Some(overlay) = self.overlay.as_mut() else {
+            return;
+        };
+        let Some(follows) = overlay
+            .follows
+            .as_mut()
+            .filter(|one| one.number == more.number)
+        else {
+            return;
+        };
+        if std::mem::take(&mut follows.unfinished) {
+            overlay.lines.pop();
+        }
+        overlay
+            .lines
+            .extend(more.lines.iter().map(|line| drawable(line)));
+        if let Some(line) = &more.unfinished {
+            overlay.lines.push(drawable(line));
+            follows.unfinished = true;
+        }
+        let over = overlay.lines.len().saturating_sub(FOLLOWED_LINES);
+        overlay.lines.drain(..over);
+        overlay.top = if follows.at_end {
+            overlay.lines.len().saturating_sub(rows)
+        } else {
+            overlay.top.saturating_sub(over)
+        };
+    }
+
     /// A key while an overlay is open, which takes every key: scrolled,
     /// searched as the transcript is, closed by Esc or `q`.
     pub(crate) fn overlay_key(&mut self, key: crossterm::event::KeyEvent) {
         use crossterm::event::{KeyCode, KeyModifiers};
         let page = usize::from(self.areas().transcript.height.saturating_sub(3)).max(1);
+        let rows = self.overlay_rows();
         let Some(overlay) = &mut self.overlay else {
             return;
         };
-        let last = overlay.lines.len().saturating_sub(1);
+        // One that follows a program is not scrolled past what it shows.
+        let last = match overlay.follows {
+            Some(_) => overlay.lines.len().saturating_sub(rows),
+            None => overlay.lines.len().saturating_sub(1),
+        };
         if let Some(search) = overlay.search.as_mut().filter(|s| s.typing) {
             match key.code {
                 KeyCode::Esc => overlay.search = None,
@@ -623,6 +701,10 @@ impl ClientState {
             }
             if let Some(&first) = overlay.found().first() {
                 overlay.top = first;
+                // What was looked for stays where it was found.
+                if let Some(follows) = &mut overlay.follows {
+                    follows.at_end = false;
+                }
             }
             return;
         }
@@ -657,6 +739,11 @@ impl ClientState {
                 }
             }
             _ => {}
+        }
+        if let Some(overlay) = &mut self.overlay
+            && let Some(follows) = &mut overlay.follows
+        {
+            follows.at_end = overlay.top >= last;
         }
     }
 }

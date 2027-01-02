@@ -193,6 +193,26 @@
           "const": "program_task.cancel"
         },
         {
+          "description": "List the programs a session's agents keep running in the background, for its person.",
+          "type": "string",
+          "const": "process.list"
+        },
+        {
+          "description": "See what one prints, waiting a while for more of it.",
+          "type": "string",
+          "const": "process.look"
+        },
+        {
+          "description": "Stop one, or send it a signal: the person's act.",
+          "type": "string",
+          "const": "process.act"
+        },
+        {
+          "description": "Type to one: the person's act.",
+          "type": "string",
+          "const": "process.type"
+        },
+        {
           "description": "List the browsers agents have at work, for a person who would watch one.",
           "type": "string",
           "const": "browser.list"

@@ -85,6 +85,17 @@ pub trait Renderer: Send {
         }
     }
 
+    /// Show `more` of what a program prints. The full-screen client opens a
+    /// view of it, adds to it, and holds what `more` gives it for as long as it
+    /// is open; the line shell prints what there is and holds nothing, so no
+    /// more comes.
+    fn followed(&mut self, more: crate::kept::Followed) {
+        self.line(&format!("({})", more.title));
+        for line in more.lines.iter().chain(&more.unfinished) {
+            self.line(&format!("  {line}"));
+        }
+    }
+
     /// Show the session's last exchange as it is opened again: `frames`, its
     /// latest prompt and the answers its root agent gave after it. The line
     /// shell prints them bounded (`crate::shell::recap_lines`); the full-screen

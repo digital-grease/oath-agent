@@ -2031,6 +2031,7 @@ impl Lab {
             stderr_artifact_id: None,
             exit_code: None,
             limit_reached: None,
+            by_person: false,
             applied_syscall_filter: None,
         };
         self.writer

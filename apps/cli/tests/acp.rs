@@ -385,7 +385,7 @@ impl Editor {
     }
 
     /// The next message the adapter wrote.
-    async fn next(&mut self) -> Value {
+    pub(crate) async fn next(&mut self) -> Value {
         if let Some(held) = self.held.pop_front() {
             return held;
         }

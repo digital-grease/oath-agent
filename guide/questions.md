@@ -64,6 +64,12 @@ its agent is asked about before it reads one. Say yes to the question if you
 mean it to see what is inside.
 [What a sandbox sees](sandbox.md#what-a-sandbox-sees)
 
+### How do I see or stop the server it started?
+
+`:processes` lists what your agents keep running, shows what one prints as it
+comes, and stops one alone; `oath process` does at a terminal.
+[What your agent keeps running](shell.md#what-your-agent-keeps-running)
+
 ### Can a program it left running read the secret I just saved?
 
 It is hidden from the program again at once, and you are told: a program that

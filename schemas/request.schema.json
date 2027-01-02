@@ -412,6 +412,74 @@
       ]
     },
     {
+      "description": "See [`crate::processes::ProcessListParams`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "process.list"
+        },
+        "params": {
+          "$ref": "#/$defs/ProcessListParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ]
+    },
+    {
+      "description": "See [`crate::processes::ProcessLookParams`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "process.look"
+        },
+        "params": {
+          "$ref": "#/$defs/ProcessLookParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ]
+    },
+    {
+      "description": "See [`crate::processes::ProcessActParams`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "process.act"
+        },
+        "params": {
+          "$ref": "#/$defs/ProcessActParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ]
+    },
+    {
+      "description": "See [`crate::processes::ProcessTypeParams`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "process.type"
+        },
+        "params": {
+          "$ref": "#/$defs/ProcessTypeParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ]
+    },
+    {
       "description": "See [`crate::watching::BrowserListParams`].",
       "type": "object",
       "properties": {
@@ -2260,6 +2328,138 @@
       },
       "required": [
         "program_task_id"
+      ]
+    },
+    "ProcessListParams": {
+      "description": "Parameters for `process.list`.",
+      "type": "object",
+      "properties": {
+        "session_id": {
+          "description": "The session whose agents keep them.",
+          "$ref": "#/$defs/SessionId"
+        }
+      },
+      "required": [
+        "session_id"
+      ]
+    },
+    "ProcessLookParams": {
+      "description": "Parameters for `process.look`.",
+      "type": "object",
+      "properties": {
+        "process_id": {
+          "description": "Which.",
+          "$ref": "#/$defs/ProcessId"
+        },
+        "from": {
+          "description": "The byte to go on from, as the last look's `to`; the last that was printed where absent.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "most": {
+          "description": "The most to return, in bytes, up to [`MAX_LOOK_BYTES`], which it is where absent.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "wait_ms": {
+          "description": "How long to wait for more than `from`, in milliseconds, up to [`MAX_LOOK_WAIT_MS`].",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "default": 0
+        }
+      },
+      "required": [
+        "process_id"
+      ]
+    },
+    "ProcessId": {
+      "description": "Opaque durable identifier of the form `process_<uuid>`.",
+      "type": "string",
+      "pattern": "^process_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "ProcessActParams": {
+      "description": "Parameters for `process.act`.",
+      "type": "object",
+      "properties": {
+        "process_id": {
+          "description": "Which.",
+          "$ref": "#/$defs/ProcessId"
+        },
+        "act": {
+          "description": "What to do.",
+          "$ref": "#/$defs/ProcessAct"
+        }
+      },
+      "required": [
+        "process_id",
+        "act"
+      ]
+    },
+    "ProcessAct": {
+      "description": "What a person does to one.",
+      "oneOf": [
+        {
+          "description": "Ask it to end, and end it where it has not in five seconds.",
+          "type": "string",
+          "const": "STOP"
+        },
+        {
+          "description": "End it now.",
+          "type": "string",
+          "const": "STOP_NOW"
+        },
+        {
+          "description": "Ctrl-C.",
+          "type": "string",
+          "const": "INTERRUPT"
+        },
+        {
+          "description": "A hang-up, which a server takes for reading its settings again.",
+          "type": "string",
+          "const": "RELOAD"
+        }
+      ]
+    },
+    "ProcessTypeParams": {
+      "description": "Parameters for `process.type`.",
+      "type": "object",
+      "properties": {
+        "process_id": {
+          "description": "Which.",
+          "$ref": "#/$defs/ProcessId"
+        },
+        "text": {
+          "description": "The words, up to [`MAX_TYPED_BYTES`].",
+          "type": "string"
+        },
+        "line": {
+          "description": "Whether a line's end follows them.",
+          "type": "boolean",
+          "default": false
+        },
+        "secret": {
+          "description": "Whether they are a secret, to be taken out of what it prints from now on.",
+          "type": "boolean",
+          "default": false
+        },
+        "close": {
+          "description": "Whether its input ends with them.",
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "required": [
+        "process_id",
+        "text"
       ]
     },
     "BrowserListParams": {

@@ -1408,6 +1408,7 @@ fn a_process_left_in(
         stderr_artifact_id: None,
         exit_code: None,
         limit_reached: None,
+        by_person: false,
         applied_syscall_filter: None,
     };
     let started = DomainEvent::ProcessStarted(ProcessStarted {

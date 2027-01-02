@@ -315,6 +315,34 @@ async fn a_model_waits_for_its_command_in_one_call() {
     );
 }
 
+// A turn that waits for its command in a call is its person's to stop, at once, and the command
+// with it.
+#[tokio::test]
+async fn a_turn_that_waits_for_its_command_in_a_call_can_be_cancelled() {
+    let wire = Wire::Responses;
+    let replies = vec![
+        calling(&[command("echo > begun; sleep 60", 0)]),
+        calling(&[("exec_wait", json!({}))]),
+    ];
+    let live = Live::start(wire, replies, false).await;
+    let cancellation = Cancellation::new();
+    let stop = async {
+        while live.bodies().len() < 2 || !live.folder().join("begun").exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        cancellation.cancel();
+    };
+    let began = std::time::Instant::now();
+    let (outcome, ()) = tokio::join!(turn(&live, cancellation.clone()), stop);
+    assert_eq!(outcome, LoopOutcome::Cancelled);
+    assert!(
+        began.elapsed() < Duration::from_secs(30),
+        "{:?}",
+        began.elapsed()
+    );
+}
+
 // Waiting beside a command that runs on, for what its person is asked or must allow, a turn goes on
 // as soon as it has it, the command still running; and it hears its person, or ends, at once, the
 // command with it.

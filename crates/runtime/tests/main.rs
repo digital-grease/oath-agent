@@ -51,6 +51,7 @@ mod hardening_acceptance;
 mod harness_experiments;
 mod harness_policy;
 mod history_tools;
+mod kept_programs;
 mod kernel_bounds;
 mod kernel_displays;
 mod kernel_environments;

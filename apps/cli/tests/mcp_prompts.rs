@@ -327,6 +327,7 @@ async fn an_editor_is_offered_each_prompt_as_a_command_and_runs_it_as_the_person
             "next",
             "now",
             "pause",
+            "processes",
             "programs",
             "proposals",
             "redo",

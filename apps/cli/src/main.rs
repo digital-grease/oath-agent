@@ -151,6 +151,7 @@ mod held;
 #[cfg(test)]
 mod help_text;
 mod instructions;
+mod kept;
 mod keys;
 mod mcp_accounts;
 mod namespaces;
@@ -449,6 +450,11 @@ enum Command {
     /// Taken over, your agent waits while you use it with your own mouse and
     /// keyboard, for a captcha or a sign-in, and goes on once you give it back.
     Browser(browser::BrowserArgs),
+
+    /// See the programs your agents keep running in the background, what each
+    /// prints, stop one alone, or type to it.
+    #[command(subcommand, visible_alias = "processes")]
+    Process(kept::ProcessCommand),
 
     /// Inspect, publish or reject the change sets a session's children made.
     #[command(subcommand)]
@@ -3286,6 +3292,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
 
         Command::Agent(command) => agents::run(cli, &remote, command),
         Command::Browser(args) => browser::run(remote.as_ref(), args),
+        Command::Process(command) => kept::run(remote.as_ref(), command),
 
         Command::Context(command) => {
             let (target, why) = match command {
@@ -4975,6 +4982,7 @@ fn references_of(command: &Command) -> reference::References<'_> {
         | Command::Events(EventArgs { session, .. }) => session.as_ref(),
         Command::Agent(command) => command.session(),
         Command::Browser(args) => args.session(),
+        Command::Process(command) => Some(command.session()),
         _ => None,
     };
     found.sessions.extend(session);

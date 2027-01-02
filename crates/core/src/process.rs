@@ -357,6 +357,9 @@ pub struct Process {
     pub stderr_artifact_id: Option<ArtifactId>,
     /// Exit code, once known.
     pub exit_code: Option<i32>,
+    /// Whether the person whose session it is stopped it: an end that is no fault of its.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub by_person: bool,
     /// Which cgroup limit it reached, once ended, if any.
     ///
     /// Absent for every process launched before sandboxes had a cgroup of
@@ -443,6 +446,7 @@ mod tests {
             stderr_artifact_id: None,
             exit_code: None,
             limit_reached: None,
+            by_person: false,
             applied_syscall_filter: None,
         }
     }

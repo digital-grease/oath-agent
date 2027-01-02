@@ -1299,6 +1299,7 @@ mod tests {
             stderr_artifact_id: None,
             exit_code,
             limit_reached: None,
+            by_person: false,
             applied_syscall_filter: None,
         }
     }

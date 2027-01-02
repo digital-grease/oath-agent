@@ -1255,6 +1255,11 @@ pub trait SessionRuntime: Send + Sync + std::fmt::Debug {
         Err(RuntimeError::Refused(NO_PROGRAMS.to_owned()))
     }
 
+    /// The programs its agents keep running, for the people they run for; none where it keeps none.
+    fn kept_programs(&self) -> Option<crate::kept::KeptPrograms> {
+        None
+    }
+
     /// Its agents' browsers, for a person who watches one or takes it over; none where it runs none.
     fn browsers(&self) -> Option<crate::browsers::Browsers> {
         None
@@ -6694,6 +6699,14 @@ impl SessionRuntime for InProcessSessionRuntime {
         with: &GoingOn,
     ) -> RuntimeResult<Reached> {
         self.go_on_with_program_as(by, task, with).await
+    }
+
+    fn kept_programs(&self) -> Option<crate::kept::KeptPrograms> {
+        Some(crate::kept::KeptPrograms::new(
+            self.db.clone(),
+            Arc::clone(&self.supervisor),
+            Arc::clone(&self.artifacts),
+        ))
     }
 
     fn browsers(&self) -> Option<crate::browsers::Browsers> {

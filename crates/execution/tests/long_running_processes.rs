@@ -931,3 +931,283 @@ fn a_wait_reports_each_process_it_names_and_whether_any_has_ended() {
         lab.supervisor.shutdown().await;
     });
 }
+
+/// Wait until what `kept` printed, both its streams, holds `wanted`.
+async fn printed(kept: &oath_execution::background::OfPerson, wanted: &str) -> String {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let look = kept.look(Some(0), usize::MAX);
+            if look.text.contains(wanted) {
+                return look.text;
+            }
+            kept.more_than(look.total).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("it never printed {wanted:?}"))
+}
+
+// Its session's person sees both its streams as they came, types to it and stops it, with no grant
+// of their own; the agent that asks after it is told that they did, and so is a host that holds it
+// no more. One that ends as it is asked to is stopped by them all the same, with its own code.
+#[tokio::test(flavor = "multi_thread")]
+async fn its_person_sees_types_to_and_stops_what_an_agent_keeps_running() {
+    let lab = Lab::with(EVERYTHING);
+    let id = lab
+        .start(
+            "trap 'echo bye; exit 3' TERM; echo out; sleep 0.3; echo err >&2; sleep 0.3; \
+             while read -r line; do echo \"got $line\"; done",
+        )
+        .await
+        .unwrap();
+    let kept = lab.supervisor.held().of_person(id).unwrap();
+    let seen = printed(&kept, "err").await;
+    assert!(
+        seen.find("out").unwrap() < seen.find("err").unwrap(),
+        "{seen}"
+    );
+    kept.type_in(b"a word\n", None, false).await.unwrap();
+    printed(&kept, "got a word").await;
+    assert_eq!(kept.last_line(), "got a word");
+    let backend = lab.supervisor.backend().as_ref();
+    let report = kept.stop(backend, Duration::from_secs(10)).await;
+    assert!(report.by_person, "{report:?}");
+    assert_eq!(report.exit_code, Some(3));
+    assert!(kept.look(None, 100).text.contains("bye"));
+    let ControlOutcome::Report(told) = lab
+        .control(&lab.context, ProcessControl::Status { process_id: id })
+        .await
+        .unwrap()
+    else {
+        panic!("a status is a report")
+    };
+    assert!(told.by_person);
+    let recorded = process_repo::get(&lab.world.db.reader().unwrap(), id)
+        .unwrap()
+        .unwrap();
+    assert!(recorded.by_person);
+    assert_eq!(recorded.status, ProcessStatus::Exited);
+
+    // One its agent stops, or that ends by itself, is stopped by nobody else.
+    let own = lab.start("exec sleep 60").await.unwrap();
+    let stopped = lab
+        .control(
+            &lab.context,
+            ProcessControl::Stop {
+                process_id: own,
+                grace_ms: Some(0),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(&stopped, ControlOutcome::Report(r) if !r.by_person),
+        "{stopped:?}"
+    );
+    let ended = lab.start("exit 1").await.unwrap();
+    let kept = lab.supervisor.held().of_person(ended).unwrap();
+    while !kept.report().status.is_terminal() {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(!kept.stop_now().await.by_person);
+}
+
+// A secret its person types unseen is taken out of what the program prints of it from then on, on
+// either stream, as one it was given is, in what its agent reads and in what is kept.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_secret_typed_unseen_is_taken_out_of_what_is_printed_of_it() {
+    let lab = Lab::with(EVERYTHING);
+    let id = lab
+        .start(
+            "read -r word; echo \"said $word\"; echo \"and $word\" >&2; \
+             printf %s \"$word\" | base64; echo done; exec sleep 60",
+        )
+        .await
+        .unwrap();
+    let kept = lab.supervisor.held().of_person(id).unwrap();
+    let secret = "correct-horse-battery";
+    kept.type_in(
+        format!("{secret}\n").as_bytes(),
+        Some(secret.as_bytes()),
+        false,
+    )
+    .await
+    .unwrap();
+    let seen = printed(&kept, "done").await;
+    let whole = lab.wait_for_output(id, "done").await;
+    let encoded = {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD.encode(secret)
+    };
+    for text in [&seen, &whole] {
+        assert!(!text.contains(secret), "{text}");
+        assert!(!text.contains(&encoded[..encoded.len() - 4]), "{text}");
+        assert!(text.contains("said [secret redacted]"), "{text}");
+    }
+    let said = format!("{kept:?}");
+    assert!(!said.contains(secret), "{said}");
+}
+
+// A program that reads none of its input holds nobody who writes to it: its person and its agent
+// are each told, within the time it is given, and it can still be stopped.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_program_that_does_not_read_holds_nobody_who_writes() {
+    let lab = Lab::with(EVERYTHING);
+    let id = lab.start("exec sleep 60").await.unwrap();
+    let kept = lab.supervisor.held().of_person(id).unwrap();
+    let began = std::time::Instant::now();
+    let much = vec![b'x'; 200 * 1024];
+    let (person, agent) = tokio::join!(
+        kept.type_in(&much, None, false),
+        lab.control(
+            &lab.context,
+            ProcessControl::Stdin {
+                process_id: id,
+                data: "y".repeat(1_000),
+                close: false,
+            },
+        )
+    );
+    let took = began.elapsed();
+    assert!(took < Duration::from_secs(25), "{took:?}");
+    let error = person.unwrap_err();
+    assert!(
+        matches!(&error, oath_execution::background::HeldError::NotReading { taken, given, .. }
+            if *given == much.len() && *taken > 0 && taken < given),
+        "{error}"
+    );
+    let told = agent.unwrap_err().to_string();
+    assert!(told.contains("is not reading its standard input"), "{told}");
+    assert!(kept.stop_now().await.by_person);
+}
+
+// A signal it may survive is who ended it where it ends of it, and an agent's that it outlived does
+// not hide that its person stopped it later.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_signal_that_ends_it_is_whose_it_was_and_one_it_outlives_is_nobodys() {
+    let lab = Lab::with(EVERYTHING);
+    let backend = lab.supervisor.backend().as_ref();
+    let id = lab
+        .start("trap 'exit 7' INT; echo up; while :; do sleep 0.05; done")
+        .await;
+    let kept = lab.supervisor.held().of_person(id.unwrap()).unwrap();
+    printed(&kept, "up").await;
+    kept.signal(backend, ProcessSignal::Interrupt).unwrap();
+    tokio::time::timeout(Duration::from_secs(20), kept.more_than(u64::MAX))
+        .await
+        .unwrap();
+    let report = kept.report();
+    assert_eq!(
+        (report.by_person, report.exit_code),
+        (true, Some(7)),
+        "{report:?}"
+    );
+
+    let id = lab
+        .start("trap 'echo no' TERM; echo up; while :; do sleep 0.05; done")
+        .await
+        .unwrap();
+    let kept = lab.supervisor.held().of_person(id).unwrap();
+    printed(&kept, "up").await;
+    lab.control(
+        &lab.context,
+        ProcessControl::Signal {
+            process_id: id,
+            signal: ProcessSignal::Terminate,
+        },
+    )
+    .await
+    .unwrap();
+    printed(&kept, "no").await;
+    let report = kept.stop(backend, Duration::from_millis(200)).await;
+    assert!(report.by_person, "{report:?}");
+    assert_eq!(report.status, ProcessStatus::Cancelled);
+}
+
+// A burst as it ends is read whole by whoever follows it, and not its last words alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_burst_as_it_ends_is_read_whole_by_whoever_follows_it() {
+    let lab = Lab::with(EVERYTHING);
+    let id = lab
+        .start("head -c 2000000 /dev/zero | tr '\\0' x; echo; echo done")
+        .await
+        .unwrap();
+    let kept = lab.supervisor.held().of_person(id).unwrap();
+    kept.more_than(u64::MAX).await;
+    assert!(kept.report().status.is_terminal());
+    let (mut from, mut read) = (0, 0);
+    loop {
+        let look = kept.look(Some(from), usize::MAX);
+        assert_eq!(look.skipped, 0);
+        read += look.text.len();
+        if look.to == look.total {
+            break;
+        }
+        from = look.to;
+    }
+    assert_eq!(read, 2_000_000 + 1 + "done\n".len());
+}
+
+// A secret in two pieces on one stream, something on the other between them, is not let go by half
+// into what its person sees: each stream is scrubbed by itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_secret_printed_in_two_pieces_is_not_shown_by_its_halves() {
+    let lab = Lab::with(EVERYTHING);
+    let id = lab
+        .start(
+            "read -r word; printf %s \"${word%-battery}\"; echo between >&2; sleep 0.3; \
+             printf '%s\\n' \"${word#correct-horse}\"; echo done; exec sleep 60",
+        )
+        .await
+        .unwrap();
+    let kept = lab.supervisor.held().of_person(id).unwrap();
+    let secret = "correct-horse-battery";
+    kept.type_in(
+        format!("{secret}\n").as_bytes(),
+        Some(secret.as_bytes()),
+        false,
+    )
+    .await
+    .unwrap();
+    let seen = printed(&kept, "done").await;
+    assert!(seen.contains("between"), "{seen}");
+    assert!(seen.contains("[secret redacted]"), "{seen}");
+    for half in ["correct", "horse", "battery"] {
+        assert!(!seen.contains(half), "{seen}");
+    }
+}
+
+// A host that stops while one its person is stopping has its time to end records that they did.
+#[test]
+fn a_host_that_stops_as_its_person_stops_one_records_who_did() {
+    let runtime = || {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    };
+    let lab = Lab::with(EVERYTHING);
+    let rt = runtime();
+    let id = rt.block_on(async {
+        let id = lab
+            .start("trap 'echo no' TERM; echo up; while :; do sleep 0.05; done")
+            .await
+            .unwrap();
+        let kept = lab.supervisor.held().of_person(id).unwrap();
+        printed(&kept, "up").await;
+        let supervisor = Arc::clone(&lab.supervisor);
+        tokio::spawn(async move {
+            let kept = supervisor.held().of_person(id).unwrap();
+            let long = Duration::from_secs(600);
+            kept.stop(supervisor.backend().as_ref(), long).await
+        });
+        printed(&kept, "no").await;
+        id
+    });
+    drop(rt);
+    let recorded = process_repo::get(&lab.world.db.reader().unwrap(), id)
+        .unwrap()
+        .unwrap();
+    assert!(recorded.status.is_terminal(), "{recorded:?}");
+    assert!(recorded.by_person, "{recorded:?}");
+}

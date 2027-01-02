@@ -186,6 +186,7 @@ fn left_running(harness: &Harness, session_id: SessionId) -> ProcessId {
         ended_at: None,
     };
     let process = Process {
+        by_person: false,
         applied_syscall_filter: None,
         limit_reached: None,
         id: writer.ids().next(),
@@ -245,6 +246,7 @@ fn end(harness: &Harness, session_id: SessionId, process_id: ProcessId) {
         .unwrap()
         .unwrap();
     let end = ProcessEnd {
+        by_person: false,
         limit_reached: None,
         status: ProcessStatus::Exited,
         exit_code: Some(0),
@@ -257,6 +259,7 @@ fn end(harness: &Harness, session_id: SessionId, process_id: ProcessId) {
                 StreamRef::task(process.task_id.unwrap()),
                 SystemClock.now(),
                 DomainEvent::ProcessEnded(ProcessEnded {
+                    by_person: false,
                     limit_reached: None,
                     process_id,
                     status: end.status,

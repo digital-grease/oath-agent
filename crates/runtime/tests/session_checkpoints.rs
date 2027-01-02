@@ -742,6 +742,7 @@ fn record_a_kernel_save(lab: &Lab, session_id: SessionId) -> oath_core::ids::Art
         plugin_instance_id: None,
     };
     let process = Process {
+        by_person: false,
         applied_syscall_filter: None,
         limit_reached: None,
         id: ids.next(),

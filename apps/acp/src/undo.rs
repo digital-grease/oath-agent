@@ -447,6 +447,7 @@ mod tests {
                 "next",
                 "now",
                 "pause",
+                "processes",
                 "programs",
                 "proposals",
                 "redo",
@@ -500,6 +501,7 @@ mod tests {
                 matches!(command_of(&typed), Some(Ok(_)))
                     || of_programs(&typed)
                     || after(&typed, "/browser").is_some()
+                    || after(&typed, crate::kept::NAME).is_some()
                     || after(&typed, "/proposals").is_some()
                     || after(&typed, "/waiting").is_some()
                     || after(&typed, "/servers").is_some()

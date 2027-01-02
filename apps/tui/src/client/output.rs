@@ -126,6 +126,10 @@ impl Renderer for ClientRenderer {
         let _ = self.shown.send(Shown::Wanted(why));
     }
 
+    fn followed(&mut self, more: crate::kept::Followed) {
+        let _ = self.shown.send(Shown::Followed(Box::new(more)));
+    }
+
     fn overlay(&mut self, title: &str, lines: &[String]) {
         let _ = self.shown.send(Shown::Overlay {
             title: title.to_owned(),

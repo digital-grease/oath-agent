@@ -87,6 +87,7 @@ use oath_store::{
 use crate::config::DaemonConfig;
 use crate::error::{DaemonError, DaemonResult};
 use crate::host_lock::{HostLock, HostRole, hold_host_lock};
+use crate::processes;
 use crate::registry::SessionRegistry;
 use crate::snapshot;
 
@@ -1251,6 +1252,7 @@ impl Daemon {
             outbound: outbound_tx,
             attach: attach_tx,
             in_flight: Arc::new(tokio::sync::Semaphore::new(CONCURRENT_REQUESTS)),
+            looks: tokio::sync::Semaphore::new(processes::WAITING_LOOKS),
             negotiated: std::sync::Mutex::new(None),
             client_name: std::sync::Mutex::new(None),
             disconnect: tokio::sync::Notify::new(),
@@ -2585,6 +2587,33 @@ impl Daemon {
                 ))
             }
 
+            Request::ProcessList(params) => {
+                let by = identified(connection.principal)?;
+                let kept = processes::of(self.runtime.as_ref())?;
+                let listed = processes::list(&kept, by, &params)?;
+                Ok((Response::ProcessList(listed), None))
+            }
+            Request::ProcessLook(params) => {
+                let by = identified(connection.principal)?;
+                let kept = processes::of(self.runtime.as_ref())?;
+                // Held while it waits, where it may.
+                let waits = connection.looks.try_acquire().ok();
+                let looked = processes::look(&kept, by, &params, waits.is_some()).await?;
+                Ok((Response::ProcessLook(looked), None))
+            }
+            Request::ProcessAct(params) => {
+                let by = identified(connection.principal)?;
+                let kept = processes::of(self.runtime.as_ref())?;
+                let done = processes::act(&kept, by, &params).await?;
+                Ok((Response::ProcessAct(done), None))
+            }
+            Request::ProcessType(params) => {
+                let by = identified(connection.principal)?;
+                let kept = processes::of(self.runtime.as_ref())?;
+                let typed = processes::type_to(&kept, by, params).await?;
+                Ok((Response::ProcessType(typed), None))
+            }
+
             Request::BrowserList(params) => {
                 let by = identified(connection.principal)?;
                 let browsers = watching::of(self.runtime.as_ref())?
@@ -3741,6 +3770,8 @@ struct Connection {
     attach: tokio::sync::mpsc::UnboundedSender<PostResponse>,
     /// How many of this connection's requests may be in flight at once.
     in_flight: Arc<tokio::sync::Semaphore>,
+    /// How many of its looks at a kept program may wait for more at once.
+    looks: tokio::sync::Semaphore,
     /// What the connection negotiated, once it has.
     ///
     /// Every connection negotiates protocol major, protocol minor, and both

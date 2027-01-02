@@ -287,6 +287,7 @@ fn left_running(harness: &Harness, session_id: SessionId, process_id: ProcessId)
         ended_at: None,
     };
     let process = Process {
+        by_person: false,
         applied_syscall_filter: None,
         limit_reached: None,
         id: process_id,

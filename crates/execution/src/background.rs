@@ -11,8 +11,9 @@
 //! store with nobody supervising them; the next host records them `LOST`
 //! ([`recover_processes`]).
 //!
-//! Only the agent that started a process may act on it. Another agent's is
-//! not found, rather than refused, so its existence is not disclosed.
+//! Only the agent that started a process may act on it, and the person whose
+//! session it is, whose host judges that (`HeldProcesses::of_person`). Another
+//! agent's is not found, rather than refused, so its existence is not disclosed.
 //!
 //! Each end is told, once its `process.ended` has committed, to whoever
 //! listens ([`ProcessEnding`]): how the runtime learns that a turn waiting on
@@ -38,6 +39,12 @@ use tokio::io::AsyncWriteExt as _;
 use crate::capability::CapabilityContext;
 use crate::protected::{ProtectedWatch, Walked};
 use crate::sandbox::{ProcessSignal, SandboxBackend, SandboxedChild};
+use crate::scrub::Scrubber;
+
+mod seen;
+
+use seen::{Both, By, Stopping};
+pub use seen::{KEPT_BYTES, Look};
 
 /// How many processes one agent, or one program's task, may have running at
 /// once.
@@ -88,9 +95,17 @@ pub const MAX_READ_BYTES: usize = 64 * 1024;
 /// end. **Provisional**; an older one's output is in its artifacts.
 const KEPT_ENDED: usize = 64;
 
+/// How long what is written to a process's standard input may take to be taken in.
+///
+/// **Provisional**: one that reads its input at all has read a line of it long before, and one
+/// that reads none of it would hold whoever writes for as long as it runs.
+pub const TAKEN_IN_WITHIN: Duration = Duration::from_secs(10);
+
 /// One stream's retained bytes, and where they sit in the whole stream.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Stream {
+    /// The most kept.
+    most: usize,
     retained: VecDeque<u8>,
     /// The offset in the whole stream of `retained[0]`.
     start: u64,
@@ -98,14 +113,84 @@ struct Stream {
     total: u64,
 }
 
+impl Default for Stream {
+    fn default() -> Self {
+        Self::of(RETAINED_OUTPUT_BYTES)
+    }
+}
+
 impl Stream {
+    /// One that keeps the latest `most` bytes.
+    fn of(most: usize) -> Self {
+        Self {
+            most,
+            retained: VecDeque::new(),
+            start: 0,
+            total: 0,
+        }
+    }
+
     fn push(&mut self, bytes: &[u8]) {
         self.total += bytes.len() as u64;
         self.retained.extend(bytes);
-        let excess = self.retained.len().saturating_sub(RETAINED_OUTPUT_BYTES);
+        self.let_go();
+    }
+
+    /// Keep the latest `most` bytes from now on.
+    fn keep_only(&mut self, most: usize) {
+        self.most = most;
+        self.let_go();
+        self.retained.shrink_to_fit();
+    }
+
+    fn let_go(&mut self) {
+        let excess = self.retained.len().saturating_sub(self.most);
         if excess > 0 {
             self.retained.drain(..excess);
             self.start += excess as u64;
+        }
+    }
+
+    /// From `from` on, at most `limit` bytes, of whole characters alone: what begins part way
+    /// through one begins after it, and one whose end has not come is left for the next look,
+    /// but where none will, the stream being `over`.
+    fn whole_characters(&self, from: u64, limit: usize, over: bool) -> Look {
+        let skipped = self.start.saturating_sub(from);
+        let from = from.clamp(self.start, self.total);
+        let offset = usize::try_from(from - self.start).unwrap_or(usize::MAX);
+        // Room for one character at the least, or a look could go on from where it began for ever.
+        let limit = limit.max(4);
+        let mut bytes: Vec<u8> = (self.retained.iter().skip(offset).take(limit).copied()).collect();
+        // No character is longer than four bytes, and each byte of one but its first says so.
+        let goes_on = |byte: &u8| byte & 0b1100_0000 == 0b1000_0000;
+        let amid = bytes
+            .iter()
+            .take(3)
+            .take_while(|byte| goes_on(byte))
+            .count();
+        bytes.drain(..amid);
+        let is_the_end = over && from + (amid + bytes.len()) as u64 == self.total;
+        let unfinished = (1..=bytes.len().min(3)).find(|back| {
+            let (first, rest) = bytes[bytes.len() - back..]
+                .split_first()
+                .expect("one or more");
+            let long = match first {
+                0b1100_0000..=0b1101_1111 => 2,
+                0b1110_0000..=0b1110_1111 => 3,
+                0b1111_0000..=0b1111_0111 => 4,
+                _ => 1,
+            };
+            long > *back && rest.iter().all(goes_on)
+        });
+        if let Some(back) = unfinished.filter(|_| !is_the_end) {
+            bytes.truncate(bytes.len() - back);
+        }
+        Look {
+            from: from + amid as u64,
+            to: from + (amid + bytes.len()) as u64,
+            text: String::from_utf8_lossy(&bytes).into_owned(),
+            skipped: skipped + if skipped > 0 { amid as u64 } else { 0 },
+            total: self.total,
         }
     }
 
@@ -158,6 +243,8 @@ pub struct Ending {
     pub stderr_artifact_id: Option<ArtifactId>,
     /// The limit its sandbox reached, as its end records it.
     pub limit_reached: Option<oath_core::process::LimitReached>,
+    /// Whether its session's person stopped it.
+    pub by_person: bool,
 }
 
 /// Where a held process is.
@@ -179,6 +266,8 @@ pub struct Report {
     pub limit_reached: Option<oath_core::process::LimitReached>,
     /// Why its covers ended it, where they did, as `exec`'s summary says.
     pub uncovered: Option<String>,
+    /// Whether its session's person stopped it, which is no fault of its.
+    pub by_person: bool,
     /// Bytes of standard output produced so far.
     pub stdout_total: u64,
     /// Bytes of standard error produced so far.
@@ -200,6 +289,10 @@ struct Held {
     launcher_pid: Option<u32>,
     stdout: Arc<Mutex<Stream>>,
     stderr: Arc<Mutex<Stream>>,
+    both: Arc<Both>,
+    /// A secret its person typed, for each of its streams' scrubbers.
+    learns: [tokio::sync::mpsc::UnboundedSender<Secret>; 2],
+    stopping: Stopping,
     stdin: tokio::sync::Mutex<Option<tokio::process::ChildStdin>>,
     stop: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     ended: tokio::sync::watch::Receiver<Option<Ending>>,
@@ -220,6 +313,7 @@ impl Held {
             status: ending.map_or(ProcessStatus::Running, |e| e.status),
             exit_code: ending.and_then(|e| e.exit_code),
             limit_reached: ending.and_then(|e| e.limit_reached),
+            by_person: ending.is_some_and(|e| e.by_person),
             stdout_total: lock(&self.stdout).total,
             stderr_total: lock(&self.stderr).total,
             artifacts: ending
@@ -253,6 +347,19 @@ pub enum HeldError {
     StdinClosed {
         /// Which process.
         process_id: ProcessId,
+    },
+    /// It does not read what it is sent.
+    #[error(
+        "process {process_id} is not reading its standard input: it took in {taken} of {} bytes \
+         in {} seconds", .given, TAKEN_IN_WITHIN.as_secs()
+    )]
+    NotReading {
+        /// Which process.
+        process_id: ProcessId,
+        /// How much of what was written went in.
+        taken: usize,
+        /// How much there was.
+        given: usize,
     },
     /// A signal could not be delivered.
     #[error("the signal could not be delivered: {0}")]
@@ -303,6 +410,15 @@ impl Default for HeldProcesses {
     }
 }
 
+/// What `command` runs, as a person would type it, shortened: how a process is named to one.
+#[must_use]
+pub fn as_typed(command: &oath_core::process::CommandLine) -> String {
+    crate::sandbox::covers::told::command(command)
+}
+
+/// A secret a person typed, gone from memory once its scrubbers have it.
+type Secret = zeroize::Zeroizing<Vec<u8>>;
+
 /// Whose a supervised process is, for the record of its end: an agent's,
 /// under a capability context, or a runtime plugin's run's, on its plugin's
 /// stream.
@@ -332,8 +448,8 @@ pub(crate) struct Adoption {
     /// Its writable workspace's protected paths, walked again at its end.
     pub protected: Option<Arc<ProtectedWatch>>,
     /// What its output is scrubbed of before it is kept: its secrets'
-    /// values; [`crate::scrub::Scrubber::none`] for a process holding none.
-    pub scrubber: crate::scrub::Scrubber,
+    /// values; [`Scrubber::none`] for a process holding none.
+    pub scrubber: Scrubber,
     /// Its egress gateway, for a process granted network, ended with it
     /// and recorded before its end.
     pub egress: Option<crate::egress::EgressGateway>,
@@ -388,6 +504,10 @@ impl HeldProcesses {
         let stderr = Arc::new(Mutex::new(Stream::default()));
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
         let (ended_tx, ended_rx) = tokio::sync::watch::channel(None);
+        let both = Arc::<Both>::default();
+        let stopping = Stopping::default();
+        let (out_learns, out_learnt) = tokio::sync::mpsc::unbounded_channel();
+        let (err_learns, err_learnt) = tokio::sync::mpsc::unbounded_channel();
         let held = Arc::new(Held {
             owner: Starter::from(&context),
             session: context.session_id,
@@ -395,6 +515,9 @@ impl HeldProcesses {
             launcher_pid: child.id(),
             stdout: Arc::clone(&stdout),
             stderr: Arc::clone(&stderr),
+            both: Arc::clone(&both),
+            learns: [out_learns, err_learns],
+            stopping: stopping.clone(),
             stdin: tokio::sync::Mutex::new(child.stdin.take()),
             stop: Mutex::new(Some(stop_tx)),
             ended: ended_rx,
@@ -419,21 +542,34 @@ impl HeldProcesses {
             ],
         )
         .holding(egress)
-        .watching(protected.clone());
+        .watching(protected.clone())
+        .stopped_as(stopping.clone());
         tokio::spawn(async move {
             let abandoned = abandoned;
             // Scrubbed as it arrives, so no read, report or artifact ever
-            // holds one of its secrets.
-            let out = tokio::spawn(drain(out_pipe, stdout, scrubber.clone()));
-            let err = tokio::spawn(drain(err_pipe, stderr, scrubber));
+            // holds one of its secrets; and both streams together take what
+            // each one's own scrubber lets go.
+            let out = Tails {
+                stream: stdout,
+                both: Some((Arc::clone(&both), out_learnt)),
+            };
+            let err = Tails {
+                stream: stderr,
+                both: Some((Arc::clone(&both), err_learnt)),
+            };
+            let out = tokio::spawn(drain(out_pipe, out, scrubber.clone()));
+            let err = tokio::spawn(drain(err_pipe, err, scrubber));
             let (status, exit_code) = tokio::select! {
-                waited = child.wait() => match waited {
-                    Ok(exit) => match exit.code() {
-                        Some(code) => (ProcessStatus::Exited, Some(code)),
-                        None => (ProcessStatus::Failed, None),
-                    },
-                    Err(_) => (ProcessStatus::Failed, None),
-                },
+                waited = child.wait() => {
+                    stopping.exited();
+                    match waited {
+                        Ok(exit) => match exit.code() {
+                            Some(code) => (ProcessStatus::Exited, Some(code)),
+                            None => (ProcessStatus::Failed, None),
+                        },
+                        Err(_) => (ProcessStatus::Failed, None),
+                    }
+                }
                 // A stop, or the registry let go of it: the supervisor ends it,
                 // the whole sandbox, and records that it did.
                 _ = stop_rx => {
@@ -443,6 +579,7 @@ impl HeldProcesses {
             };
             let _ = out.await;
             let _ = err.await;
+            both.over();
             // What its cgroup counted.
             let (status, exit_code, limit_reached) = child.events().settle(status, exit_code);
             if let Some(why) = child.uncovered() {
@@ -457,7 +594,9 @@ impl HeldProcesses {
             drop(child);
             let stdout_artifact_id = store(&held.stdout, ArtifactKind::ProcessStdout, &artifacts);
             let stderr_artifact_id = store(&held.stderr, ArtifactKind::ProcessStderr, &artifacts);
+            let by_person = stopping.by_person();
             let end = ProcessEnd {
+                by_person,
                 limit_reached,
                 status,
                 exit_code,
@@ -480,6 +619,7 @@ impl HeldProcesses {
                 stdout_artifact_id,
                 stderr_artifact_id,
                 limit_reached,
+                by_person,
             }));
             // Told after the record commits, so a turn woken by it reads the
             // end in the store. No listener is not a failure.
@@ -490,6 +630,9 @@ impl HeldProcesses {
                 status,
             });
             registry.forget_oldest_ended(process_id);
+            // Whoever follows it and is behind reads the rest first.
+            tokio::time::sleep(seen::KEPT_WHOLE_FOR).await;
+            both.let_go();
         });
     }
 
@@ -530,24 +673,9 @@ impl HeldProcesses {
         data: &[u8],
         close: bool,
     ) -> Result<(), HeldError> {
-        let held = self.get(process_id, owner)?;
-        if held.ending().is_some() {
-            return Err(HeldError::Ended(process_id));
-        }
-        let mut stdin = held.stdin.lock().await;
-        let pipe = stdin
-            .as_mut()
-            .ok_or(HeldError::StdinClosed { process_id })?;
-        if !data.is_empty() {
-            pipe.write_all(data)
-                .await
-                .map_err(|_| HeldError::StdinClosed { process_id })?;
-            let _ = pipe.flush().await;
-        }
-        if close {
-            *stdin = None;
-        }
-        Ok(())
+        self.get(process_id, owner)?
+            .write(process_id, data, close)
+            .await
     }
 
     /// Deliver `signal` to the command.
@@ -558,16 +686,8 @@ impl HeldProcesses {
         owner: Starter,
         signal: ProcessSignal,
     ) -> Result<(), HeldError> {
-        let held = self.get(process_id, owner)?;
-        if held.ending().is_some() {
-            return Err(HeldError::Ended(process_id));
-        }
-        let Some(pid) = held.launcher_pid else {
-            return Err(HeldError::Ended(process_id));
-        };
-        backend
-            .signal(pid, signal)
-            .map_err(|e| HeldError::Signal(e.to_string()))
+        self.get(process_id, owner)?
+            .signal(backend, process_id, signal, By::Another)
     }
 
     /// Ask the command to end, then end the sandbox if it has not within
@@ -580,21 +700,15 @@ impl HeldProcesses {
         grace: Duration,
     ) -> Result<Report, HeldError> {
         let held = self.get(process_id, owner)?;
-        if held.ending().is_none() {
-            if let Some(pid) = held.launcher_pid {
-                let _ = backend.signal(pid, ProcessSignal::Terminate);
-            }
-            let mut ended = held.ended.clone();
-            let gone = tokio::time::timeout(grace, ended.wait_for(Option::is_some))
-                .await
-                .is_ok();
-            if !gone {
-                held.request_stop();
-            }
-            let mut ended = held.ended.clone();
-            let _ = ended.wait_for(Option::is_some).await;
-        }
+        held.stop(backend, grace, By::Another).await;
         Ok(held.report(process_id))
+    }
+
+    /// The process `process_id`, whoever started it: for its session's person,
+    /// which is for the caller to have judged.
+    pub(crate) fn of_person(&self, process_id: ProcessId) -> Option<OfPerson> {
+        let held = lock(&self.held).get(&process_id).cloned()?;
+        Some(OfPerson { process_id, held })
     }
 
     /// End the sandbox at once, without first asking the command to end,
@@ -606,11 +720,7 @@ impl HeldProcesses {
         owner: Starter,
     ) -> Result<Report, HeldError> {
         let held = self.get(process_id, owner)?;
-        if held.ending().is_none() {
-            held.request_stop();
-            let mut ended = held.ended.clone();
-            let _ = ended.wait_for(Option::is_some).await;
-        }
+        held.stop_now(By::Another).await;
         Ok(held.report(process_id))
     }
 
@@ -628,6 +738,7 @@ impl HeldProcesses {
     pub(crate) async fn shutdown(&self) {
         let held: Vec<Arc<Held>> = lock(&self.held).values().cloned().collect();
         for process in &held {
+            process.stopping.asked(By::Another);
             process.request_stop();
         }
         for process in held {
@@ -655,6 +766,7 @@ impl HeldProcesses {
             .cloned()
             .collect();
         for process in &held {
+            process.stopping.asked(By::Another);
             process.request_stop();
         }
         for process in held {
@@ -681,6 +793,172 @@ impl Held {
             let _ = stop.send(());
         }
     }
+
+    /// Wait until its end is recorded.
+    async fn is_over(&self) {
+        let mut ended = self.ended.clone();
+        let _ = ended.wait_for(Option::is_some).await;
+    }
+
+    /// Ask it to end for `by`, then end its sandbox where it has not within
+    /// `grace`; once its end is recorded, return.
+    async fn stop(&self, backend: &dyn SandboxBackend, grace: Duration, by: By) {
+        if self.ending().is_some() {
+            return;
+        }
+        self.stopping.asked(by);
+        if let Some(pid) = self.launcher_pid {
+            let _ = backend.signal(pid, ProcessSignal::Terminate);
+        }
+        if tokio::time::timeout(grace, self.is_over()).await.is_err() {
+            self.request_stop();
+        }
+        self.is_over().await;
+    }
+
+    /// End its sandbox for `by`, without asking it first.
+    async fn stop_now(&self, by: By) {
+        if self.ending().is_some() {
+            return;
+        }
+        self.stopping.asked(by);
+        self.request_stop();
+        self.is_over().await;
+    }
+
+    fn signal(
+        &self,
+        backend: &dyn SandboxBackend,
+        process_id: ProcessId,
+        signal: ProcessSignal,
+        by: By,
+    ) -> Result<(), HeldError> {
+        let Some(pid) = self.launcher_pid.filter(|_| self.ending().is_none()) else {
+            return Err(HeldError::Ended(process_id));
+        };
+        self.stopping
+            .signalled(by, || backend.signal(pid, signal))
+            .map_err(|e| HeldError::Signal(e.to_string()))
+    }
+
+    /// Write `data` to its standard input, closing it after where asked, within
+    /// [`TAKEN_IN_WITHIN`]: one that reads none of it holds nobody for longer.
+    async fn write(
+        &self,
+        process_id: ProcessId,
+        data: &[u8],
+        close: bool,
+    ) -> Result<(), HeldError> {
+        if self.ending().is_some() {
+            return Err(HeldError::Ended(process_id));
+        }
+        let by = tokio::time::Instant::now() + TAKEN_IN_WITHIN;
+        let not_reading = |taken| HeldError::NotReading {
+            process_id,
+            taken,
+            given: data.len(),
+        };
+        let Ok(mut stdin) = tokio::time::timeout_at(by, self.stdin.lock()).await else {
+            return Err(not_reading(0));
+        };
+        let pipe = stdin
+            .as_mut()
+            .ok_or(HeldError::StdinClosed { process_id })?;
+        let mut taken = 0;
+        while taken < data.len() {
+            match tokio::time::timeout_at(by, pipe.write(&data[taken..])).await {
+                Ok(Ok(0) | Err(_)) => return Err(HeldError::StdinClosed { process_id }),
+                Ok(Ok(more)) => taken += more,
+                Err(_) => return Err(not_reading(taken)),
+            }
+        }
+        if close {
+            *stdin = None;
+        }
+        Ok(())
+    }
+}
+
+/// A process as its session's person reaches it (`HeldProcesses::of_person`).
+#[derive(Debug)]
+pub struct OfPerson {
+    process_id: ProcessId,
+    held: Arc<Held>,
+}
+
+impl OfPerson {
+    /// The last line it printed that holds anything.
+    #[must_use]
+    pub fn last_line(&self) -> String {
+        self.held.both.last_line()
+    }
+
+    /// What both its streams printed from the byte `from` on, or last where none is named:
+    /// `limit` bytes at the most, and never more than [`MAX_READ_BYTES`].
+    #[must_use]
+    pub fn look(&self, from: Option<u64>, limit: usize) -> Look {
+        self.held.both.look(from, limit.min(MAX_READ_BYTES))
+    }
+
+    /// Wait until it has printed more than `seen` bytes in all, or its end is recorded.
+    pub async fn more_than(&self, seen: u64) {
+        self.held.both.more_than(seen).await;
+        if self.look(Some(seen), 0).total <= seen {
+            self.held.is_over().await;
+        }
+    }
+
+    /// Where it is.
+    #[must_use]
+    pub fn report(&self) -> Report {
+        self.held.report(self.process_id)
+    }
+
+    /// Ask it to end, and end it after `grace` where it has not.
+    pub async fn stop(&self, backend: &dyn SandboxBackend, grace: Duration) -> Report {
+        self.held.stop(backend, grace, By::Person).await;
+        self.report()
+    }
+
+    /// End it at once.
+    pub async fn stop_now(&self) -> Report {
+        self.held.stop_now(By::Person).await;
+        self.report()
+    }
+
+    /// Send it `signal`, one it may survive.
+    ///
+    /// # Errors
+    ///
+    /// [`HeldError`], where it has ended or the signal cannot be delivered.
+    pub fn signal(
+        &self,
+        backend: &dyn SandboxBackend,
+        signal: ProcessSignal,
+    ) -> Result<(), HeldError> {
+        self.held
+            .signal(backend, self.process_id, signal, By::Person)
+    }
+
+    /// Type `data` to it, and end its input after where `close`. A `secret` is taken out of what
+    /// it prints from now on, as one it was given is.
+    ///
+    /// # Errors
+    ///
+    /// [`HeldError`], where it has ended, its input is closed, or it does not read.
+    pub async fn type_in(
+        &self,
+        data: &[u8],
+        secret: Option<&[u8]>,
+        close: bool,
+    ) -> Result<(), HeldError> {
+        if let Some(secret) = secret {
+            for learns in &self.held.learns {
+                let _ = learns.send(Secret::new(secret.to_vec()));
+            }
+        }
+        self.held.write(self.process_id, data, close).await
+    }
 }
 
 /// A process whose standard input and output are a channel rather than
@@ -700,7 +978,7 @@ pub struct Channelled {
     /// stand-ins an extension's process holds of its own
     /// ([`crate::scrub::lines`]); nothing for a kernel's, which holds none. Its
     /// standard error is scrubbed by the same before it is kept.
-    pub scrubber: crate::scrub::Scrubber,
+    pub scrubber: Scrubber,
     /// What the host tells its egress gateway while it runs, for a browser.
     pub gateway: Option<crate::egress::Told>,
 }
@@ -805,7 +1083,7 @@ pub(crate) fn supervise_channel(adoption: Adoption) -> Channelled {
     let channel_scrubber = scrubber.clone();
     tokio::spawn(async move {
         let abandoned = abandoned;
-        let err = tokio::spawn(drain(err_pipe, Arc::clone(&stderr), scrubber));
+        let err = tokio::spawn(drain(err_pipe, Tails::alone(&stderr), scrubber));
         // Biased: a process that has exited when a stop arrives is recorded
         // as it ended, never as stopped.
         let (status, exit_code) = tokio::select! {
@@ -837,6 +1115,7 @@ pub(crate) fn supervise_channel(adoption: Adoption) -> Channelled {
         drop(child);
         let stderr_artifact_id = store(&stderr, ArtifactKind::ProcessStderr, &artifacts);
         let end = ProcessEnd {
+            by_person: false,
             limit_reached,
             status,
             exit_code,
@@ -857,6 +1136,7 @@ pub(crate) fn supervise_channel(adoption: Adoption) -> Channelled {
             stdout_artifact_id: None,
             stderr_artifact_id,
             limit_reached,
+            by_person: false,
         }));
     });
     Channelled {
@@ -886,6 +1166,7 @@ pub fn recover_processes(
     let mut lost = Vec::new();
     for process in process_repo::list_unended(&db.reader()?)? {
         let end = ProcessEnd {
+            by_person: false,
             limit_reached: None,
             status: ProcessStatus::Lost,
             exit_code: None,
@@ -908,6 +1189,7 @@ pub fn recover_processes(
             stream,
             clock.now(),
             DomainEvent::ProcessEnded(ProcessEnded {
+                by_person: end.by_person,
                 limit_reached: end.limit_reached,
                 process_id: process.id,
                 status: end.status,
@@ -1195,6 +1477,7 @@ pub(crate) fn record_end(
                 StreamRef::extension(*extension_id),
                 clock.now(),
                 DomainEvent::ProcessEnded(ProcessEnded {
+                    by_person: end.by_person,
                     limit_reached: end.limit_reached,
                     process_id,
                     status: end.status,
@@ -1220,6 +1503,7 @@ pub(crate) fn record_end(
         stream,
         clock.now(),
         DomainEvent::ProcessEnded(ProcessEnded {
+            by_person: end.by_person,
             limit_reached: end.limit_reached,
             process_id,
             status: end.status,
@@ -1282,12 +1566,45 @@ pub(crate) fn record_end(
     }
 }
 
-/// Read a pipe to its end into `stream`, each piece through `scrubber`
-/// first.
+/// Where what a pipe holds goes.
+struct Tails {
+    stream: Arc<Mutex<Stream>>,
+    /// Both of a held process's streams together, and the secrets its person types.
+    both: Option<(Arc<Both>, tokio::sync::mpsc::UnboundedReceiver<Secret>)>,
+}
+
+impl Tails {
+    /// Into `stream` and nowhere else.
+    fn alone(stream: &Arc<Mutex<Stream>>) -> Self {
+        Self {
+            stream: Arc::clone(stream),
+            both: None,
+        }
+    }
+
+    fn push(&self, scrubbed: &[u8]) {
+        lock(&self.stream).push(scrubbed);
+        if let Some((both, _)) = &self.both {
+            both.push(scrubbed);
+        }
+    }
+
+    /// Have `scrubber` take out what its person typed by now: it was told before the process
+    /// was, so before anything the process could have printed of it.
+    fn learn(&mut self, scrubber: &mut Scrubber) {
+        if let Some((_, learnt)) = &mut self.both {
+            while let Ok(secret) = learnt.try_recv() {
+                scrubber.also(&secret);
+            }
+        }
+    }
+}
+
+/// Read a pipe to its end into `into`, each piece through `scrubber` first.
 async fn drain(
     pipe: Option<impl tokio::io::AsyncRead + Unpin>,
-    stream: Arc<Mutex<Stream>>,
-    mut scrubber: crate::scrub::Scrubber,
+    mut into: Tails,
+    mut scrubber: Scrubber,
 ) {
     use tokio::io::AsyncReadExt as _;
     let Some(mut pipe) = pipe else {
@@ -1298,13 +1615,12 @@ async fn drain(
         match pipe.read(&mut buffer).await {
             Ok(0) | Err(_) => break,
             Ok(read) => {
-                let scrubbed = scrubber.feed(&buffer[..read]);
-                lock(&stream).push(&scrubbed);
+                into.learn(&mut scrubber);
+                into.push(&scrubber.feed(&buffer[..read]));
             }
         }
     }
-    let rest = scrubber.finish();
-    lock(&stream).push(&rest);
+    into.push(&scrubber.finish());
 }
 
 /// Store a stream's retained bytes, if there are any. A failure to store is
@@ -1331,6 +1647,8 @@ struct AbandonedEnd {
     owner: ProcessOwner,
     process_id: ProcessId,
     streams: Vec<(Arc<Mutex<Stream>>, ArtifactKind)>,
+    /// Who had asked it to end by then.
+    stopping: Stopping,
 }
 
 impl Abandoned {
@@ -1352,8 +1670,17 @@ impl Abandoned {
                 owner,
                 process_id,
                 streams,
+                stopping: Stopping::default(),
             }),
         }
+    }
+
+    /// The same, for one whose end says who asked for it.
+    fn stopped_as(mut self, stopping: Stopping) -> Self {
+        if let Some(end) = self.armed.as_mut() {
+            end.stopping = stopping;
+        }
+        self
     }
 
     /// The same, holding the process's egress gateway, which ends, and is
@@ -1427,6 +1754,7 @@ impl Drop for Abandoned {
             &end.owner,
             end.process_id,
             ProcessEnd {
+                by_person: end.stopping.by_person(),
                 limit_reached: None,
                 status: ProcessStatus::Cancelled,
                 exit_code: None,

@@ -436,6 +436,34 @@ impl Live {
         }
     }
 
+    /// Another host over the same store, which holds nothing this one started.
+    pub(crate) fn another_host(&self) -> InProcessSessionRuntime {
+        let artifacts: Arc<dyn ArtifactStore> = Arc::new(
+            LocalCasArtifactStore::open(
+                self._dir.path().join("artifacts"),
+                Arc::clone(&self.db),
+                self.clock.clone(),
+            )
+            .unwrap(),
+        );
+        let config = RuntimeConfig::new(self.folder(), ModelSource::Configured)
+            .with_disk_floor(oath_runtime::disk::DiskFloor::ample_for_tests())
+            .with_extension_directories(ExtensionDirectories {
+                system: None,
+                user: Some(self._dir.path().join("config")),
+                project: false,
+            });
+        InProcessSessionRuntime::with_credential_resolver(
+            Arc::clone(&self.db),
+            Arc::clone(&self.writer),
+            artifacts,
+            self.clock.clone(),
+            config,
+            Arc::new(Key),
+        )
+        .unwrap()
+    }
+
     /// The folder its sessions work in.
     pub(crate) fn folder(&self) -> std::path::PathBuf {
         self._dir.path().join("work")

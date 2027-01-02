@@ -161,6 +161,11 @@ CodeCompanion.nvim, and any other ACP client, can run the same command,
   `/tell <words>` speaks to a program, or answers what it asked. `/programs` says
   what each is at, `/programs resume` has a paused one go on and `/programs
   cancel` ends one.
+- **What your agent keeps running.** `/processes` lists the servers and watchers it
+  left running. `/processes dev` shows what one prints as a call that is written
+  again as more comes, one at a time, and `/processes stop dev` stops that one
+  alone ([What your agent keeps
+  running](shell.md#what-your-agent-keeps-running)).
 - **What your agent is at.** What it says it has done, what it is doing, and what is
   in its way is shown as its plan, where your editor shows one. So is a program's.
 - **A long conversation** is made shorter for your agent as it grows. An editor that
@@ -206,7 +211,7 @@ CodeCompanion.nvim, and any other ACP client, can run the same command,
   answers has it not. One you change in a terminal changes in your editor too.
 - **Commands.** `/undo`, `/undo <turn>`, `/undo before <turn>`, `/redo`, `/pause`,
   `/resume`, `/status`, `/usage`, `/context`, `/title`, `/fork`, `/archive`, `/tell`,
-  `/programs`, `/browser`, `/servers`, `/proposals`, `/waiting`, `/now` and `/next`,
+  `/programs`, `/processes`, `/browser`, `/servers`, `/proposals`, `/waiting`, `/now` and `/next`,
   and each MCP prompt as `/mcp.<integration>.<prompt>`, are offered as the editor's
   commands. One that takes no file is refused with a file attached, so that it is
   never left out without your knowing.

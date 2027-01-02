@@ -400,6 +400,74 @@
       ]
     },
     {
+      "description": "See [`crate::processes::ProcessListResult`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "process.list"
+        },
+        "result": {
+          "$ref": "#/$defs/ProcessListResult"
+        }
+      },
+      "required": [
+        "method",
+        "result"
+      ]
+    },
+    {
+      "description": "See [`crate::processes::ProcessLookResult`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "process.look"
+        },
+        "result": {
+          "$ref": "#/$defs/ProcessLookResult"
+        }
+      },
+      "required": [
+        "method",
+        "result"
+      ]
+    },
+    {
+      "description": "See [`crate::processes::ProcessActResult`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "process.act"
+        },
+        "result": {
+          "$ref": "#/$defs/ProcessActResult"
+        }
+      },
+      "required": [
+        "method",
+        "result"
+      ]
+    },
+    {
+      "description": "See [`crate::processes::ProcessTypeResult`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "process.type"
+        },
+        "result": {
+          "$ref": "#/$defs/ProcessTypeResult"
+        }
+      },
+      "required": [
+        "method",
+        "result"
+      ]
+    },
+    {
       "description": "See [`crate::watching::BrowserListResult`].",
       "type": "object",
       "properties": {
@@ -6387,6 +6455,219 @@
       "required": [
         "status"
       ]
+    },
+    "ProcessListResult": {
+      "description": "Result of `process.list`.",
+      "type": "object",
+      "properties": {
+        "processes": {
+          "description": "Those that run, oldest first, and then the latest that ended, newest first.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/KeptProcess"
+          }
+        }
+      },
+      "required": [
+        "processes"
+      ]
+    },
+    "KeptProcess": {
+      "description": "A program an agent keeps, or kept, running in the background.",
+      "type": "object",
+      "properties": {
+        "process_id": {
+          "description": "It.",
+          "$ref": "#/$defs/ProcessId"
+        },
+        "agent_id": {
+          "description": "The agent in whose name it runs.",
+          "$ref": "#/$defs/AgentId"
+        },
+        "worker": {
+          "description": "What a worker was given to do, or an agent program's name; absent for the session's own\nagent.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "program_task_id": {
+          "description": "The agent program's task, where one keeps it.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProgramTaskId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "command": {
+          "description": "What it runs, as a person would type it.",
+          "type": "string"
+        },
+        "started_at": {
+          "description": "Since when.",
+          "$ref": "#/$defs/Timestamp"
+        },
+        "last_line": {
+          "description": "The last line it printed; empty where it printed none, or has ended and is held no more.",
+          "type": "string",
+          "default": ""
+        },
+        "ended": {
+          "description": "How it ended, where it has.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/KeptEnd"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "process_id",
+        "agent_id",
+        "command",
+        "started_at"
+      ]
+    },
+    "KeptEnd": {
+      "description": "How one ended.",
+      "type": "object",
+      "properties": {
+        "state": {
+          "description": "In a word.",
+          "$ref": "#/$defs/KeptEndState"
+        },
+        "exit_code": {
+          "description": "Its exit code, where it exited.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int32"
+        },
+        "at": {
+          "description": "When, where that is recorded.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "by_person": {
+          "description": "Whether its person stopped it.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "state"
+      ]
+    },
+    "KeptEndState": {
+      "description": "How one ended, as the wire spells it. A deliberate copy of the domain's.",
+      "oneOf": [
+        {
+          "description": "By itself, or as it was asked to.",
+          "type": "string",
+          "const": "EXITED"
+        },
+        {
+          "description": "It could not go on.",
+          "type": "string",
+          "const": "FAILED"
+        },
+        {
+          "description": "Its host ended it.",
+          "type": "string",
+          "const": "CANCELLED"
+        },
+        {
+          "description": "Its host died with it.",
+          "type": "string",
+          "const": "LOST"
+        }
+      ]
+    },
+    "ProcessLookResult": {
+      "description": "Result of `process.look`.",
+      "type": "object",
+      "properties": {
+        "from": {
+          "description": "Where the text begins, in all it printed.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "to": {
+          "description": "Where it ends: what the next look goes on from.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "text": {
+          "description": "Both its streams as they came, whole characters alone.",
+          "type": "string"
+        },
+        "skipped": {
+          "description": "Bytes before it that are kept no longer.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 0
+        },
+        "more": {
+          "description": "Whether there is more to read now: a client that follows asks again at once.",
+          "type": "boolean"
+        },
+        "ended": {
+          "description": "How it ended, said with the last there is to read.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/KeptEnd"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "from_record": {
+          "description": "Whether it is from the record of one no host holds: what was kept of its standard output\nand then of its standard error.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "from",
+        "to",
+        "text"
+      ]
+    },
+    "ProcessActResult": {
+      "description": "Result of `process.act`.",
+      "type": "object",
+      "properties": {
+        "ended": {
+          "description": "How it ended, where it has by then.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/KeptEnd"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "ProcessTypeResult": {
+      "description": "Result of `process.type`: it took the words in.",
+      "type": "object"
     },
     "BrowserListResult": {
       "description": "Result of `browser.list`.",

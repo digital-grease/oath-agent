@@ -129,6 +129,7 @@ pub(crate) const fn reach_of(command: &Command) -> Reach {
         Command::Agent(crate::agents::AgentCommand::Add(_)) => Reach::Either,
         Command::Agent(command) if !command.reads() => Reach::Daemon,
         Command::Browser(args) if args.watches() => Reach::Either,
+        Command::Process(_) => Reach::Either,
         Command::Approval(_)
         | Command::Policy(_)
         | Command::Workspace(_)

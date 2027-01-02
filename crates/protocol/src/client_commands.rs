@@ -505,6 +505,17 @@ pub const CLIENT_COMMANDS: &[ClientCommand] = &[
         example: ":programs",
     },
     ClientCommand {
+        name: ":processes",
+        aliases: &[],
+        arguments: "[<which> | stop|interrupt|reload|close [<which>] | type [<which>] <words>]",
+        help: "list the programs your agents keep running; see what one prints, as it does; stop \
+               one, send it Ctrl-C or a hang-up; or type to it, --hidden for a secret",
+        line_shell: SHELL,
+        client: CLIENT,
+        editor: EDITOR,
+        example: ":processes",
+    },
+    ClientCommand {
         name: ":browser",
         aliases: &[],
         arguments: "",

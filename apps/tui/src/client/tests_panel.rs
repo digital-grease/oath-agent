@@ -1078,3 +1078,79 @@ fn the_guides_table_of_commands_is_the_one_table() {
         .collect();
     assert_eq!(rows, table);
 }
+
+// A view of what a program prints stays at its end as more comes, and where its person has looked
+// further up, where they are; a line not finished yet is written again; and closing it is how
+// whoever asks for more knows that nobody reads.
+#[test]
+fn a_view_of_a_program_follows_it_until_its_person_looks_up_or_closes_it() {
+    use std::sync::Arc;
+
+    let mut state = client((80, 24));
+    let more = |lines: std::ops::Range<u32>, unfinished: Option<&str>, open| {
+        Input::Shown(Shown::Followed(Box::new(crate::kept::Followed {
+            number: 1,
+            title: "npm run dev".to_owned(),
+            lines: lines.map(|at| format!("line {at}")).collect(),
+            unfinished: unfinished.map(str::to_owned),
+            open,
+        })))
+    };
+    let open = Arc::new(());
+    let held = Arc::downgrade(&open);
+    state.update(more(0..100, Some("compil"), Some(open)));
+    let rows = state.overlay_rows();
+    let top = |state: &ClientState| state.overlay.as_ref().unwrap().top;
+    assert_eq!(top(&state), 101 - rows);
+    state.update(more(100..110, None, None));
+    let overlay = state.overlay.as_ref().unwrap();
+    assert_eq!(overlay.lines.len(), 110);
+    assert!(!overlay.lines.iter().any(|line| line.contains("compil")));
+    assert_eq!(top(&state), 110 - rows);
+
+    key(&mut state, KeyCode::Up);
+    state.update(more(110..120, None, None));
+    assert_eq!(top(&state), 109 - rows);
+    key(&mut state, KeyCode::End);
+    state.update(more(120..130, None, None));
+    assert_eq!(top(&state), 130 - rows);
+
+    // What is found stays in sight as more comes.
+    key(&mut state, KeyCode::Char('/'));
+    typed(&mut state, "line 7");
+    key(&mut state, KeyCode::Enter);
+    assert_eq!(top(&state), 7);
+    state.update(more(130..130, Some("so far"), None));
+    assert_eq!(top(&state), 7);
+    key(&mut state, KeyCode::Esc);
+    state.update(more(130..130, None, None));
+
+    // What another following was still to say is not its, its program's own among them.
+    let other = crate::kept::Followed {
+        number: 0,
+        title: String::new(),
+        lines: vec!["not this one's".to_owned()],
+        unfinished: None,
+        open: None,
+    };
+    state.update(Input::Shown(Shown::Followed(Box::new(other))));
+    assert_eq!(state.overlay.as_ref().unwrap().lines.len(), 130);
+
+    assert_eq!(held.strong_count(), 1);
+    key(&mut state, KeyCode::Esc);
+    assert_eq!(held.strong_count(), 0);
+    state.update(more(130..131, None, None));
+    assert!(state.overlay.is_none());
+}
+
+// A line that types to a program is in no history, wherever a history is kept.
+#[test]
+fn what_is_typed_to_a_program_is_not_remembered() {
+    let mut state = client((80, 24));
+    for (line, kept) in [(":processes type hunter22", false), (":processes", true)] {
+        typed(&mut state, line);
+        let effects = key(&mut state, KeyCode::Enter);
+        let remembers = effects.iter().any(|one| matches!(one, Effect::Remember(_)));
+        assert_eq!(remembers, kept, "{line}");
+    }
+}

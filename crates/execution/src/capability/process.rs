@@ -1903,6 +1903,11 @@ pub fn uncovered_notice(why: &str) -> String {
     format!("The host ended it: {why}. What it had done by then stays done.")
 }
 
+/// What an agent is told of a process its person stopped: where it asks how the
+/// process is, and as its next turn begins.
+pub const STOPPED_BY_PERSON: &str = "Your person stopped it. It did not fail: start it again only \
+                                     if they ask you to.";
+
 /// What an agent is told of a bound its process's sandbox reached: in `exec`'s
 /// summary, and in a background process's report once it has ended.
 #[must_use]

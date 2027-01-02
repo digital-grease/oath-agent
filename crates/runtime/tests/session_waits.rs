@@ -270,6 +270,7 @@ impl Lab {
             ended_at: None,
         };
         let process = Process {
+            by_person: false,
             applied_syscall_filter: None,
             limit_reached: None,
             id: self.writer.ids().next(),
@@ -327,6 +328,7 @@ impl Lab {
     fn end(&self, session_id: SessionId, process_id: ProcessId, exit_code: i32) {
         let process = self.process(process_id);
         let end = ProcessEnd {
+            by_person: false,
             limit_reached: None,
             status: ProcessStatus::Exited,
             exit_code: Some(exit_code),
@@ -339,6 +341,7 @@ impl Lab {
                     StreamRef::task(process.task_id.unwrap()),
                     self.clock.now(),
                     DomainEvent::ProcessEnded(ProcessEnded {
+                        by_person: false,
                         limit_reached: None,
                         process_id,
                         status: end.status,

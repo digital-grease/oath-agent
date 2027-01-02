@@ -421,6 +421,9 @@ impl Shell {
         // What a command shows apart from the session's history, under its
         // title.
         let (overlay_tx, mut overlay_rx) = tokio::sync::mpsc::channel::<(String, Vec<String>)>(8);
+        let (kept_tx, mut kept_rx) = tokio::sync::mpsc::channel::<crate::kept::Came>(8);
+        // The program what is typed next goes to, where it was asked for apart.
+        let mut typing_to: Option<oath_core::ids::ProcessId> = None;
         // The plan the shell last printed, which `:restore` makes, and only
         // it: none until one is printed, none again once one is asked for
         // anew, made or the shell attaches elsewhere.
@@ -748,6 +751,28 @@ impl Shell {
                     renderer.overlay(&title, &lines);
                 },
 
+                Some(came) = kept_rx.recv() => {
+                    use crate::kept::Came;
+                    match came {
+                        Came::Said(lines) => for line in lines {
+                            renderer.line(&line);
+                        },
+                        Came::Listed(lines) => renderer.overlay("processes", &lines),
+                        Came::More(more) => renderer.followed(more),
+                        Came::Ask(id, named) if input_open => {
+                            typing_to = Some(id);
+                            renderer.asks(
+                                &format!(
+                                    "what to type to {named}: it is shown to nobody, kept nowhere, \
+                                     and taken out of what it prints; empty, nothing is typed"
+                                ),
+                                true,
+                            );
+                        }
+                        Came::Ask(..) => {}
+                    }
+                },
+
                 Some((said, shown)) = shown_rx.recv() => {
                     for line in said {
                         renderer.line(&line);
@@ -783,6 +808,26 @@ impl Shell {
                     Some(line) => {
                         // What a file they give needs of them: its password as they typed
                         // it, or a yes.
+                        if let Some(process_id) = typing_to.take() {
+                            renderer.asked_no_more();
+                            if line.is_empty() {
+                                renderer.line("(nothing is typed)");
+                                continue;
+                            }
+                            let client = Arc::clone(&self.client);
+                            let tell = kept_tx.clone();
+                            let params = oath_protocol::processes::ProcessTypeParams {
+                                process_id,
+                                text: line,
+                                line: true,
+                                secret: true,
+                                close: false,
+                            };
+                            tokio::spawn(async move {
+                                let _ = tell.send(crate::kept::typed(&client, params).await).await;
+                            });
+                            continue;
+                        }
                         let line = match giving.typed(&line, renderer) {
                             Typed::Line => line,
                             Typed::Answer => {
@@ -916,6 +961,15 @@ impl Shell {
                                         });
                                     }
                                 }
+                                continue;
+                            }
+                            Some(":processes") => {
+                                tokio::spawn(crate::kept::asked(
+                                    Arc::clone(&self.client),
+                                    session_id,
+                                    rest.to_owned(),
+                                    kept_tx.clone(),
+                                ));
                                 continue;
                             }
                             Some(name @ ":programs") => {

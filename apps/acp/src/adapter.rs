@@ -225,6 +225,8 @@ pub(crate) struct Adapter {
     /// The page an agent's browser is watched on, served for as long as this is
     /// held.
     watched: std::sync::Mutex<Option<tokio::sync::watch::Sender<bool>>>,
+    /// The program each session shows the output of as it comes: let go of, it is shown no more.
+    pub(crate) following: std::sync::Mutex<HashMap<SessionId, oneshot::Sender<()>>>,
     /// Held as a session's options, its title or its commands are looked up and told, so that what is told last
     /// is what was read last.
     telling: tokio::sync::Mutex<()>,
@@ -347,6 +349,7 @@ impl Adapter {
             }),
             host: tokio::sync::Mutex::new(None),
             watched: std::sync::Mutex::default(),
+            following: std::sync::Mutex::default(),
             telling: tokio::sync::Mutex::default(),
             attaching: std::sync::Mutex::default(),
         })
@@ -1785,6 +1788,10 @@ impl Adapter {
                 return self.ask_of_programs(session_id, name, rest).await;
             }
         }
+        if let Some(rest) = crate::undo::after(&text, crate::kept::NAME) {
+            self.is_known_of(ticket);
+            return self.ask_of_processes(session_id, rest).await;
+        }
         if let Some(rest) = crate::undo::after(&text, "/proposals") {
             return self.ask_of_proposals(session_id, rest).await;
         }
@@ -2135,7 +2142,10 @@ impl Adapter {
     /// last position it was shown, which every other request waits for: one of a
     /// session that is not attached yet would be told of what is new of it ahead of
     /// what it missed.
-    async fn host(self: &Arc<Self>, near: Option<&Path>) -> Result<Arc<Client>, RpcError> {
+    pub(crate) async fn host(
+        self: &Arc<Self>,
+        near: Option<&Path>,
+    ) -> Result<Arc<Client>, RpcError> {
         let mut held = loop {
             let held = self.host.lock().await;
             let Some(met) = held.as_ref() else {
@@ -2669,7 +2679,7 @@ impl Adapter {
     }
 
     /// Tell the editor `update` of a session it has open; nothing of one it has closed.
-    async fn update(&self, place: impl Into<Place>, update: SessionUpdate) {
+    pub(crate) async fn update(&self, place: impl Into<Place>, update: SessionUpdate) {
         let place = place.into();
         let names_plans = {
             let state = self.state();
@@ -4072,7 +4082,7 @@ impl Adapter {
     /// The host session a request for the editor's `session_id` is sent
     /// for, or the refusal naming the continuation that was deleted, which
     /// sends nothing.
-    fn usable(&self, session_id: SessionId) -> Result<SessionId, RpcError> {
+    pub(crate) fn usable(&self, session_id: SessionId) -> Result<SessionId, RpcError> {
         match self.continuation_deleted(session_id) {
             Some(refused) => Err(refused),
             None => Ok(self.host_of(session_id)),
@@ -4154,7 +4164,7 @@ impl Adapter {
 
     /// [`Self::continuation`], telling the person when the conversation
     /// moved.
-    async fn refollow(
+    pub(crate) async fn refollow(
         self: &Arc<Self>,
         client: &Arc<Client>,
         session_id: SessionId,
@@ -4615,7 +4625,7 @@ impl Adapter {
         }
     }
 
-    fn held(&self, session_id: SessionId) -> Result<(), RpcError> {
+    pub(crate) fn held(&self, session_id: SessionId) -> Result<(), RpcError> {
         if self.state().sessions.contains_key(&session_id) {
             Ok(())
         } else {

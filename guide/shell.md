@@ -93,6 +93,37 @@ the line shell. The client's own are never sent as a prompt:
 
 Every command is in the table under Commands below.
 
+## What your agent keeps running
+
+Your agent can start a program and leave it running while it goes on: a
+development server, a watcher, a database. You see it, and stop it alone.
+
+- **`:processes`** lists each: what it runs, for how long, the last line it
+  printed, and, for those that ended lately, how.
+- **`:processes dev`** shows what one prints, as it comes. It follows the end;
+  scroll up and it stays where you are, `End` follows again, Esc closes it.
+  Name one by a word of its command or by the end of its name in the list, or
+  leave the name out where one alone runs.
+- **`:processes stop dev`** asks it to end, and ends it five seconds later if it
+  has not; `stop dev now` does not ask. `interrupt` sends what Ctrl-C does, and
+  `reload` a hang-up, which many servers take for reading their settings again.
+  Your agent is told that it was you, so it does not start it again unasked.
+- **`:processes type y`** types to it, and `close` ends its input. Where several
+  run, name it by the end of its name, `:processes type 4f2a y`: a word would be
+  taken for what you are typing.
+- **`:processes type --hidden`** asks for a secret: what you type is shown to
+  nobody, is in no history and no record, and is taken out of what the program
+  prints, as it is or in base64. Without it, what the program prints back is what
+  your agent can read. A program that writes it some other way still can.
+
+In an editor the same are `/processes`, but for `--hidden`, since an editor keeps
+what you write in it. At a terminal they are `oath process list`, `show`, `stop`,
+`interrupt`, `reload`, `type` and `close`; `show --follow` goes on as it prints.
+
+It shows the latest four megabytes while a program runs. A program draws nothing
+here that needs a whole screen, as `htop` does, and one that holds back what it
+prints when it is not at a terminal is seen when it lets go of it.
+
 ## Speaking to your agent while it works
 
 You need not wait for a turn to end. What you type while one runs is said to
@@ -345,6 +376,7 @@ few it can as its `/` commands.
 | `:restore` | both shells | make the plan the shell printed last |
 | `:publish <change set>` | both shells | publish one of the session's change sets |
 | `:programs [resume\|cancel [<program's task>] [--minutes <n> ...]]` | both shells, the editor | list the tasks the session gave agent programs and what each is at; have a paused one go on, with more to work with if you say so; or cancel one |
+| `:processes [<which> \| stop\|interrupt\|reload\|close [<which>] \| type [<which>] <words>]` | both shells, the editor | list the programs your agents keep running; see what one prints, as it does; stop one, send it Ctrl-C or a hang-up; or type to it, --hidden for a secret |
 | `:browser` | both shells, the editor | watch the browser your agent has, in your own; take it over by hand, for a captcha or a sign-in, and give it back; or stop it |
 | `:waiting` | the editor | all that waits for you in the session, each with how it is answered |
 | `:servers [enable <name> [with read, write, web, network] \| disable <name>]` | the editor | the MCP servers your editor passes the session: what each runs and is given, letting one run and do what you say, or stopping it |

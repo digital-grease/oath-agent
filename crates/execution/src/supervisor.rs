@@ -1080,6 +1080,7 @@ impl ProcessSupervisor {
         };
         let sandbox_id = sandbox.id;
         let process = Process {
+            by_person: false,
             applied_syscall_filter: prepared.applied_syscall_filter(),
             limit_reached: None,
             id: self.writer.ids().next(),
@@ -1679,6 +1680,7 @@ impl ProcessSupervisor {
             // The filter the launch applies, as the preflight showed it can:
             // a launch that could not apply it ends before its command runs, so
             // the record never says more than ran.
+            by_person: false,
             applied_syscall_filter: prepared.applied_syscall_filter(),
             limit_reached: None,
             // The identity its own grants were minted for, when it asked for
@@ -1940,6 +1942,7 @@ impl ProcessSupervisor {
             context,
             process_id,
             ProcessEnd {
+                by_person: false,
                 limit_reached,
                 status,
                 exit_code,
@@ -2171,6 +2174,14 @@ impl HeldHandle<'_> {
             .await
     }
 
+    /// The process `process_id` as its session's person reaches it, whoever
+    /// started it; none where this host holds none by that identity. Whose
+    /// session it is, is for the caller to have judged.
+    #[must_use]
+    pub fn of_person(&self, process_id: ProcessId) -> Option<crate::background::OfPerson> {
+        self.supervisor.held.of_person(process_id)
+    }
+
     /// Where it is.
     ///
     /// A process this host does not hold, one a predecessor started or that
@@ -2210,6 +2221,7 @@ impl HeldHandle<'_> {
             status: process.status,
             exit_code: process.exit_code,
             limit_reached: process.limit_reached,
+            by_person: process.by_person,
             stdout_total: 0,
             stderr_total: 0,
             artifacts: process
@@ -2242,6 +2254,7 @@ fn keep(bytes: &[u8], kind: ArtifactKind, artifacts: &Arc<dyn ArtifactStore>) ->
 
 const fn empty_end(status: ProcessStatus) -> ProcessEnd {
     ProcessEnd {
+        by_person: false,
         limit_reached: None,
         status,
         exit_code: None,

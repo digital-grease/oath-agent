@@ -571,6 +571,7 @@ pub mod inspect;
 pub mod instructions;
 pub mod integration_prompts;
 pub mod interruption;
+pub mod kept;
 pub mod kernel_environments;
 pub mod kernels;
 mod keys_sent;

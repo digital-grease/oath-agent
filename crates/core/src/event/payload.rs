@@ -2801,6 +2801,10 @@ pub struct ProcessEnded {
     /// this field existed decodes unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit_reached: Option<LimitReached>,
+    /// Whether the person whose session it is stopped it. Absent where nobody
+    /// of theirs did, and on every ending recorded before they could.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub by_person: bool,
 }
 
 /// The host refused to launch a process it could not confine.
@@ -6107,6 +6111,7 @@ mod tests {
                 operation_id: Some(OperationId::generate()),
             }),
             DomainEvent::ProcessEnded(ProcessEnded {
+                by_person: false,
                 limit_reached: None,
                 process_id: ProcessId::generate(),
                 status: ProcessStatus::Exited,
@@ -8049,6 +8054,7 @@ mod tests {
         let stdout = ArtifactId::generate();
         let stderr = ArtifactId::generate();
         let ended = DomainEvent::ProcessEnded(ProcessEnded {
+            by_person: false,
             limit_reached: None,
             process_id: ProcessId::generate(),
             status: ProcessStatus::Exited,

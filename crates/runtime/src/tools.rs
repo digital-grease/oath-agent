@@ -3583,6 +3583,10 @@ fn render_control(outcome: ControlOutcome) -> Success {
             described.push('\n');
             described.push_str(oath_execution::capability::process::limit_notice(limit));
         }
+        if report.by_person {
+            described.push('\n');
+            described.push_str(oath_execution::capability::process::STOPPED_BY_PERSON);
+        }
         if let Some(why) = &report.uncovered {
             described.push('\n');
             described.push_str(&oath_execution::capability::process::uncovered_notice(why));
@@ -3700,6 +3704,9 @@ fn report_value(report: &oath_execution::background::Report) -> serde_json::Valu
     });
     if let (Some(limit), Some(object)) = (report.limit_reached, value.as_object_mut()) {
         object.insert("limit_reached".to_owned(), serde_json::json!(limit));
+    }
+    if let (true, Some(object)) = (report.by_person, value.as_object_mut()) {
+        object.insert("by_person".to_owned(), serde_json::json!(true));
     }
     value
 }
@@ -4868,6 +4875,7 @@ mod tests {
             status: ProcessStatus::Failed,
             exit_code: None,
             uncovered: None,
+            by_person: false,
             limit_reached,
             stdout_total: 0,
             stderr_total: 0,

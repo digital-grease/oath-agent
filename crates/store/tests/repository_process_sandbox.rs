@@ -71,6 +71,7 @@ fn registered(h: &Harness, b: &Bootstrap) -> (Sandbox, Process) {
         plugin_instance_id: None,
     };
     let process = Process {
+        by_person: false,
         applied_syscall_filter: None,
         limit_reached: None,
         id: h.world.next_id(),
@@ -141,6 +142,7 @@ fn end(
                 StreamRef::task(b.task_id),
                 h.now(),
                 DomainEvent::ProcessEnded(ProcessEnded {
+                    by_person: false,
                     limit_reached: end.limit_reached,
                     process_id,
                     status: end.status,
@@ -164,6 +166,7 @@ fn event_count(h: &Harness) -> i64 {
 }
 
 const EXITED_ZERO: ProcessEnd = ProcessEnd {
+    by_person: false,
     limit_reached: None,
     status: ProcessStatus::Exited,
     exit_code: Some(0),
@@ -231,6 +234,7 @@ fn a_process_cannot_end_twice_and_the_refused_event_is_not_recorded() {
         &b,
         process.id,
         ProcessEnd {
+            by_person: false,
             limit_reached: None,
             status: ProcessStatus::Cancelled,
             exit_code: None,
@@ -264,6 +268,7 @@ fn an_end_that_is_not_terminal_is_refused() {
         &b,
         process.id,
         ProcessEnd {
+            by_person: false,
             limit_reached: None,
             status: ProcessStatus::Waiting,
             exit_code: None,
@@ -290,6 +295,7 @@ fn an_exit_code_belongs_only_to_a_process_that_exited() {
         &b,
         process.id,
         ProcessEnd {
+            by_person: false,
             limit_reached: None,
             status: ProcessStatus::Cancelled,
             exit_code: Some(0),
@@ -440,6 +446,7 @@ fn a_process_ended_by_its_memory_limit_says_so_and_no_other_ending_claims_it() {
         &b,
         process.id,
         ProcessEnd {
+            by_person: false,
             limit_reached: Some(LimitReached::Memory),
             ..EXITED_ZERO
         },
@@ -452,6 +459,7 @@ fn a_process_ended_by_its_memory_limit_says_so_and_no_other_ending_claims_it() {
         &b,
         process.id,
         ProcessEnd {
+            by_person: false,
             limit_reached: Some(LimitReached::Memory),
             status: ProcessStatus::Failed,
             exit_code: None,
@@ -475,6 +483,7 @@ fn a_process_ended_by_its_memory_limit_says_so_and_no_other_ending_claims_it() {
         &b,
         process.id,
         ProcessEnd {
+            by_person: false,
             limit_reached: Some(LimitReached::Tasks),
             ..EXITED_ZERO
         },

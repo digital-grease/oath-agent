@@ -322,6 +322,7 @@ impl Scene {
             plugin_instance_id: None,
         };
         let process = Process {
+            by_person: false,
             applied_syscall_filter: None,
             limit_reached: None,
             id: self.h.world.next_id(),
@@ -367,6 +368,7 @@ impl Scene {
 
     fn end_process(&self, who: &Bootstrap, process_id: ProcessId) {
         let end = ProcessEnd {
+            by_person: false,
             limit_reached: None,
             status: ProcessStatus::Exited,
             exit_code: Some(0),
@@ -376,6 +378,7 @@ impl Scene {
         self.commit(
             StreamRef::task(who.task_id),
             DomainEvent::ProcessEnded(ProcessEnded {
+                by_person: false,
                 limit_reached: None,
                 process_id,
                 status: end.status,

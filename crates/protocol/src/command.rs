@@ -178,6 +178,19 @@ pub enum Method {
     #[serde(rename = "program_task.cancel")]
     ProgramTaskCancel,
 
+    /// List the programs a session's agents keep running in the background, for its person.
+    #[serde(rename = "process.list")]
+    ProcessList,
+    /// See what one prints, waiting a while for more of it.
+    #[serde(rename = "process.look")]
+    ProcessLook,
+    /// Stop one, or send it a signal: the person's act.
+    #[serde(rename = "process.act")]
+    ProcessAct,
+    /// Type to one: the person's act.
+    #[serde(rename = "process.type")]
+    ProcessType,
+
     /// List the browsers agents have at work, for a person who would watch one.
     #[serde(rename = "browser.list")]
     BrowserList,
@@ -415,6 +428,10 @@ impl Method {
             Self::ProgramTaskTell => "program_task.tell",
             Self::ProgramTaskResume => "program_task.resume",
             Self::ProgramTaskCancel => "program_task.cancel",
+            Self::ProcessList => "process.list",
+            Self::ProcessLook => "process.look",
+            Self::ProcessAct => "process.act",
+            Self::ProcessType => "process.type",
             Self::BrowserList => "browser.list",
             Self::BrowserLook => "browser.look",
             Self::BrowserTakeOver => "browser.take_over",
@@ -503,6 +520,10 @@ impl Method {
             Self::ProgramTaskTell,
             Self::ProgramTaskResume,
             Self::ProgramTaskCancel,
+            Self::ProcessList,
+            Self::ProcessLook,
+            Self::ProcessAct,
+            Self::ProcessType,
             Self::BrowserList,
             Self::BrowserLook,
             Self::BrowserTakeOver,
@@ -587,6 +608,10 @@ impl Method {
                 | Self::ProgramTaskTell
                 | Self::ProgramTaskResume
                 | Self::ProgramTaskCancel
+                | Self::ProcessList
+                | Self::ProcessLook
+                | Self::ProcessAct
+                | Self::ProcessType
                 | Self::BrowserList
                 | Self::BrowserLook
                 | Self::BrowserTakeOver
@@ -3587,6 +3612,18 @@ pub enum Request {
     /// See [`ProgramTaskCancelParams`].
     #[serde(rename = "program_task.cancel")]
     ProgramTaskCancel(ProgramTaskCancelParams),
+    /// See [`crate::processes::ProcessListParams`].
+    #[serde(rename = "process.list")]
+    ProcessList(crate::processes::ProcessListParams),
+    /// See [`crate::processes::ProcessLookParams`].
+    #[serde(rename = "process.look")]
+    ProcessLook(crate::processes::ProcessLookParams),
+    /// See [`crate::processes::ProcessActParams`].
+    #[serde(rename = "process.act")]
+    ProcessAct(crate::processes::ProcessActParams),
+    /// See [`crate::processes::ProcessTypeParams`].
+    #[serde(rename = "process.type")]
+    ProcessType(crate::processes::ProcessTypeParams),
     /// See [`crate::watching::BrowserListParams`].
     #[serde(rename = "browser.list")]
     BrowserList(crate::watching::BrowserListParams),
@@ -3783,6 +3820,10 @@ impl Request {
             Self::ProgramTaskTell(_) => Method::ProgramTaskTell,
             Self::ProgramTaskResume(_) => Method::ProgramTaskResume,
             Self::ProgramTaskCancel(_) => Method::ProgramTaskCancel,
+            Self::ProcessList(_) => Method::ProcessList,
+            Self::ProcessLook(_) => Method::ProcessLook,
+            Self::ProcessAct(_) => Method::ProcessAct,
+            Self::ProcessType(_) => Method::ProcessType,
             Self::BrowserList(_) => Method::BrowserList,
             Self::BrowserLook(_) => Method::BrowserLook,
             Self::BrowserTakeOver(_) => Method::BrowserTakeOver,
@@ -3905,6 +3946,12 @@ impl Request {
                 // Reading a remote agent's card again can undo a person's
                 // enable of the last.
                 | Self::ExtensionFetchCard(_)
+                // What an agent keeps running, what it prints and its end are its session's
+                // person's.
+                | Self::ProcessList(_)
+                | Self::ProcessLook(_)
+                | Self::ProcessAct(_)
+                | Self::ProcessType(_)
                 // What an agent's browser shows is its person's to see, as it may be theirs, and
                 // their hands in one are.
                 | Self::BrowserList(_)
@@ -4012,6 +4059,18 @@ pub enum Response {
     /// See [`ProgramTaskCancelResult`].
     #[serde(rename = "program_task.cancel")]
     ProgramTaskCancel(ProgramTaskCancelResult),
+    /// See [`crate::processes::ProcessListResult`].
+    #[serde(rename = "process.list")]
+    ProcessList(crate::processes::ProcessListResult),
+    /// See [`crate::processes::ProcessLookResult`].
+    #[serde(rename = "process.look")]
+    ProcessLook(crate::processes::ProcessLookResult),
+    /// See [`crate::processes::ProcessActResult`].
+    #[serde(rename = "process.act")]
+    ProcessAct(crate::processes::ProcessActResult),
+    /// See [`crate::processes::ProcessTypeResult`].
+    #[serde(rename = "process.type")]
+    ProcessType(crate::processes::ProcessTypeResult),
     /// See [`crate::watching::BrowserListResult`].
     #[serde(rename = "browser.list")]
     BrowserList(crate::watching::BrowserListResult),
@@ -4208,6 +4267,10 @@ impl Response {
             Self::ProgramTaskTell(_) => Method::ProgramTaskTell,
             Self::ProgramTaskResume(_) => Method::ProgramTaskResume,
             Self::ProgramTaskCancel(_) => Method::ProgramTaskCancel,
+            Self::ProcessList(_) => Method::ProcessList,
+            Self::ProcessLook(_) => Method::ProcessLook,
+            Self::ProcessAct(_) => Method::ProcessAct,
+            Self::ProcessType(_) => Method::ProcessType,
             Self::BrowserList(_) => Method::BrowserList,
             Self::BrowserLook(_) => Method::BrowserLook,
             Self::BrowserTakeOver(_) => Method::BrowserTakeOver,
@@ -4452,6 +4515,26 @@ mod tests {
             }),
             Request::ProgramTaskCancel(ProgramTaskCancelParams {
                 program_task_id: oath_core::ids::ProgramTaskId::generate(),
+            }),
+            Request::ProcessList(crate::processes::ProcessListParams {
+                session_id: SessionId::generate(),
+            }),
+            Request::ProcessLook(crate::processes::ProcessLookParams {
+                process_id: oath_core::ids::ProcessId::generate(),
+                from: Some(40),
+                most: None,
+                wait_ms: 1_000,
+            }),
+            Request::ProcessAct(crate::processes::ProcessActParams {
+                process_id: oath_core::ids::ProcessId::generate(),
+                act: crate::processes::ProcessAct::Stop,
+            }),
+            Request::ProcessType(crate::processes::ProcessTypeParams {
+                process_id: oath_core::ids::ProcessId::generate(),
+                text: "y".into(),
+                line: true,
+                secret: false,
+                close: false,
             }),
             Request::BrowserList(crate::watching::BrowserListParams::default()),
             Request::BrowserLook(crate::watching::BrowserLookParams {

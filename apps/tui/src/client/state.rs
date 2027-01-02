@@ -65,6 +65,9 @@ pub enum Shown {
         /// The lines.
         lines: Vec<String>,
     },
+    /// What a program an agent keeps running prints: a view of it opened, or more for the one
+    /// that is.
+    Followed(Box<crate::kept::Followed>),
     /// The session wants its person, live: a question arrived, or a turn
     /// of its root agent ended.
     Wanted(crate::render::Wanted),
@@ -1282,8 +1285,10 @@ impl ClientState {
                     lines: lines.iter().map(|line| drawable(line)).collect(),
                     top: 0,
                     search: None,
+                    follows: None,
                 });
             }
+            Shown::Followed(more) => self.follow(*more),
             Shown::Wanted(_) => {}
             Shown::Asks { hidden } => {
                 self.asked = Some(Asked {
@@ -2027,7 +2032,7 @@ impl ClientState {
             return Vec::new();
         }
         let mut effects = Vec::new();
-        if remember && said != ":history clear" {
+        if remember && said != ":history clear" && !crate::kept::types(said) {
             effects.extend(self.remember(&line));
         }
         // A command that takes an option, given none, offers them to pick; the

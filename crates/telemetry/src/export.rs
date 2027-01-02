@@ -933,6 +933,7 @@ mod tests {
     fn sandbox_completions_records_add_words_and_never_what_they_name() {
         let ended = envelope(
             DomainEvent::ProcessEnded(oath_core::event::ProcessEnded {
+                by_person: false,
                 process_id: oath_core::ids::ProcessId::generate(),
                 status: oath_core::process::ProcessStatus::Failed,
                 exit_code: None,

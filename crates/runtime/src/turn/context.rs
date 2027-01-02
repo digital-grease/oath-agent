@@ -649,6 +649,7 @@ impl TurnRunner<'_> {
             .chain(self.fork_notice(handle, turn_id)?)
             .chain(self.restore_notice(handle, turn_id)?)
             .chain(self.protected_notice(handle, turn_id)?)
+            .chain(self.stopped_notice(handle, turn_id)?)
             .collect())
     }
 
@@ -719,6 +720,71 @@ impl TurnRunner<'_> {
                 oath_core::context::ContextAuthority::ActiveTaskState,
                 oath_core::context::ContextPriority::Anchors,
                 format!("session:{}/protected-paths/{turn_id}", handle.session_id),
+                lines.join("\n"),
+            )
+            .stable(),
+        ))
+    }
+
+    /// The notice a turn begins with when its person stopped a program its agent
+    /// kept running, since that agent's turn before it began: an agent that did
+    /// not look would go on as if it ran. Of one an agent program of its keeps,
+    /// its session's own agent is told, as whose it is. `None` where there is none.
+    fn stopped_notice(
+        &self,
+        handle: &SessionHandle,
+        turn_id: TurnId,
+    ) -> RuntimeResult<Option<FragmentSource>> {
+        let events = self
+            .events
+            .read(&EventQuery::for_session(handle.session_id))?;
+        let Some(this) = events.iter().position(
+            |event| matches!(&event.payload, DomainEvent::TurnStarted(t) if t.turn_id == turn_id),
+        ) else {
+            return Ok(None);
+        };
+        let before = events[..this]
+            .iter()
+            .rposition(|event| {
+                event.agent_id == Some(handle.agent_id)
+                    && matches!(event.payload, DomainEvent::TurnStarted(_))
+            })
+            .unwrap_or(0);
+        let reader = self.writer.database().reader()?;
+        let mut lines = Vec::new();
+        for event in &events[before..this] {
+            let DomainEvent::ProcessEnded(ended) = &event.payload else {
+                continue;
+            };
+            if !ended.by_person || event.agent_id != Some(handle.agent_id) {
+                continue;
+            }
+            let Some(process) = oath_store::repository::process::get(&reader, ended.process_id)?
+            else {
+                continue;
+            };
+            let whose = if event.workspace_id == Some(handle.workspace_id) {
+                ""
+            } else {
+                ", which an agent program of yours kept running"
+            };
+            lines.push(format!(
+                "Since your last turn your person stopped `{}` ({}){whose}. {}",
+                oath_execution::background::as_typed(&process.command),
+                ended.process_id,
+                "It did not fail: start it again only if they ask you to."
+            ));
+        }
+        if lines.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(
+            FragmentSource::full(
+                oath_core::context::FragmentKind::TaskState,
+                oath_core::context::SemanticRole::TaskState,
+                oath_core::context::ContextAuthority::ActiveTaskState,
+                oath_core::context::ContextPriority::Anchors,
+                format!("session:{}/stopped-by-person/{turn_id}", handle.session_id),
                 lines.join("\n"),
             )
             .stable(),

@@ -1335,6 +1335,7 @@ fn left_running(lab: &Lab, session_id: SessionId, agent: AgentId) -> oath_core::
         ended_at: None,
     };
     let process = Process {
+        by_person: false,
         applied_syscall_filter: None,
         limit_reached: None,
         id: lab.writer.ids().next(),
@@ -1396,6 +1397,7 @@ fn end(lab: &Lab, session_id: SessionId, process_id: oath_core::ids::ProcessId) 
         .unwrap()
         .unwrap();
     let end = ProcessEnd {
+        by_person: false,
         limit_reached: None,
         status: ProcessStatus::Exited,
         exit_code: Some(0),
@@ -1408,6 +1410,7 @@ fn end(lab: &Lab, session_id: SessionId, process_id: oath_core::ids::ProcessId) 
                 StreamRef::task(process.task_id.unwrap()),
                 lab.clock.now(),
                 DomainEvent::ProcessEnded(oath_core::event::ProcessEnded {
+                    by_person: false,
                     limit_reached: None,
                     process_id,
                     status: end.status,
