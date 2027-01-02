@@ -68,8 +68,9 @@ pub(crate) use asked::{
 pub(crate) use doing::Ready;
 pub use hands::{AtWork, GivenBack, Look, NotDone};
 pub use oath_browser::keeps::Keeps;
-pub use oath_execution::browser::Browser;
+pub use oath_execution::browser::{Browser, allow};
 pub use oath_execution::capability::browser::Site;
+pub use oath_execution::sandbox::environment::{BrowserStanding, browser_standing};
 pub use signing_in::{SigningIn, SigningInUnseen, there_is_a_screen};
 pub use sites::{SITE_SIGN_INS, SignedInSite, Sites, machines_of, site_named, went_through};
 
@@ -585,6 +586,23 @@ async fn gone(control: &oath_execution::background::ChannelControl) {
     control.ended().await;
 }
 
+/// Why a browser did not start, by what its host saw and all the browser `said`: and, where that is
+/// a rule of this system's, what its person does about it, which an agent can tell them.
+async fn why_not_started(why: &str, said: &str) -> String {
+    use oath_execution::browser::NO_SANDBOX_OF_ITS_OWN;
+    let Some(reason) = oath_execution::browser::why_not_started(said) else {
+        return why.to_owned();
+    };
+    if reason == NO_SANDBOX_OF_ITS_OWN && browser_standing().await == Ok(BrowserStanding::Held) {
+        return format!(
+            "{why}: {reason}: {}. Its person can let it: {}",
+            allow::HELD,
+            allow::TO_LET_IT
+        );
+    }
+    format!("{why}: {reason}")
+}
+
 fn failed(detail: impl Into<String>) -> CapabilityError {
     CapabilityError::ProcessFailed {
         detail: detail.into(),
@@ -946,8 +964,7 @@ impl Browsers {
             Err(why) => {
                 gone(&control).await;
                 let said = control.stderr_tail(oath_execution::background::MAX_READ_BYTES);
-                let why = oath_execution::browser::why_not_started(&said)
-                    .map_or_else(|| why.to_string(), |said| format!("{why}: {said}"));
+                let why = why_not_started(&why.to_string(), &said).await;
                 tracing::warn!(browser = %browser.label, %why, "a browser did not start");
                 return Err(failed(format!("{} did not start: {why}", browser.label)));
             }

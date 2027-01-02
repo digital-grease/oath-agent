@@ -13,6 +13,10 @@
 //! under, `/` for the host, so a test can lay a host out under a temporary
 //! root.
 //!
+//! [`browser_standing`] asks whether the system holds a browser, which makes a sandbox
+//! of its own inside the backend's, by reading what a program is held by at a
+//! browser's own place in one.
+//!
 //! [`version_of`] is `oath doctor --run`'s: a named program's `--version`
 //! in the narrowest sandbox there is, the system's files and nothing else,
 //! told whether it ran.
@@ -137,7 +141,8 @@ impl UserNamespaces {
         (self.apparmor_restricted == Some(true)).then_some(
             "the kernel's AppArmor restriction on unprivileged user namespaces is set \
              (kernel.apparmor_restrict_unprivileged_userns = 1): give bwrap an AppArmor profile \
-             that allows `userns`, as some distributions ship one, or `sysctl -w \
+             that allows `userns`, as later Ubuntus come with and 24.04 has in the package \
+             `apparmor-profiles` (the guide's install page says how), or `sysctl -w \
              kernel.apparmor_restrict_unprivileged_userns=0`",
         )
     }
@@ -393,26 +398,111 @@ pub async fn version_under(
         toolchain: placed.as_ref().map(super::toolchain::Placed::binding),
         files: None,
     };
-    let prepared = match backend.prepare(&spec, &bindings).await {
-        Ok(prepared) => prepared,
-        Err(refusal) => return Ran::Refused(refusal.detail),
-    };
     let command = CommandLine {
         program: program.to_owned(),
         args: vec!["--version".to_owned()],
+    };
+    ran(backend, &spec, &bindings, &command).await
+}
+
+/// How this system stands towards an agent's browser, which makes a sandbox of its own inside the
+/// backend's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrowserStanding {
+    /// Nothing of AppArmor's holds one that can be told from here.
+    Free,
+    /// What bubblewrap runs is held from making a sandbox, and a browser is let by a rule of its
+    /// person's ([`crate::browser::allow`]).
+    Let,
+    /// What bubblewrap runs is held from making a sandbox, a browser with it.
+    Held,
+}
+
+/// How this system stands towards an agent's browser: asked of the kernel, by a shell at the very
+/// place a browser is run from, in a sandbox that holds nothing else, and not guessed from the
+/// system's name or its files.
+///
+/// # Errors
+///
+/// Why no sandbox ran to ask it in.
+pub async fn browser_standing() -> Result<BrowserStanding, String> {
+    let backend: std::sync::Arc<dyn super::SandboxBackend> =
+        std::sync::Arc::new(BubblewrapBackend::locate());
+    let layout = SystemLayout::discover();
+    let spec = super::derive_spec(super::WorkspaceAccess::Hidden, false, &layout);
+    let bindings = HostBindings {
+        shared: None,
+        tools: None,
+        reader: None,
+        looked_at: None,
+        workspace_root: PathBuf::from("/nonexistent"),
+        layout,
+        python_runtime: None,
+        extensions: Default::default(),
+        reserved: Default::default(),
+        egress: None,
+        masks: None,
+        landlock: None,
+        toolchain: None,
+        files: None,
+    };
+    let command = CommandLine {
+        program: super::BROWSER_SHELL.to_owned(),
+        args: [
+            "-c",
+            "read -r held < /proc/self/attr/apparmor/current; echo \"$held\"",
+        ]
+        .map(str::to_owned)
+        .to_vec(),
+    };
+    match ran(
+        &backend,
+        &super::with_browser_steps(spec),
+        &bindings,
+        &command,
+    )
+    .await
+    {
+        Ran::Ran(label) => Ok(told_by(&label)),
+        // A kernel with no AppArmor has no such file.
+        Ran::Failed(..) => Ok(BrowserStanding::Free),
+        Ran::Refused(why) => Err(why),
+    }
+}
+
+/// What a program's AppArmor `label` at a browser's place says. One whose rule only complains is
+/// not said to be held: a browser may start under it, and is tried.
+fn told_by(label: &str) -> BrowserStanding {
+    match label.trim().strip_suffix(" (enforce)") {
+        Some("bwrap") => BrowserStanding::Let,
+        Some(held) if held.split("//&").any(|one| one == "unpriv_bwrap") => BrowserStanding::Held,
+        _ => BrowserStanding::Free,
+    }
+}
+
+/// `command` run under `backend` as `spec` and `bindings` say, and the first line it printed.
+async fn ran(
+    backend: &std::sync::Arc<dyn super::SandboxBackend>,
+    spec: &oath_core::sandbox::SandboxSpec,
+    bindings: &HostBindings,
+    command: &CommandLine,
+) -> Ran {
+    let prepared = match backend.prepare(spec, bindings).await {
+        Ok(prepared) => prepared,
+        Err(refusal) => return Ran::Refused(refusal.detail),
     };
     let spawned = match backend.spawn(
         &prepared,
         oath_core::ids::SandboxId::generate(),
         "/",
-        &command,
+        command,
         false,
     ) {
         Ok(spawned) => spawned,
         Err(error) => return Ran::Refused(error.to_string()),
     };
-    let mut child =
-        SandboxedChild::new(spawned, std::sync::Arc::clone(backend)).holding_masks(masks);
+    let mut child = SandboxedChild::new(spawned, std::sync::Arc::clone(backend))
+        .holding_masks(bindings.masks.clone());
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     let finished = tokio::time::timeout(VERSION_TIMEOUT, async {
@@ -482,6 +572,25 @@ mod tests {
         let at = under(root, path);
         std::fs::create_dir_all(at.parent().unwrap()).unwrap();
         std::fs::write(at, text).unwrap();
+    }
+
+    // What Ubuntu's kernel says of a program bubblewrap runs is told from what it says of one its
+    // person let, and from every system that says neither.
+    #[test]
+    fn a_browser_is_held_by_the_label_it_would_have_and_by_nothing_else() {
+        for (label, says) in [
+            ("bwrap//&unpriv_bwrap (enforce)", BrowserStanding::Held),
+            ("unpriv_bwrap//&bwrap (enforce)\n", BrowserStanding::Held),
+            ("bwrap (enforce)", BrowserStanding::Let),
+            ("bwrap//&unpriv_bwrap (mixed)", BrowserStanding::Free),
+            ("bwrap//&unpriv_bwrap (complain)", BrowserStanding::Free),
+            ("bwrap (unconfined)", BrowserStanding::Free),
+            ("unconfined", BrowserStanding::Free),
+            ("docker-default (enforce)", BrowserStanding::Free),
+            ("", BrowserStanding::Free),
+        ] {
+            assert_eq!(told_by(label), says, "{label}");
+        }
     }
 
     // Bubblewrap, its shell and `prlimit` are looked for in the system

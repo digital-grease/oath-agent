@@ -16,8 +16,44 @@ no browser and everything else works as before. `oath doctor` says so, and start
 the one it finds to see that it works. Firefox cannot be used: it does not give a
 program what a page's elements are.
 
-You set nothing else up. [Configuration](configuration.md) has the settings,
-and `oath setup` offers them.
+You set nothing else up, but [on Ubuntu](#on-ubuntu). [Configuration](configuration.md)
+has the settings, and `oath setup` offers them.
+
+### On Ubuntu
+
+A browser keeps each page in a sandbox of its own, inside the one oath runs it
+in. Ubuntu lets bubblewrap make a sandbox and holds every program in one from
+making another, so there your agents' browser does not start until you let it.
+Only root can change that rule, so oath prints what does and runs nothing:
+
+```text
+oath browser allow
+oath browser allow | sudo sh
+```
+
+The first shows you the script, the second runs it. It is the same for every
+browser, so it is done once, whichever you have and whatever you change to. It
+adds four lines to `/etc/apparmor.d/local/bwrap-userns-restrict`, the file Ubuntu
+leaves for your own additions, and has AppArmor read them. They name four paths
+that are there only inside oath's sandboxes, where it puts the browser and what
+starts it. Everything else is held as before: each program an agent runs, and
+each one in another program's sandbox.
+
+What it gives away: a program of yours that is in no sandbox could have
+bubblewrap start it at such a path, and would then have what Ubuntu keeps from
+it, a sandbox of its own making. Where Chrome is installed a program can have
+that already, through the exception Ubuntu itself makes for Chrome.
+
+If you name a browser as `[browser] executable`, name its own program. A starter
+that came with it is taken for the browser it starts, but a script of your own is
+run as it is, and what it starts is held.
+
+`oath browser allow --remove | sudo sh` takes the lines away. Deleting them by
+hand is not enough, since AppArmor may go on with what it read before.
+
+This is the same on Ubuntu 24.04 once bubblewrap has the rule later versions
+come with ([Install](install.md#on-ubuntu)), and is needed on no system without
+one: there `oath browser allow` says that there is nothing to let.
 
 ## What an agent does with it
 

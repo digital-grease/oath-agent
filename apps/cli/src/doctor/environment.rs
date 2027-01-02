@@ -76,7 +76,11 @@ pub(super) fn look(cli: &Cli, args: &super::DoctorArgs, serving: Option<&Endpoin
         found.extend(environment::searching(&directories, &settings.search));
         found.extend(environment::settings_unread(settings));
         found.extend(environment::browser(&settings.browser));
-        if !args.quick
+        let browser_held = environment::browser_held(&settings.browser).await;
+        let is_held = browser_held.is_some();
+        found.extend(browser_held);
+        if !is_held
+            && !args.quick
             && let Ok(config) = crate::runtime_config(
                 std::path::Path::new("/"),
                 oath_runtime::ModelSource::Scripted {

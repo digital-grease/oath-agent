@@ -23,29 +23,18 @@ runs:
         bwrap --version
 
     # A browser makes a sandbox of its own inside the backend's, and its tests
-    # run one. Ubuntu's AppArmor takes the capabilities that needs from all that
-    # bwrap runs (/etc/apparmor.d/bwrap-userns-restrict), whatever the setting
-    # above. The image's Chromium is let keep them, by a profile like the one
-    # Ubuntu has for a Chromium of its own and a rule in the files it leaves for
-    # a system's additions; nothing else that bwrap runs is. The tests are told
-    # which browser they have, so that they fail rather than pass over without.
+    # run one. Ubuntu's AppArmor holds all that bwrap runs from making one,
+    # whatever the setting above. It is let as a person lets it: by the script
+    # `oath browser allow` prints, run here as it stands, so that every run tries
+    # it on the system it is for. The tests are told which browser they have, so
+    # that they fail rather than pass over without.
     - name: Let a browser make its own sandbox inside the backend's
       shell: bash
       run: |
         set -eux
-        browser="$(readlink -e /usr/bin/chromium)"
-        echo "OATH_TEST_BROWSER=$browser" >> "$GITHUB_ENV"
+        echo "OATH_TEST_BROWSER=$(readlink -e /usr/bin/chromium)" >> "$GITHUB_ENV"
         if [ -e /etc/apparmor.d/bwrap-userns-restrict ]; then
-          printf '%s\n' 'abi <abi/4.0>,' 'include <tunables/global>' \
-            "profile oath-browser $browser flags=(unconfined) {" \
-            '  userns,' '  @{exec_path} mr,' '}' \
-            | sudo tee /etc/apparmor.d/oath-browser
-          for of in bwrap-userns-restrict unpriv_bwrap; do
-            echo "priority=1 allow px $browser -> &bwrap//&oath-browser," \
-              | sudo tee -a "/etc/apparmor.d/local/$of"
-          done
-          sudo apparmor_parser -r /etc/apparmor.d/oath-browser \
-            /etc/apparmor.d/bwrap-userns-restrict
+          sudo sh crates/execution/src/browser/allow.sh
         fi
 
     # The shells a command printed for a person to run is quoted for

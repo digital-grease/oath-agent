@@ -18,7 +18,9 @@
 //! The bracketed step is a sandbox with network's alone (`GATEWAY`):
 //! [`EGRESS_SCRIPT`] starts the egress forwarder inside the sandbox and
 //! replaces itself with the command once the forwarder listens
-//! ([`BubblewrapBackend::wrapper_with`]).
+//! ([`BubblewrapBackend::wrapper_with`]). In a browser's sandbox each step
+//! before the browser is run from a place of the browser's own
+//! ([`super::BROWSER_TARGET`]).
 //!
 //! * **The trampoline**. The host launches `/bin/sh` with a fixed script,
 //!   [`TRAMPOLINE`], not bubblewrap. In its own process, before it becomes
@@ -364,7 +366,7 @@ fn host_binary_descriptors(
             .any(|m| m.source == MountSource::HostBinary && m.target == target)
     };
     let mut out = Vec::new();
-    if mounts(super::landlock::TARGET)
+    if mounts(super::landlock::target(spec))
         && let Some(step) = &bindings.landlock
         && step.host_executable().has_descriptor()
     {
@@ -829,7 +831,7 @@ impl BubblewrapBackend {
                 }
                 // The Landlock step's executable, read-only whatever the
                 // spec says, from the host's own step, checked above.
-                MountSource::HostBinary if mount.target == super::landlock::TARGET => {
+                MountSource::HostBinary if mount.target == super::landlock::target(spec) => {
                     let Some(step) = &bindings.landlock else {
                         return Err(unenforced(
                             "Landlock's restriction on named sockets, which this host has no \
@@ -1409,7 +1411,7 @@ fn check_gateway(spec: &SandboxSpec, bindings: &HostBindings) -> Result<(), Sand
         spec.mounts.iter().filter(|m| {
             !(m.source == MountSource::HostBinary
                 && [
-                    super::landlock::TARGET,
+                    super::landlock::target(spec),
                     crate::program_agent::tools_link::TARGET,
                     super::reader::TARGET,
                 ]
@@ -1727,6 +1729,7 @@ fn check_browser(spec: &SandboxSpec, bindings: &HostBindings) -> Result<(), Sand
     });
     if !filtered
         || shows
+        || !super::has_browser_steps(spec)
         || !spec.secrets.is_empty()
         || spec.given.is_some()
         || bindings.tools.is_some()
@@ -1747,7 +1750,9 @@ fn check_landlock(spec: &SandboxSpec) -> Result<(), SandboxRefusal> {
     let steps: Vec<&oath_core::sandbox::SandboxMount> = spec
         .mounts
         .iter()
-        .filter(|m| m.target == super::landlock::TARGET)
+        .filter(|m| {
+            [super::landlock::TARGET, super::landlock::BROWSERS_TARGET].contains(&m.target.as_str())
+        })
         .collect();
     let applied = spec.landlock == Some(LandlockRestriction::Applied);
     if !applied {
@@ -1760,7 +1765,8 @@ fn check_landlock(spec: &SandboxSpec) -> Result<(), SandboxRefusal> {
         ));
     }
     if !matches!(steps.as_slice(), [step] if step.source == MountSource::HostBinary
-        && step.access == MountAccess::ReadOnly)
+        && step.access == MountAccess::ReadOnly
+        && step.target == super::landlock::target(spec))
     {
         return Err(SandboxRefusal::new(
             SandboxDenialReason::BackendFailed,
@@ -1859,13 +1865,19 @@ fn unenforced(what: &str) -> SandboxRefusal {
 }
 
 impl BubblewrapBackend {
-    /// The limit-setting prefix that runs inside the sandbox, ending in `--`.
+    /// The limit-setting prefix that runs inside the sandbox, ending in `--`: from a
+    /// browser's own place in its sandbox.
     #[must_use]
     pub fn wrapper(spec: &SandboxSpec) -> Vec<OsString> {
         let limits = spec.limits;
+        let prlimit = if super::has_browser_steps(spec) {
+            super::BROWSER_PRLIMIT
+        } else {
+            PRLIMIT
+        };
         let both = |flag: &str, value: u64| OsString::from(format!("--{flag}={value}:{value}"));
         vec![
-            PRLIMIT.into(),
+            prlimit.into(),
             both("nproc", limits.max_processes),
             both("nofile", limits.max_open_files),
             both("fsize", limits.max_file_size_bytes),
@@ -1897,7 +1909,7 @@ impl BubblewrapBackend {
         if spec.landlock == Some(oath_core::sandbox::LandlockRestriction::Applied)
             && let Some(step) = &bindings.landlock
         {
-            out.extend(step.command(&allowed_sockets(spec)));
+            out.extend(step.command(super::landlock::target(spec), &allowed_sockets(spec)));
         }
         if spec.network == oath_core::sandbox::NetworkPolicy::Off {
             return out;
@@ -1908,8 +1920,13 @@ impl BubblewrapBackend {
         let start = egress
             .forwarder
             .start_command(bindings.shared.as_ref().map(|s| s.proxy()));
+        let shell = if super::has_browser_steps(spec) {
+            super::BROWSER_SHELL
+        } else {
+            TRAMPOLINE_SHELL
+        };
         out.extend([
-            TRAMPOLINE_SHELL.into(),
+            shell.into(),
             "-c".into(),
             EGRESS_SCRIPT.into(),
             EGRESS_SCRIPT_NAME.into(),

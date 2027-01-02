@@ -286,6 +286,7 @@ impl AboutOath {
         found.extend(environment::undeclared(&self.directories));
         found.extend(environment::searching(&self.directories, &held.search));
         found.extend(environment::browser(&held.browser));
+        found.extend(environment::browser_held(&held.browser).await);
         let folders: Vec<String> = (self.db.reader().ok())
             .and_then(|reader| oath_store::repository::workspace::root_paths(&reader).ok())
             .unwrap_or_default();

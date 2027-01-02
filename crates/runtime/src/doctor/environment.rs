@@ -572,9 +572,33 @@ pub fn browser(settings: &crate::browsers::BrowserSettings) -> Option<Environmen
     ))
 }
 
+/// A browser by `settings`, `[browser]`'s, that is there and that this system holds from making the
+/// sandbox of its own it does not start without, `browser_unready`: known without starting one.
+pub async fn browser_held(
+    settings: &crate::browsers::BrowserSettings,
+) -> Option<EnvironmentFinding> {
+    use crate::browsers::{Browser, BrowserStanding, allow, browser_standing};
+    let browser = (settings.max > 0)
+        .then(|| Browser::find(settings.executable.as_deref()).ok())
+        .flatten()?;
+    (browser_standing().await == Ok(BrowserStanding::Held)).then(|| {
+        EnvironmentFinding::new(
+            FindingKind::BrowserUnready,
+            "browser",
+            format!(
+                "{} is there and does not start for your agents: {}",
+                browser.label,
+                allow::HELD
+            ),
+            Some(allow::TO_LET_IT.to_owned()),
+        )
+    })
+}
+
 /// Why a browser by `config` would not start as an agent's does, `browser_unready`: one is started
 /// for real, by a host of its own whose every record is in a folder that goes with it. Nothing
-/// where it starts and keeps its own sandbox, and nothing said twice where there is none.
+/// where it starts and keeps its own sandbox, and nothing said twice where there is none. Asked
+/// where [`browser_held`] found nothing.
 pub async fn browser_starts(config: crate::RuntimeConfig) -> Option<EnvironmentFinding> {
     if config.held.now().browser.max == 0
         || oath_execution::browser::Browser::find(config.held.now().browser.executable.as_deref())
@@ -583,14 +607,26 @@ pub async fn browser_starts(config: crate::RuntimeConfig) -> Option<EnvironmentF
         return None;
     }
     let why = tried(config).await.err()?;
+    let no_sandbox = why.contains(oath_execution::browser::NO_SANDBOX_OF_ITS_OWN);
+    let is_let = no_sandbox
+        && crate::browsers::browser_standing().await == Ok(crate::browsers::BrowserStanding::Let);
     Some(EnvironmentFinding::new(
         FindingKind::BrowserUnready,
         "browser",
         format!("one is there and does not start for your agents: {why}"),
         Some(
-            "update it, or name another as `[browser] executable`: one made for a newer system \
-             than this, as a snap or a Flatpak may be, does not start with this one's libraries"
-                .to_owned(),
+            if is_let {
+                "name the browser's own program as `[browser] executable`, and not one that starts \
+                 it: this system lets what is named there make a sandbox, and nothing that it starts"
+            } else if no_sandbox {
+                "let a program in a sandbox make user namespaces of its own, which a browser keeps \
+                 each page in: the kernel's settings (`user.max_user_namespaces`) or a rule of \
+                 this system's keep it from that"
+            } else {
+                "update it, or name another as `[browser] executable`: one made for a newer system \
+                 than this, as a snap or a Flatpak may be, does not start with this one's libraries"
+            }
+            .to_owned(),
         ),
     ))
 }

@@ -8,6 +8,7 @@ mod agent_programs;
 mod approval_commands;
 mod authority_commands;
 mod backup_commands;
+mod browser_allow;
 mod changeset_commands;
 mod client;
 mod client_answers;

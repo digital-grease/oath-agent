@@ -11,6 +11,8 @@
 use std::os::unix::net::UnixListener;
 use std::process::{Command, Output, Stdio};
 
+use oath_execution::sandbox::landlock::TARGET;
+
 const BWRAP: &str = "/usr/bin/bwrap";
 
 /// A client connecting to the socket at `/run/host/host.sock`.
@@ -49,7 +51,7 @@ fn sandboxed(dir: &std::path::Path, command: &[&str]) -> Output {
         .arg("/run/host")
         .arg("--ro-bind")
         .arg(env!("CARGO_BIN_EXE_oath"))
-        .arg(oath_runtime::LandlockStep::installed("/").command(&[])[0].clone())
+        .arg(oath_runtime::LandlockStep::installed("/").command(TARGET, &[])[0].clone())
         .args(command)
         .env_clear()
         .stdin(Stdio::null())
@@ -81,7 +83,7 @@ fn the_installed_binarys_step_refuses_a_socket_made_outside_and_runs_the_command
         );
         return;
     }
-    let target = oath_runtime::LandlockStep::installed("/").command(&[]);
+    let target = oath_runtime::LandlockStep::installed("/").command(TARGET, &[]);
     let restricted = sandboxed(
         dir.path(),
         &[
@@ -213,7 +215,7 @@ fn a_host_the_command_line_starts_restricts_its_sandboxes_where_the_kernel_offer
         .unwrap()
         .unwrap()
         .spec;
-    let step = &oath_runtime::LandlockStep::installed("/").command(&[])[0];
+    let step = &oath_runtime::LandlockStep::installed("/").command(TARGET, &[])[0];
     match oath_runtime::landlock_probe() {
         oath_runtime::LandlockProbe::Offered => {
             assert_eq!(

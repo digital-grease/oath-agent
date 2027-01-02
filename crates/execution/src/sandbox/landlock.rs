@@ -72,6 +72,20 @@ pub const SUBCOMMAND: &str = "__landlock";
 /// since a test's step and forwarder are different executables.
 pub const TARGET: &str = "/opt/oath/bin/oath-landlock";
 
+/// Where it is in a browser's sandbox, beside all else that runs before the browser
+/// ([`super::BROWSER_TARGET`]).
+pub const BROWSERS_TARGET: &str = "/run/oath/browser/steps/oath-landlock";
+
+/// Where it is in a sandbox of `spec`'s.
+#[must_use]
+pub const fn target(spec: &oath_core::sandbox::SandboxSpec) -> &'static str {
+    if spec.browser.is_some() {
+        BROWSERS_TARGET
+    } else {
+        TARGET
+    }
+}
+
 /// The word after the step's own arguments: then how many paths are
 /// allowed, each path, and the command.
 pub const RESTRICT: &str = "restrict";
@@ -157,11 +171,11 @@ impl Step {
     }
 
     /// Its argument vector inside the sandbox, before the command: the
-    /// bound executable, its arguments, [`RESTRICT`], how many paths are
+    /// executable bound at `target`, its arguments, [`RESTRICT`], how many paths are
     /// allowed, and each of `allowed`.
     #[must_use]
-    pub fn command(&self, allowed: &[&str]) -> Vec<OsString> {
-        let mut out = vec![OsString::from(TARGET)];
+    pub fn command(&self, target: &str, allowed: &[&str]) -> Vec<OsString> {
+        let mut out = vec![OsString::from(target)];
         out.extend(self.arguments.iter().cloned());
         out.push(RESTRICT.into());
         out.push(allowed.len().to_string().into());
@@ -344,12 +358,12 @@ mod tests {
     fn the_steps_command_counts_what_it_allows() {
         let step = Step::installed("/usr/local/bin/oath");
         assert_eq!(
-            step.command(&["/run/oath/egress.sock"]),
+            step.command(TARGET, &["/run/oath/egress.sock"]),
             [TARGET, SUBCOMMAND, RESTRICT, "1", "/run/oath/egress.sock"].map(OsString::from)
         );
         assert_eq!(
-            step.command(&[]),
-            [TARGET, SUBCOMMAND, RESTRICT, "0"].map(OsString::from)
+            step.command(BROWSERS_TARGET, &[]),
+            [BROWSERS_TARGET, SUBCOMMAND, RESTRICT, "0"].map(OsString::from)
         );
     }
 

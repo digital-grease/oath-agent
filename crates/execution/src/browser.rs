@@ -9,7 +9,12 @@
 //! What it may reach is its gateway's to say ([`crate::egress::Told`]), and its proxy is
 //! named on its command line, since a browser asks a desktop's settings before its
 //! environment.
+//!
+//! Whatever folder it is installed in, it is run from one place in its sandbox
+//! ([`crate::sandbox::BROWSER_TARGET`]), and where the system holds it from making its own
+//! sandbox, one rule for that place lets it ([`allow`]).
 
+pub mod allow;
 pub mod files;
 
 use std::path::{Path, PathBuf};
@@ -17,7 +22,10 @@ use std::path::{Path, PathBuf};
 use oath_core::process::CommandLine;
 use oath_core::sandbox::BrowserPages;
 
-use crate::sandbox::{BROWSER_FILES_TARGET, ExtensionMount, HOME_TARGET};
+use crate::sandbox::{
+    BROWSER_BESIDE, BROWSER_FILES_TARGET, BROWSER_PROGRAM, BROWSER_SHELL, ExtensionMount,
+    HOME_TARGET,
+};
 
 /// A browser this host can run.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,8 +34,6 @@ pub struct Browser {
     pub label: String,
     /// Its program.
     pub program: PathBuf,
-    /// The folder its files are in, where that is not one every sandbox shows.
-    folder: Option<PathBuf>,
 }
 
 /// A browser as its packages install it: what it is called, and where its program is,
@@ -119,7 +125,8 @@ pub enum NoBrowser {
 }
 
 impl Browser {
-    /// The browser at `named`, or the first installed of those this host knows.
+    /// The browser at `named`, or the first installed of those this host knows. Where a package's
+    /// own starter of one is named, as `/usr/bin/google-chrome` is, it is the browser that starts.
     ///
     /// # Errors
     ///
@@ -130,14 +137,17 @@ impl Browser {
                 .ok()
                 .filter(|program| crate::program_agent::known::runnable(program))
                 .ok_or_else(|| NoBrowser::NotAProgram(named.to_owned()))?;
-            let label = places(home().as_deref())
+            let places = places(home().as_deref());
+            let bins = bins(home().as_deref());
+            let program = started_by(named, &program, &places, &bins).unwrap_or(program);
+            let label = places
                 .into_iter()
                 .find(|(_, at)| std::fs::canonicalize(at).is_ok_and(|at| at == program))
                 .map_or_else(
                     || program.display().to_string(),
                     |(label, _)| label.to_owned(),
                 );
-            return Ok(Self::at(label, program));
+            return Ok(Self { label, program });
         }
         Self::first_of(places(home().as_deref()))
     }
@@ -149,30 +159,25 @@ impl Browser {
                 let program = std::fs::canonicalize(at).ok()?;
                 // A system's own name for one it keeps elsewhere, a script that asks
                 // for a package, is none.
-                (is_a_binary(&program) && crate::program_agent::known::runnable(&program))
-                    .then(|| Self::at(label.to_owned(), program))
+                (is_a_binary(&program) && crate::program_agent::known::runnable(&program)).then(
+                    || Self {
+                        label: label.to_owned(),
+                        program,
+                    },
+                )
             })
             .ok_or(NoBrowser::NotFound)
     }
 
-    fn at(label: String, program: PathBuf) -> Self {
-        let folder = (!program.starts_with("/usr"))
-            .then(|| program.parent().map(Path::to_owned))
-            .flatten();
-        Self {
-            label,
-            program,
-            folder,
-        }
-    }
-
-    /// What shows it in a sandbox.
+    /// What shows it in its sandbox, at a browser's own place: its program, by the one name every
+    /// browser's has there, and the folder it is in, whose files [`Browser::command`] has beside it.
     #[must_use]
     pub fn mounts(&self) -> Vec<ExtensionMount> {
-        self.folder
-            .iter()
-            .map(|folder| ExtensionMount::package(folder.to_string_lossy().into_owned(), folder))
-            .collect()
+        let folder = self.program.parent().unwrap_or(Path::new("/"));
+        vec![
+            ExtensionMount::package(BROWSER_BESIDE, folder),
+            ExtensionMount::package(BROWSER_PROGRAM, &self.program),
+        ]
     }
 
     /// Whether an agent is given the files its pages offer. Vivaldi keeps them for a dialog of its
@@ -192,14 +197,16 @@ impl Browser {
     pub fn command(&self, pages: BrowserPages) -> CommandLine {
         let mut args: Vec<String> = [
             "-c",
-            // It reads and writes its pipe at 3 and 4, and says nothing else there. The
-            // proxy is the one its sandbox was given, or none that answers.
-            "exec \"$0\" --proxy-server=\"${http_proxy:-http://127.0.0.1:9}\" \"$@\" \
+            // What it looks for beside itself is put there first. It reads and writes its pipe at
+            // 3 and 4, and says nothing else there. The proxy is the one its sandbox was given,
+            // or none that answers.
+            "ln -s \"$1\"/* \"${0%/*}/\" 2>/dev/null; shift; \
+             exec \"$0\" --proxy-server=\"${http_proxy:-http://127.0.0.1:9}\" \"$@\" \
              3<&0 4>&1 </dev/null >/dev/null",
         ]
         .map(str::to_owned)
         .to_vec();
-        args.push(self.program.to_string_lossy().into_owned());
+        args.extend([BROWSER_PROGRAM, BROWSER_BESIDE].map(str::to_owned));
         args.push(format!("--user-data-dir={HOME_TARGET}/profile"));
         // Its agent's own servers are reached as they are; from the web no page reaches
         // one, and what asks for this computer is refused by the gateway.
@@ -232,7 +239,7 @@ impl Browser {
         }
         args.extend(ALWAYS.map(str::to_owned));
         CommandLine {
-            program: "/bin/sh".to_owned(),
+            program: BROWSER_SHELL.to_owned(),
             args,
         }
     }
@@ -295,6 +302,63 @@ pub fn why_not_started(said: &str) -> Option<String> {
     Some(format!("it said \"{reason}\""))
 }
 
+/// The browser that `named` starts, whose program is `starter`, where it is its package's own way
+/// to: the one of `places` beside it, where it is a script, as Chrome's, Brave's and Edge's are; or,
+/// where it is in one of `bins`, where a system or a store keeps what starts all it has, the one it
+/// is called for, in the same store first. None where it is the browser itself, or a program of its
+/// person's own.
+///
+/// What a starter adds is its person's settings of their own browser, which no agent's has; and a
+/// system that lets a browser by the name it is run by lets nothing that it starts.
+fn started_by(
+    named: &Path,
+    starter: &Path,
+    places: &[(&'static str, PathBuf)],
+    bins: &[PathBuf],
+) -> Option<PathBuf> {
+    let installed: Vec<(&PathBuf, PathBuf)> = places
+        .iter()
+        .filter_map(|(_, at)| Some((at, std::fs::canonicalize(at).ok()?)))
+        .filter(|(_, at)| is_a_binary(at) && crate::program_agent::known::runnable(at))
+        .collect();
+    if installed.iter().any(|(_, at)| at == starter) {
+        return None;
+    }
+    if !is_a_binary(starter) {
+        let beside = (installed.iter()).find(|(_, at)| at.parent() == starter.parent());
+        if let Some((_, at)) = beside {
+            return Some(at.clone());
+        }
+    }
+    let name = named.file_name()?;
+    let bin = bins.iter().find(|bin| named.parent() == Some(bin))?;
+    let shared = |at: &Path| {
+        let both = at.components().zip(bin.components());
+        both.take_while(|(one, other)| one == other).count()
+    };
+    installed
+        .iter()
+        .filter(|(at, _)| at.components().any(|part| part.as_os_str() == name))
+        // The first of those that share the most.
+        .rev()
+        .max_by_key(|(at, _)| shared(at))
+        .map(|(_, at)| at.clone())
+}
+
+/// Where a system and the stores it has keep what starts a program: nothing in them is its person's.
+fn bins(home: Option<&Path>) -> Vec<PathBuf> {
+    let mut all: Vec<PathBuf> = [
+        "/usr/bin",
+        "/bin",
+        "/snap/bin",
+        "/var/lib/flatpak/exports/bin",
+    ]
+    .map(PathBuf::from)
+    .to_vec();
+    all.extend(home.map(|home| home.join(".local/share/flatpak/exports/bin")));
+    all
+}
+
 /// Its person's home, where their own Flatpaks are.
 fn home() -> Option<PathBuf> {
     std::env::var_os("HOME")
@@ -331,19 +395,69 @@ mod tests {
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
         let found = Browser::find(Some(&program)).unwrap();
         assert_eq!(found.program, program);
-        assert_eq!(found.mounts().len(), 1);
         assert_eq!(
             found.mounts(),
-            [ExtensionMount::package(
-                dir.to_string_lossy().into_owned(),
-                &dir
-            )]
+            [
+                ExtensionMount::package(BROWSER_BESIDE, &dir),
+                ExtensionMount::package(BROWSER_PROGRAM, &program)
+            ]
         );
-        assert!(
-            Browser::at("Chromium".into(), "/usr/lib/chromium/chromium".into())
-                .mounts()
-                .is_empty()
+    }
+
+    // A package's own starter of a browser names the browser it starts, a store's the one it has;
+    // and a person's own program is what they named, whatever it is called.
+    #[test]
+    fn a_starter_of_a_browser_is_taken_for_the_browser_it_starts() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let dir = std::fs::canonicalize(dir.path()).unwrap();
+        let program = |at: &str, text: &[u8]| {
+            let at = dir.join(at);
+            std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+            std::fs::write(&at, text).unwrap();
+            std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0o755)).unwrap();
+            at
+        };
+        let (script, binary) = (b"#!/bin/sh\n", b"\x7fELF and more");
+        let chrome = program("opt/google/chrome/chrome", binary);
+        let chromium = program("usr/lib/chromium/chromium", binary);
+        let snap = program(
+            "snap/chromium/current/usr/lib/chromium-browser/chrome",
+            binary,
         );
+        let flatpak = program("flatpak/app/com.google.Chrome/files/chrome", binary);
+        let places = [&chromium, &snap, &chrome, &flatpak].map(|at| ("A browser", at.clone()));
+        let bins = ["usr/bin", "snap/bin", "flatpak/exports/bin"].map(|bin| dir.join(bin));
+        let started = |named: &Path| {
+            let starter = std::fs::canonicalize(named).unwrap();
+            started_by(named, &starter, &places, &bins)
+        };
+        // A script beside its browser, by its own path or by a link to it.
+        let beside = program("opt/google/chrome/google-chrome", script);
+        std::fs::create_dir_all(dir.join("usr/bin")).unwrap();
+        symlink(&beside, dir.join("usr/bin/google-chrome")).unwrap();
+        for named in [beside, dir.join("usr/bin/google-chrome")] {
+            assert_eq!(started(&named), Some(chrome.clone()), "{named:?}");
+        }
+        // One among all a system has, a script or a program, and each store's.
+        for text in [&script[..], &binary[..]] {
+            let named = program("usr/bin/chromium", text);
+            assert_eq!(started(&named), Some(chromium.clone()));
+        }
+        program("usr/bin/snap", binary);
+        std::fs::create_dir_all(dir.join("snap/bin")).unwrap();
+        symlink(dir.join("usr/bin/snap"), dir.join("snap/bin/chromium")).unwrap();
+        assert_eq!(started(&dir.join("snap/bin/chromium")), Some(snap.clone()));
+        let named = program("flatpak/exports/bin/com.google.Chrome", script);
+        assert_eq!(started(&named), Some(flatpak.clone()));
+        // Each itself, another program beside one, and a person's own, called as one is or not.
+        for itself in [&chrome, &chromium, &snap, &flatpak] {
+            assert_eq!(started(itself), None);
+        }
+        assert_eq!(started(&program("opt/google/chrome/thorium", binary)), None);
+        for theirs in ["home/bin/chromium", "home/start", "usr/bin/start"] {
+            assert_eq!(started(&program(theirs, script)), None, "{theirs}");
+        }
     }
 
     // One from the system's own packages is taken before a Flatpak or a snap of any, each found
@@ -380,7 +494,6 @@ mod tests {
             (found.label.as_str(), &found.program),
             ("Google Chrome", &program)
         );
-        assert_eq!(found.mounts().len(), 1);
         assert_eq!(Browser::first_of(Vec::new()), Err(NoBrowser::NotFound));
     }
 
@@ -416,11 +529,56 @@ mod tests {
         assert_eq!(why_not_started(" \n"), None);
     }
 
+    // Whatever it is called, it and the shell it is started by are where one rule of a system's finds
+    // them, and what was beside it is beside it there.
+    #[test]
+    fn every_browser_is_run_by_one_name_with_its_own_files_beside_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let of = |name: &str| dir.path().join(name);
+        for folder in ["folder", "its"] {
+            std::fs::create_dir(of(folder)).unwrap();
+        }
+        for file in ["folder/icudtl.dat", "folder/a b", "its/oath-browser"] {
+            std::fs::write(of(file), file).unwrap();
+        }
+        let browser = Browser {
+            label: "Thorium".into(),
+            program: of("folder/thorium"),
+        };
+        let command = browser.command(BrowserPages::Web);
+        assert_eq!(
+            [&command.program, &command.args[2], &command.args[3]],
+            [BROWSER_SHELL, BROWSER_PROGRAM, BROWSER_BESIDE]
+        );
+        // The same words, with the folder and a browser made up.
+        let program = of("its/oath-browser");
+        std::fs::write(&program, "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$0.told\"\n").unwrap();
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let ended = std::process::Command::new("/bin/sh")
+            .args(&command.args[..2])
+            .args([&program, &of("folder")])
+            .args(&command.args[4..])
+            .status()
+            .unwrap();
+        assert!(ended.success());
+        for (name, is) in [("icudtl.dat", "folder/icudtl.dat"), ("a b", "folder/a b")] {
+            assert_eq!(std::fs::read_to_string(of("its").join(name)).unwrap(), is);
+        }
+        let told = std::fs::read_to_string(of("its/oath-browser.told")).unwrap();
+        let told: Vec<&str> = told.lines().collect();
+        assert!(told[0].starts_with("--proxy-server="), "{told:?}");
+        assert_eq!(told[1..], command.args[4..]);
+    }
+
     // No page of the web is let past the gateway to this computer, and its own agent's
     // servers are reached as they are by its own pages alone.
     #[test]
     fn a_browser_goes_by_its_gateway_but_to_its_own_agents_servers() {
-        let browser = Browser::at("Chromium".into(), "/usr/lib/chromium/chromium".into());
+        let browser = Browser {
+            label: "Chromium".into(),
+            program: "/usr/lib/chromium/chromium".into(),
+        };
         let says = |pages| browser.command(pages).args.join(" ");
         assert!(says(BrowserPages::Own).contains("--proxy-bypass-list=localhost;"));
         for pages in [

@@ -928,33 +928,26 @@ async fn room_is_made_by_one_nobody_uses_and_waiting_for_it_can_be_stopped() {
 // A browser that did not start leaves nothing behind that keeps the next from starting.
 #[tokio::test(flavor = "multi_thread")]
 async fn one_that_did_not_start_is_started_when_it_is_asked_for_again() {
-    use std::os::unix::fs::PermissionsExt as _;
-    let Ok(real) = oath_execution::browser::Browser::find(None) else {
-        return;
-    };
-    if there_is_none() || !real.program.starts_with("/usr") {
+    if there_is_none() {
         return;
     }
+    let real = oath_execution::browser::Browser::find(None).unwrap();
     let dir = crate::scratch::tempdir().unwrap();
     let program = dir.path().join("a-browser");
-    let script = format!(
-        "#!/bin/sh\n[ -e \"${{0%/*}}/ready\" ] || exit 1\nexec {} \"$@\"\n",
-        real.program.display()
-    );
-    std::fs::write(&program, script).unwrap();
-    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::os::unix::fs::symlink("/usr/bin/false", &program).unwrap();
     let opens = || steps(json!([{ "do": "navigate", "url": "localhost:8123" }]));
     let lab = Lab::new(
         &[serve(), opens(), say("it did not"), opens(), say("it did")],
         None,
         BrowserSettings {
-            executable: Some(program),
+            executable: Some(program.clone()),
             ..BrowserSettings::default()
         },
     );
     let session = lab.session().await;
     lab.turn(session).await;
-    std::fs::write(dir.path().join("ready"), "").unwrap();
+    std::fs::remove_file(&program).unwrap();
+    std::os::unix::fs::symlink(&real.program, &program).unwrap();
     lab.turn(session).await;
     let told = lab.told(session, "browser");
     assert!(!told[0].1.contains("Notes"), "{}", told[0].1);

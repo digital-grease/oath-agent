@@ -10,7 +10,7 @@ runs in a sandbox of its own, and that sandbox is Linux's.
   it is refused, never run unconfined.
 - **Unprivileged user namespaces**, which bubblewrap uses. Some
   distributions restrict them through AppArmor; `oath doctor --environment`
-  says where it is set.
+  says where it is set. [Ubuntu](#on-ubuntu) is one.
 - **A systemd user manager** on the session bus, which gives each host a
   cgroup of its own for its sandboxes. A desktop session has one. Over SSH,
   `loginctl enable-linger $USER` keeps one running.
@@ -22,6 +22,25 @@ runs in a sandbox of its own, and that sandbox is Linux's.
   can read, under `~/.local/state/oath/`.
 
 Nothing else: no Node, no system Python and no system SQLite.
+
+### On Ubuntu
+
+From 25.04 on, Ubuntu lets bubblewrap make a sandbox, and everything your agents
+run works as it is but their browser, which needs
+[one step of yours](browser.md#on-ubuntu).
+
+Ubuntu 24.04 lets no program make one until it has a rule that says so, and
+nothing your agents ask to run is run there. The rule for bubblewrap that later
+versions have is in a package of 24.04's:
+
+```text
+sudo apt install apparmor-profiles
+sudo cp /usr/share/apparmor/extra-profiles/bwrap-userns-restrict /etc/apparmor.d/
+sudo apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict
+```
+
+It lets bubblewrap make a sandbox, and holds every program in one from making
+another. The browser needs the same step there.
 
 ## From a clone
 

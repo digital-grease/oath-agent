@@ -82,6 +82,18 @@ pub(crate) enum BrowserCommand {
     },
     /// List the sites you are signed in to for your agents.
     Sites,
+    /// Let your agents' browser start, where your system keeps it from that.
+    ///
+    /// A browser keeps each page in a sandbox of its own, inside the one oath
+    /// runs it in, and Ubuntu holds programs in a sandbox from making another:
+    /// there no agent has a browser until you let it. This changes nothing. It
+    /// prints a short script that does, the same for every browser, for you to
+    /// read and then run: `oath browser allow | sudo sh`.
+    Allow {
+        /// Print what takes it back instead.
+        #[arg(long)]
+        remove: bool,
+    },
     /// Forget your sign-in to a site. The site itself may still count it as
     /// one of your sessions until you end it there.
     #[command(visible_alias = "logout")]
@@ -246,6 +258,56 @@ impl Signing {
     }
 }
 
+/// Whether AppArmor's additions here hold what [`allow`] prints the script for.
+pub(crate) fn is_let_by_its_person() -> bool {
+    use oath_runtime::browsers::allow;
+    std::fs::read(allow::ADDED)
+        .is_ok_and(|added| String::from_utf8_lossy(&added).contains(allow::MARK))
+}
+
+/// Print what lets a browser make its own sandbox, or takes that back. Where there is nothing to
+/// let or to take back it prints nothing to run, and says why on standard error.
+fn allow(remove: bool) -> Result<(), CliError> {
+    use oath_runtime::browsers::{BrowserStanding, allow, browser_standing};
+    // What is written there is taken back whether or not a sandbox runs here.
+    let nothing = if remove && is_let_by_its_person() {
+        None
+    } else {
+        let stands = crate::block_on_multi(async {
+            browser_standing().await.map_err(|why| {
+                CliError::Usage(format!(
+                    "whether this system holds your agents' browser cannot be told, since no \
+                     sandbox runs here: {why}"
+                ))
+            })
+        })?;
+        match (remove, stands) {
+            (false, BrowserStanding::Held) | (true, BrowserStanding::Let) => None,
+            (true, _) => Some("nothing to take back: no browser is let by what this prints"),
+            (false, BrowserStanding::Let) => {
+                Some("nothing to let: your agents' browser is let already")
+            }
+            (false, BrowserStanding::Free) => Some(
+                "nothing to let: this system does not hold your agents' browser. `oath doctor \
+                 --environment` tries it, and says what is wrong where it does not start",
+            ),
+        }
+    };
+    if let Some(nothing) = nothing {
+        eprintln!("{nothing}");
+        return Ok(());
+    }
+    print!("{}", allow::script(remove));
+    if std::io::stdout().is_terminal() {
+        let remove = if remove { " --remove" } else { "" };
+        eprintln!(
+            "\nNothing is changed yet. To run it: `oath browser allow{remove} | sudo sh`; or keep \
+             it first: `oath browser allow{remove} > allow.sh`, then `sudo sh allow.sh`."
+        );
+    }
+    Ok(())
+}
+
 fn of_the_sites(command: &BrowserCommand) -> Result<(), CliError> {
     let sites = Sites::installed().ok_or_else(|| {
         CliError::Usage("no state directory: neither XDG_STATE_HOME nor HOME is set".to_owned())
@@ -259,6 +321,7 @@ fn of_the_sites(command: &BrowserCommand) -> Result<(), CliError> {
             by_page,
         } => sign_in(&sites, site, with, *yes, *store, *by_page),
         BrowserCommand::Sites => list(&sites),
+        BrowserCommand::Allow { remove } => allow(*remove),
         BrowserCommand::SignOut { site } => {
             let (named, _) = site_named(site).map_err(CliError::Usage)?;
             sites

@@ -1,5 +1,5 @@
-//! Setup's word about the browser agents have: that there is one, or how to have one, and the sites
-//! its person would have it signed in to.
+//! Setup's word about the browser agents have: that there is one, or how to have one or to let the
+//! one there is start, and the sites its person would have it signed in to.
 
 use super::Asker;
 use crate::CliError;
@@ -22,6 +22,17 @@ pub(super) fn offer_after_setup(asker: &Asker) -> Result<(), CliError> {
             return Ok(());
         }
     };
+    let held = crate::block_on_multi(async {
+        Ok(oath_runtime::doctor::environment::browser_held(settings).await)
+    })?;
+    if let Some(held) = held {
+        println!();
+        println!("Your agents have no browser yet. {}.", held.detail);
+        if let Some(fix) = held.fix {
+            println!("{fix}.");
+        }
+        return Ok(());
+    }
     let signed_in = oath_runtime::browsers::Sites::installed()
         .and_then(|sites| sites.list().ok())
         .is_some_and(|sites| !sites.is_empty());

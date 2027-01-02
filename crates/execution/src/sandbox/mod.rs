@@ -275,11 +275,58 @@ const FONTS: &str = "/etc/fonts";
 /// Where a browser and its host pass files, inside its sandbox.
 pub const BROWSER_FILES_TARGET: &str = "/run/oath/files";
 
+/// Where a browser is in its sandbox, with all that runs between the backend and it, each a
+/// second sight of the system's own or the host's: a place of oath's that only a browser's
+/// sandbox has.
+///
+/// A system may let bubblewrap make a sandbox and hold what bubblewrap runs from making one, as
+/// Ubuntu does, and a browser keeps each page in one of its own. Such a system tells programs by
+/// their path, and holds for good what it once holds: so nothing held may come before the
+/// browser, and one rule of its person's, for this one path, lets whichever browser they have
+/// ([`crate::browser::allow`]).
+pub const BROWSER_TARGET: &str = "/run/oath/browser";
+
+/// A browser's program, in its sandbox, whatever it is called where it is installed.
+pub const BROWSER_PROGRAM: &str = "/run/oath/browser/its/oath-browser";
+
+/// The folder it is installed in, whose files are put beside it there.
+pub const BROWSER_BESIDE: &str = "/run/oath/browser/beside";
+
+/// The limit-setting program of a browser's sandbox.
+pub const BROWSER_PRLIMIT: &str = "/run/oath/browser/steps/prlimit";
+
+/// The shell of a browser's sandbox, in which its forwarder and it are started.
+pub const BROWSER_SHELL: &str = "/run/oath/browser/steps/sh";
+
+/// `spec` with what runs before a browser at a browser's place, and so the wrapper of its
+/// command run from there ([`BubblewrapBackend::wrapper_with`]).
+fn with_browser_steps(mut spec: SandboxSpec) -> SandboxSpec {
+    for (target, program) in [
+        (BROWSER_PRLIMIT, bubblewrap::PRLIMIT),
+        (BROWSER_SHELL, bubblewrap::TRAMPOLINE_SHELL),
+    ] {
+        spec.mounts.push(SandboxMount {
+            target: target.to_owned(),
+            source: MountSource::HostSystem,
+            host_path: Some(program.to_owned()),
+            access: MountAccess::ReadOnly,
+        });
+    }
+    spec
+}
+
+/// Whether what runs before a command of `spec`'s is at a browser's place.
+fn has_browser_steps(spec: &SandboxSpec) -> bool {
+    spec.mounts.iter().any(|m| m.target == BROWSER_PRLIMIT)
+        && spec.mounts.iter().any(|m| m.target == BROWSER_SHELL)
+}
+
 /// `spec` for a browser the host runs, for `pages`: the filter that leaves it its
-/// own confinement of each page, limits it can work in, the system's fonts, and the
-/// folder it and its host pass files by.
+/// own confinement of each page, limits it can work in, the system's fonts, the
+/// folder it and its host pass files by, and what runs before it at its own place.
 #[must_use]
-pub fn with_browser(mut spec: SandboxSpec, pages: BrowserPages) -> SandboxSpec {
+pub fn with_browser(spec: SandboxSpec, pages: BrowserPages) -> SandboxSpec {
+    let mut spec = with_browser_steps(spec);
     spec.mounts.push(SandboxMount {
         target: BROWSER_FILES_TARGET.to_owned(),
         source: MountSource::BrowserFiles,
@@ -1073,14 +1120,14 @@ pub fn with_gateway(
 /// `spec` with what the host's Landlock restriction is for it: its `landlock?`,
 /// `APPLIED`, `UNAVAILABLE` or nothing ([`landlock::Landlock::restriction`]),
 /// and, where it is applied, the step's executable laid last, read-only at
-/// [`landlock::TARGET`], a `HOST_BINARY` mount, symbolic as the forwarder's is.
+/// its place ([`landlock::target`]), a `HOST_BINARY` mount, symbolic as the forwarder's is.
 /// The digest covers both.
 #[must_use]
 pub fn with_landlock(mut spec: SandboxSpec, landlock: &landlock::Landlock) -> SandboxSpec {
     spec.landlock = landlock.restriction();
     if landlock.step().is_some() {
         spec.mounts.push(SandboxMount {
-            target: landlock::TARGET.to_owned(),
+            target: landlock::target(&spec).to_owned(),
             source: MountSource::HostBinary,
             host_path: None,
             access: MountAccess::ReadOnly,

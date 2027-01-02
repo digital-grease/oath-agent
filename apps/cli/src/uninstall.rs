@@ -110,6 +110,8 @@ pub(crate) struct Places {
     pub(crate) service: Option<PathBuf>,
     /// The client socket.
     pub(crate) socket: Option<PathBuf>,
+    /// Where the person let their agents' browser make its own sandbox, if they did.
+    pub(crate) browser_let: Option<PathBuf>,
     /// The person's home, which nothing removed may be or hold.
     pub(crate) home: Option<PathBuf>,
     /// This program.
@@ -130,6 +132,8 @@ impl Places {
             service: crate::daemon::config_home()
                 .map(|home| oath_daemon::service::unit_path(&home)),
             socket: directories.socket,
+            browser_let: crate::browser::is_let_by_its_person()
+                .then(|| oath_runtime::browsers::allow::ADDED.into()),
             home: std::env::var_os("HOME")
                 .filter(|h| !h.is_empty())
                 .map(PathBuf::from),
@@ -260,6 +264,14 @@ pub(crate) fn plan(
             what: format!("system   {}", system.display()),
             why: "the system's configuration, never removed by this command; remove it as root \
                   if you mean to"
+                .to_owned(),
+        });
+    }
+    if let Some(at) = &places.browser_let {
+        plan.kept.push(Kept {
+            what: format!("browser   {}", at.display()),
+            why: "the lines you added as root so that your agents' browser starts; `oath browser \
+                  allow --remove | sudo sh` takes them away, while the program is here to print it"
                 .to_owned(),
         });
     }
@@ -610,6 +622,7 @@ mod tests {
             system: Some(PathBuf::from("/etc/oath")),
             service: Some(top.join("config/systemd/user/oath.service")),
             socket: Some(top.join("run/oath/oath.sock")),
+            browser_let: None,
             home: Some(top.join("home")),
             program: Some(top.join("local/bin/oath")),
         }
@@ -720,6 +733,25 @@ mod tests {
             })
             .collect();
         assert_eq!(removed, ["runtime", "cache"]);
+    }
+
+    // What a person added to the system's rules as root, so that their agents' browser starts, is
+    // not this command's to take away: it is named, with what takes it away while the program that
+    // prints that is still here.
+    #[test]
+    fn a_browser_let_as_root_is_named_with_what_takes_that_back() {
+        let top = tempfile::tempdir().unwrap();
+        let mut places = places(top.path());
+        let names = |places: &Places| {
+            let plan = plan(places, args(), false, &Memory::default()).unwrap();
+            lines(&plan).join("\n")
+        };
+        assert!(!names(&places).contains("browser allow"));
+        places.browser_let = Some("/etc/apparmor.d/local/rule".into());
+        let said = names(&places);
+        let (rule, program) = (said.find("/local/rule: the lines"), said.find("program: "));
+        assert!(rule.is_some() && rule < program, "{said}");
+        assert!(said.contains("`oath browser allow --remove | sudo sh`"));
     }
 
     // A runtime directory that is the data directory, as with no
