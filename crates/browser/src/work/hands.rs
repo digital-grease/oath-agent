@@ -681,6 +681,9 @@ impl Browser {
             ByHand::Go(address) => {
                 let address = crate::address::read(address).map_err(Stopped::Said)?;
                 let (session, _) = self.here()?;
+                if let Some(hands) = &mut self.state.known().hands {
+                    hands.goes_to = Some(address.text.clone());
+                }
                 self.wire.tell(
                     Some(&session),
                     "Page.navigate",

@@ -189,6 +189,15 @@ once. It works with an oath on another machine too.
   send what it finds anywhere.
 - A machine of your network is asked for things by its own pages alone, not by a page
   of the web in another tab.
+- A page of the web that your agent's own page leads to, a payment's for one, asks
+  nothing of what your agent serves. While one is open beside it, and for ten seconds
+  after, only what the browser shows to be asked by the agent's own page is let. A
+  page of its own that hides its address (`Referrer-Policy: no-referrer`) may then
+  have a few things refused: the first a worker asks for, and what a window asks for
+  that it opened empty. Your agent is told of each.
+- No page pays by the browser's own payment window, as some do for Google Pay: the
+  browser would ask an address of the page's choosing by itself, where nothing of
+  oath's hears it. Such pages offer their form.
 - What a page says is given to the agent as that page's words, not as
   instructions.
 - The browser runs in the [sandbox](sandbox.md), with the browser's own

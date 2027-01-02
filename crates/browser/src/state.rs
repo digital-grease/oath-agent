@@ -6,7 +6,7 @@
 //! there. Everything a page can make more of is kept to a bound, the oldest let go of first.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -126,6 +126,8 @@ pub struct Request {
     pub(crate) id: (String, String),
     /// Its name for the document that asks.
     of: String,
+    /// The address of the page that made the worker whose script it is.
+    made_by: Option<String>,
     /// `GET`, `POST`.
     pub method: String,
     /// The address, whole.
@@ -421,6 +423,8 @@ pub(crate) struct Hands {
     pub known_by: BTreeSet<String>,
     /// Whether they gave a page a file.
     pub gave_a_file: bool,
+    /// The address they last went to themselves.
+    pub goes_to: Option<String>,
 }
 
 /// What a page of the host's own is for, which is about to come up.
@@ -553,6 +557,52 @@ impl SentTo {
     }
 }
 
+/// Whose each page is, where the agent's own pages are. Only so many are remembered: one that is
+/// not is nobody's.
+#[derive(Debug, Default)]
+struct Pages {
+    last: HashMap<String, Option<String>>,
+    before: HashMap<String, Option<String>>,
+}
+
+impl Pages {
+    /// The most of either. **Provisional**: many times what a browser has open at once.
+    const MOST: usize = 1_000;
+
+    fn is(&mut self, page: &str, host: Option<String>) {
+        if self.last.len() >= Self::MOST {
+            self.before = std::mem::take(&mut self.last);
+        }
+        self.last.insert(page.to_owned(), host);
+    }
+
+    fn of(&self, page: &str) -> Option<&Option<String>> {
+        self.last.get(page).or_else(|| self.before.get(page))
+    }
+}
+
+/// What is asked for and is not decided yet, since the browser has yet to say by which page.
+#[derive(Debug, Clone)]
+pub(crate) struct Asking {
+    /// The session it was told of in.
+    pub session: Option<String>,
+    /// What the browser said of it.
+    pub said: Value,
+    /// Since when that is waited for.
+    pub since: Instant,
+}
+
+impl Asking {
+    /// Whether the browser has had time enough to say.
+    pub(crate) fn is_late(&self) -> bool {
+        self.since.elapsed() > SAYS_BY_WHICH
+    }
+}
+
+/// How long the browser has to say which page asks this computer for something. **Provisional**: it
+/// says so within milliseconds, and what it has not said by then it says never.
+const SAYS_BY_WHICH: Duration = Duration::from_secs(3);
+
 /// A page about to go somewhere nobody was asked about, held until somebody is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Leaving {
@@ -609,6 +659,18 @@ pub(crate) struct Known {
     here_too: HashSet<String>,
     /// What each frame is in, and what each tab was opened by, by their names among frames.
     inside: HashMap<String, String>,
+    /// The pages of the web on their way, by the browser's name for each: the frame it is for and its
+    /// host.
+    coming: HashMap<String, (String, String)>,
+    /// Whose each page is that is or was there, by the browser's name for it: the host of one of the
+    /// web, and none for one of the agent's own.
+    pages: Pages,
+    /// The worker each session is of: one is told of in several, and is gone with the last.
+    workers: HashMap<String, String>,
+    /// The workers that asked for something in no tab's name, by the browser's name for that.
+    asked_by: Pages,
+    /// When a page of the web was last left.
+    web_left: Option<Instant>,
     /// Whom each request was let go to, where the agent's own pages are, by which one that is sent on
     /// is known for theirs.
     sent_to: SentTo,
@@ -664,8 +726,10 @@ pub(crate) struct Known {
     /// newest last: what one sent just before may be heard of after.
     pub gone: VecDeque<String>,
     /// What is asked for by the page that is there or by the one before it, the browser not having
-    /// said yet by which: the session it was told of in, and what it said.
-    pub by_which: Vec<(Option<String>, Value)>,
+    /// said yet by which.
+    pub by_which: Vec<Asking>,
+    /// Whether somebody looks again at these once the browser has had its time to say.
+    looked_at_again: bool,
     /// The tab whose page is gone for good once what it would send was said of: that is asked once,
     /// whatever it goes on sending.
     pub closing: Option<String>,
@@ -791,6 +855,197 @@ impl Known {
             frame = self.inside.get(frame)?;
         }
         None
+    }
+
+    /// `frame` is of a page of `host` of the web from here on, or of none of the web.
+    fn is_of(&mut self, frame: &str, host: Option<String>) {
+        let was = match host {
+            Some(host) => self.frames.insert(frame.to_owned(), host).is_none(),
+            None => self.frames.remove(frame).is_some(),
+        };
+        if was && !self.frames.contains_key(frame) {
+            self.web_left = Some(Instant::now());
+        }
+    }
+
+    /// The page in `frame` is there no more. What it made that has no address of its own, as a window
+    /// it opened and wrote in, stays of it.
+    fn hands_down(&mut self, frame: &str) {
+        if !self.is_its_own() {
+            return;
+        }
+        let host = self.frames.get(frame).cloned();
+        if host.is_none() && !self.here_too.contains(frame) {
+            return;
+        }
+        let has_its_own = |known: &Self, one: &str| {
+            known.frames.contains_key(one) || known.here_too.contains(one)
+        };
+        let made: Vec<String> = (self.inside.keys())
+            .filter(|one| {
+                let mut one = one.as_str();
+                (0..64).any(|_| {
+                    if has_its_own(self, one) {
+                        return false;
+                    }
+                    let Some(of) = self.inside.get(one) else {
+                        return false;
+                    };
+                    one = of;
+                    of == frame
+                })
+            })
+            .cloned()
+            .collect();
+        for one in made {
+            if host.is_none() {
+                self.here_too.insert(one);
+            } else {
+                self.is_of(&one, host.clone());
+            }
+        }
+    }
+
+    /// The frames in `frame`, and those in these, that are of its page and go with it: no window one
+    /// opened is.
+    fn forgets_what_is_in(&mut self, frame: &str) {
+        if !self.is_its_own() {
+            return;
+        }
+        let of: HashSet<String> = (self.inside.iter())
+            .filter(|(one, of)| {
+                *of == frame
+                    && !self.tabs.iter().any(|tab| tab.target == **one)
+                    && !self.workers.values().any(|worker| worker == *one)
+            })
+            .map(|(one, _)| one.clone())
+            .collect();
+        for one in of {
+            self.forgets_what_is_in(&one);
+            self.forgets(&one);
+        }
+    }
+
+    /// `frame` is there no more.
+    fn forgets(&mut self, frame: &str) {
+        self.is_of(frame, None);
+        self.here_too.remove(frame);
+        self.inside.remove(frame);
+        self.framed.remove(frame);
+        let coming = self.coming.len();
+        self.coming.retain(|_, (of, _)| of != frame);
+        if self.coming.len() < coming {
+            self.web_left = Some(Instant::now());
+        }
+    }
+
+    /// Whether a page of the web is about in the agent's own browser: there, on its way, or there a
+    /// moment ago. What it asks for as it comes or goes may be heard of before or after the page is.
+    fn is_the_web_about(&self) -> bool {
+        !(self.frames.is_empty() && self.coming.is_empty())
+            || self.web_left.is_some_and(|left| left.elapsed() <= LATE)
+    }
+
+    /// Whether it is to be shown that what the browser `said` is asked for by one of the agent's own
+    /// pages: while one of the web is about, and wherever one says that it is.
+    fn is_to_be_shown(&self, said: &Value) -> bool {
+        self.is_its_own() && (self.is_the_web_about() || names(said).any(|host| !is_here(&host)))
+    }
+
+    /// The document the browser calls `page` was asked for, for `frame`, at `host` where that is not
+    /// this computer: one sent on is asked for again by the same name.
+    fn is_coming(&mut self, page: &str, frame: &str, host: Option<&str>) {
+        let was = match host {
+            Some(host) => {
+                let coming = (frame.to_owned(), host.to_owned());
+                self.coming.insert(page.to_owned(), coming);
+                return;
+            }
+            None => self.coming.remove(page),
+        };
+        if was.is_some() {
+            self.web_left = Some(Instant::now());
+        }
+    }
+
+    /// The host of the web whose page is on its way into `frame` or into what that is in.
+    fn comes_into(&self, frame: &str) -> Option<&String> {
+        let mut frame = frame;
+        for _ in 0..64 {
+            let mut coming = self.coming.values();
+            if let Some((_, host)) = coming.find(|(into, _)| into == frame) {
+                return Some(host);
+            }
+            frame = self.inside.get(frame)?;
+        }
+        None
+    }
+
+    /// By whose page what the browser `said` is asked for, where one of the web is about: the agent's
+    /// own only where that is shown, by the request itself or by what the browser says of it. Where a
+    /// frame is by now shows nothing, since the two are told of by ways of their own.
+    fn by_whom(&self, said: &Value) -> By {
+        let frame = said["frameId"].as_str().unwrap_or_default();
+        if let Some(host) = names(said).find(|host| !is_here(host)) {
+            return By::Web(host);
+        }
+        if names(said).next().is_some() {
+            return By::Own;
+        }
+        let nobodys = || NOBODY.to_owned();
+        if said["resourceType"] == "Document" {
+            // The browser goes there itself, and says of none that had it go but of the address a step
+            // or a person gives.
+            let address = said["request"]["url"].as_str().unwrap_or_default();
+            let by_hand = (self.hands.as_ref()).and_then(|hands| hands.goes_to.as_deref());
+            let by_step =
+                self.came_of.is_some() && self.came_of.as_deref() == said["networkId"].as_str();
+            if by_step || by_hand.and_then(|to| to.split('#').next()) == Some(address) {
+                return By::Own;
+            }
+            if !(self.framed.contains_key(frame) || self.inside.contains_key(frame)) {
+                return By::Unsaid;
+            }
+            // A window a page opened and a frame in it lead it elsewhere as it does itself, and to a
+            // machine of its person's network neither may.
+            if outside(address).is_some_and(|host| is_near(&host)) {
+                return By::Web(nobodys());
+            }
+            let of_the_web = self.behind(frame).or_else(|| self.comes_into(frame));
+            return match of_the_web.or_else(|| self.behind(self.inside.get(frame)?)) {
+                Some(host) => By::Web(host.clone()),
+                None => By::Own,
+            };
+        }
+        // What has no name among what pages ask for is never said to be any page's.
+        let Some(name) = said["networkId"].as_str() else {
+            return By::Web(self.behind(frame).cloned().unwrap_or_else(nobodys));
+        };
+        let asked = (self.tabs.iter())
+            .flat_map(|tab| tab.asked.iter().rev())
+            .find(|request| request.id.0 == name);
+        let Some(asked) = asked else {
+            let worker = self.asked_by.of(name).and_then(Option::as_deref);
+            return worker.map_or(By::Unsaid, |worker| match self.behind(worker) {
+                Some(host) => By::Web(host.clone()),
+                None => By::Own,
+            });
+        };
+        let whose = if asked.of.is_empty() {
+            // A worker's, which is told of in a session of its own, or its script, which is asked for
+            // in that of the page that makes it.
+            let worker = self.sessions.get(&asked.id.1).filter(|of| of.works);
+            let made_by = asked.made_by.as_deref().and_then(host_of);
+            (worker.map(|of| self.behind(&of.frame).cloned()))
+                .or_else(|| made_by.map(|host| Some(host).filter(|host| !is_here(host))))
+        } else {
+            self.pages.of(&asked.of).cloned()
+        };
+        match whose {
+            Some(None) => By::Own,
+            Some(Some(host)) => By::Web(host),
+            None => By::Web(nobodys()),
+        }
     }
 
     /// What `session` is of among frames: a page, a frame of another process or a worker.
@@ -1312,6 +1567,30 @@ impl State {
         self.changed.subscribe()
     }
 
+    /// Look again at what waits for the browser to say by which page it is asked for, once it has had
+    /// its time to: nothing else may happen by then that would have it decided.
+    pub(crate) fn looks_again(state: &Arc<Self>, wire: &Wire) {
+        let mut known = state.known();
+        if known.looked_at_again || !known.is_its_own() || known.by_which.is_empty() {
+            return;
+        }
+        known.looked_at_again = true;
+        drop(known);
+        let (state, wire) = (Arc::downgrade(state), wire.weak());
+        tokio::spawn(async move {
+            tokio::time::sleep(SAYS_BY_WHICH + Duration::from_millis(50)).await;
+            let (Some(state), Some(wire)) = (state.upgrade(), wire.wire()) else {
+                return;
+            };
+            let mut known = state.known();
+            known.looked_at_again = false;
+            known.decides(&wire, false);
+            drop(known);
+            state.changed.send_replace(());
+            Self::looks_again(&state, &wire);
+        });
+    }
+
     /// Take in what the browser says happened, and answer what has to be answered at once.
     pub fn hear(&self, wire: &Wire, event: &Event) {
         let session = event.session.as_deref();
@@ -1537,10 +1816,9 @@ impl State {
                 // One that goes to another process is there still.
                 if event.method == "Page.frameDetached" && said["reason"] != "swap" {
                     known.frame_goes(session, frame);
-                    known.frames.remove(frame);
-                    known.here_too.remove(frame);
-                    known.inside.remove(frame);
-                    known.framed.remove(frame);
+                    known.hands_down(frame);
+                    known.forgets_what_is_in(frame);
+                    known.forgets(frame);
                 }
             }
             "Page.javascriptDialogOpening" => {
@@ -1628,7 +1906,12 @@ impl State {
                     held.network.is_some() && held.network.as_deref() == said["requestId"].as_str()
                 });
                 let gone = |of: &Value| *of == said["requestId"];
-                known.by_which.retain(|(_, asks)| !gone(&asks["networkId"]));
+                known.by_which.retain(|asks| !gone(&asks.said["networkId"]));
+                if let Some(page) = said["requestId"].as_str()
+                    && known.coming.remove(page).is_some()
+                {
+                    known.web_left = Some(Instant::now());
+                }
                 let stays: Vec<(String, u64)> = (known.later.iter())
                     .filter(|later| gone(&later.said["networkId"]))
                     .map(|later| later.page.clone())
@@ -1701,11 +1984,18 @@ fn is_top(known: &Known, session: Option<&str>, frame: &Value) -> bool {
 /// there, and stopped where it goes by itself, so that no page can have its person asked
 /// anything.
 fn paused(known: &mut Known, wire: &Wire, session: Option<&str>, said: &Value) {
-    paused_by(known, wire, session, said, false);
+    paused_by(known, wire, session, said, (None, false));
 }
 
-/// The same, whichever page asks for it to be decided `now`, though the browser has yet to say.
-fn paused_by(known: &mut Known, wire: &Wire, session: Option<&str>, said: &Value, now: bool) {
+/// The same of what was waited with `since` then, to be decided `now` whichever page asks for it,
+/// though the browser has yet to say.
+fn paused_by(
+    known: &mut Known,
+    wire: &Wire,
+    session: Option<&str>,
+    said: &Value,
+    (since, now): (Option<Instant>, bool),
+) {
     let Some(request) = said["requestId"].as_str() else {
         return;
     };
@@ -1742,8 +2032,12 @@ fn paused_by(known: &mut Known, wire: &Wire, session: Option<&str>, said: &Value
     {
         return;
     }
+    let is_shown = || match known.is_its_own() && (since.is_some() || known.is_to_be_shown(said)) {
+        true => known.by_whom(said) == By::Own,
+        false => known.behind(frame).is_none(),
+    };
     if let (Some(path), Some(project)) = (crate::address::file_of(address), &known.project)
-        && known.behind(frame).is_none()
+        && is_shown()
     {
         give(project, wire, said, path);
         if is_the_page {
@@ -1752,7 +2046,19 @@ fn paused_by(known: &mut Known, wire: &Wire, session: Option<&str>, said: &Value
         return;
     }
     if known.is_its_own() {
-        of_its_own(known, wire, of, said, request);
+        let waits = |since: Option<Instant>| Asking {
+            session: session.map(str::to_owned),
+            said: said.clone(),
+            since: since.unwrap_or_else(Instant::now),
+        };
+        if !of_its_own(known, wire, of, said, since.is_some()) {
+            let waits = waits(since);
+            if waits.is_late() || known.by_which.len() >= KEPT {
+                not_let_here(known, wire, NOBODY, said);
+            } else {
+                known.by_which.push(waits);
+            }
+        }
         return;
     }
     if said["resourceType"] == "Document"
@@ -1779,9 +2085,11 @@ fn paused_by(known: &mut Known, wire: &Wire, session: Option<&str>, said: &Value
     let changes = goes && known.terms.is_some() && !matches!(method, "GET" | "HEAD" | "OPTIONS");
     let from = match known.sender(of, said) {
         None if changes && !now => {
-            known
-                .by_which
-                .push((session.map(str::to_owned), said.clone()));
+            known.by_which.push(Asking {
+                session: session.map(str::to_owned),
+                said: said.clone(),
+                since: since.unwrap_or_else(Instant::now),
+            });
             return;
         }
         None => Sender {
@@ -1875,6 +2183,17 @@ fn paused_by(known: &mut Known, wire: &Wire, session: Option<&str>, said: &Value
     }
 }
 
+/// By whose page something is asked for.
+#[derive(Debug, PartialEq, Eq)]
+enum By {
+    /// The agent's own.
+    Own,
+    /// One of the web, its host.
+    Web(String),
+    /// The browser has yet to say.
+    Unsaid,
+}
+
 /// What asks for something.
 struct Sender<'a> {
     session: Option<&'a str>,
@@ -1934,8 +2253,9 @@ impl Known {
     /// Decide what waited for the browser to say by which page it is asked for, of what it said by
     /// now; and all of it where a step `begins`, as though each were of the page before.
     pub(crate) fn decides(&mut self, wire: &Wire, begins: bool) {
-        for (session, said) in std::mem::take(&mut self.by_which) {
-            paused_by(self, wire, session.as_deref(), &said, begins);
+        for asks in std::mem::take(&mut self.by_which) {
+            let session = asks.session.as_deref();
+            paused_by(self, wire, session, &asks.said, (Some(asks.since), begins));
         }
     }
 
@@ -1997,9 +2317,48 @@ fn outside(address: &str) -> Option<String> {
     host_of(address).filter(|host| !is_here(host))
 }
 
-/// What a page of the agent's own asks for: answered here where that was prepared, let go to this
-/// computer and to where somebody let it, and held anywhere else until somebody says.
-fn of_its_own(known: &mut Known, wire: &Wire, session: Option<&str>, said: &Value, request: &str) {
+/// The hosts what the browser `said` is asked for says it is asked from. No page can have another's
+/// address stand there, though it may have none stand.
+fn names(said: &Value) -> impl Iterator<Item = String> {
+    (said["request"]["headers"].as_object().into_iter().flatten())
+        .filter(|(name, _)| {
+            name.eq_ignore_ascii_case("Referer") || name.eq_ignore_ascii_case("Origin")
+        })
+        .filter_map(|(_, address)| host_of(address.as_str()?))
+}
+
+/// Have what the browser `said` a page of `from` asks this computer for not be asked.
+fn not_let_here(known: &mut Known, wire: &Wire, from: &str, said: &Value) {
+    if let Some(request) = said["requestId"].as_str() {
+        stop(wire, request);
+    }
+    let address = said["request"]["url"].as_str().unwrap_or_default();
+    let address = cut(&known.told_as(&tidy(address)), 200);
+    known.news(if from == NOBODY {
+        format!(
+            "{address} was asked for and not let: a page of the web is about, which is let ask this \
+             computer for nothing, and the browser does not say that one of your own pages asked"
+        )
+    } else {
+        format!(
+            "a page of {from} asked for {address}, and no page of the web is let ask this computer \
+             for anything"
+        )
+    });
+}
+
+/// What a page of the agent's own browser asks for: answered here where that was prepared, let go to
+/// this computer and to where somebody let it, and held anywhere else until somebody says. Whether it
+/// was decided: not where the browser has yet to say by whose page it is asked, which is asked
+/// `again` once it may have.
+fn of_its_own(
+    known: &mut Known,
+    wire: &Wire,
+    session: Option<&str>,
+    said: &Value,
+    again: bool,
+) -> bool {
+    let request = said["requestId"].as_str().unwrap_or_default();
     let is_the_page =
         said["resourceType"] == "Document" && is_top(known, session, &said["frameId"]);
     let address = said["request"]["url"].as_str().unwrap_or_default();
@@ -2013,13 +2372,26 @@ fn of_its_own(known: &mut Known, wire: &Wire, session: Option<&str>, said: &Valu
         if is_the_page {
             known.is_going(session, Out::by(said));
         }
-        return;
+        return true;
     }
+    let frame = said["frameId"].as_str().unwrap_or_default();
+    let host = outside(address);
     // One sent on by whom it went to is of theirs, whoever asked first.
-    let sent_on_by = known.sent_to.sent_on_by(said);
-    let Some(host) = outside(address) else {
-        let frame = said["frameId"].as_str().unwrap_or_default();
-        let from = known.behind(frame).cloned().or(sent_on_by);
+    let mut from = known.sent_to.sent_on_by(said);
+    if host.as_deref().is_none_or(is_near) && (again || known.is_to_be_shown(said)) {
+        match known.by_whom(said) {
+            By::Own => {}
+            By::Web(host) => from = Some(host),
+            By::Unsaid => return false,
+        }
+    }
+    if let (true, Some(page)) = (
+        said["resourceType"] == "Document",
+        said["networkId"].as_str().or(said["requestId"].as_str()),
+    ) {
+        known.is_coming(page, frame, host.as_deref());
+    }
+    let Some(host) = host else {
         // A page of the web that was let in reaches nothing here but by leading back: whole, or in
         // the frame a page of the agent's own has it in, as a sign-in comes back.
         let leads_back = said["resourceType"] == "Document"
@@ -2030,13 +2402,8 @@ fn of_its_own(known: &mut Known, wire: &Wire, session: Option<&str>, said: &Valu
         if let Some(from) = from
             && !leads_back
         {
-            stop(wire, request);
-            let address = cut(&known.told_as(&tidy(address)), 200);
-            known.news(format!(
-                "a page of {from} asked for {address}, and no page of the web is let ask this \
-                 computer for anything"
-            ));
-            return;
+            not_let_here(known, wire, &from, said);
+            return true;
         }
         known.sent_to.goes(request, None);
         let mut goes = json!({ "requestId": request });
@@ -2053,13 +2420,12 @@ fn of_its_own(known: &mut Known, wire: &Wire, session: Option<&str>, said: &Valu
         if is_the_page {
             known.is_going(session, Out::by(said));
         }
-        return;
+        return true;
     };
     // A machine of its person's own network is for the agent's own pages to be let ask, and for no
     // page of the web beside them.
-    let frame = said["frameId"].as_str().unwrap_or_default();
     if is_near(&host)
-        && let Some(from) = known.behind(frame).cloned().or(sent_on_by)
+        && let Some(from) = from
         && name_of(&from) != name_of(&host)
     {
         stop(wire, request);
@@ -2069,7 +2435,7 @@ fn of_its_own(known: &mut Known, wire: &Wire, session: Option<&str>, said: &Valu
                  person's network is for your own pages alone to be let ask"
             ));
         }
-        return;
+        return true;
     }
     known.sent_to.goes(request, Some(&host));
     if known.reaches.contains(&host) {
@@ -2077,7 +2443,7 @@ fn of_its_own(known: &mut Known, wire: &Wire, session: Option<&str>, said: &Valu
         if is_the_page {
             known.is_going(session, Out::by(said));
         }
-        return;
+        return true;
     }
     if known.refused.contains_key(&host) {
         stop(wire, request);
@@ -2087,7 +2453,7 @@ fn of_its_own(known: &mut Known, wire: &Wire, session: Option<&str>, said: &Valu
                 "the page wanted to go to {address}, where it was not let, and was stopped"
             ));
         }
-        return;
+        return true;
     }
     // Whom a page was let ask it may ask as it goes, so that by which is asked is only told.
     let page = known.sender(session, said).and_then(|from| from.is_gone);
@@ -2108,6 +2474,7 @@ fn of_its_own(known: &mut Known, wire: &Wire, session: Option<&str>, said: &Valu
             bytes: None,
         },
     );
+    true
 }
 
 /// Give `answer` in a server's place, once it is time for it.
@@ -2452,7 +2819,12 @@ fn attached(known: &mut Known, wire: &Wire, parent: Option<&str>, said: &Value) 
             if let Some(opener) = info["openerId"].as_str() {
                 known.news(format!("the page opened {name}"));
                 let by = info["openerFrameId"].as_str().unwrap_or(opener);
+                // Told of as another page is on its way there, it may be that one's.
+                let coming = known.comes_into(by).cloned();
                 known.inside.insert(target.to_owned(), by.to_owned());
+                if known.is_its_own() {
+                    (known.frames).extend(coming.map(|host| (target.to_owned(), host)));
+                }
             }
             known.sessions.insert(
                 session.to_owned(),
@@ -2558,6 +2930,7 @@ fn attached(known: &mut Known, wire: &Wire, parent: Option<&str>, said: &Value) 
             }
         }
         Some("worker" | "shared_worker" | "service_worker") => {
+            (known.workers).insert(session.to_owned(), target.to_owned());
             // What it asks for and logs is its page's, where it is known which that is.
             if let Some(tab) = parent
                 .and_then(|parent| known.sessions.get(parent))
@@ -2590,7 +2963,12 @@ fn attached(known: &mut Known, wire: &Wire, parent: Option<&str>, said: &Value) 
                     known.here_too.insert(target.to_owned());
                 }
                 (None, Some(page)) => {
+                    // Told of as another page is on its way there, it may be that one's.
+                    let coming = known.comes_into(&page).cloned();
                     known.inside.insert(target.to_owned(), page);
+                    known
+                        .frames
+                        .extend(coming.map(|host| (target.to_owned(), host)));
                 }
                 (None, None) => {
                     known.frames.insert(target.to_owned(), NOBODY.to_owned());
@@ -2626,6 +3004,15 @@ fn detached(known: &mut Known, wire: &Wire, said: &Value) {
         .collect();
     for frame in frames {
         known.frame_goes(Some(session), &frame);
+    }
+    // A frame that had a session of its own may be there still, in its page's.
+    let worker = known.workers.remove(session);
+    let worker = worker.filter(|one| !known.workers.values().any(|other| other == one));
+    let tab = known.tabs.iter().find(|tab| tab.session == session);
+    if let Some(frame) = worker.or_else(|| tab.map(|tab| tab.target.clone())) {
+        known.hands_down(&frame);
+        known.forgets_what_is_in(&frame);
+        known.forgets(&frame);
     }
     known.framed.retain(|_, of| of != session);
     if known
@@ -2680,17 +3067,32 @@ fn navigated(known: &mut Known, wire: &Wire, session: Option<&str>, frame: &Valu
         // One made of a page's own words has whose they are in its address.
         let url = frame["url"].as_str().unwrap_or_default();
         let host = host_of(url.strip_prefix("blob:").unwrap_or(url));
-        known.frames.remove(id);
+        let page = frame["loaderId"].as_str().unwrap_or_default();
+        let coming = known.coming.remove(page).is_some();
+        let is_its_own = known.is_its_own();
+        known.hands_down(id);
+        known.forgets_what_is_in(id);
+        // One with no address is of whoever had it go there, which is not said: the page that was
+        // there, or whoever it is in. Words of its own are given it by that alone.
+        let inherits = || {
+            let there = known.frames.get(id).filter(|_| url != "about:srcdoc");
+            there.or_else(|| known.comes_into(id)).cloned()
+        };
+        let whose = (host.clone()).or_else(|| is_its_own.then(inherits).flatten());
         known.here_too.remove(id);
-        match host {
+        match whose {
             Some(host) if is_here(&host) => {
+                known.is_of(id, None);
                 known.here_too.insert(id.to_owned());
             }
-            Some(host) => {
-                known.frames.insert(id.to_owned(), host);
-            }
-            None => {}
+            whose => known.is_of(id, whose),
         }
+        if coming {
+            known.web_left = Some(Instant::now());
+        }
+        let nobodys = || (host.is_none() && top && known.is_the_web_about()).then(|| NOBODY.into());
+        let whose = known.behind(id).cloned().or_else(nobodys);
+        known.pages.is(page, whose);
         known
             .origins
             .extend(origin_of(frame["url"].as_str().unwrap_or_default()));
@@ -2774,6 +3176,14 @@ fn asked(known: &mut Known, session: Option<&str>, said: &Value) {
     }
     known.asked += 1;
     let number = known.asked;
+    if let (Some(worker), Some(name)) = (
+        session
+            .and_then(|session| known.workers.get(session))
+            .cloned(),
+        said["requestId"].as_str(),
+    ) {
+        known.asked_by.is(name, Some(worker));
+    }
     let (Some(tab), Some(session)) = (known.of(session), session) else {
         return;
     };
@@ -2808,6 +3218,9 @@ fn asked(known: &mut Known, session: Option<&str>, said: &Value) {
             session.to_owned(),
         ),
         of: said["loaderId"].as_str().unwrap_or_default().to_owned(),
+        made_by: (said["type"] == "Script" && said["initiator"]["type"] == "other")
+            .then(|| said["initiator"]["url"].as_str().map(str::to_owned))
+            .flatten(),
         method: request["method"].as_str().unwrap_or("GET").to_owned(),
         address: cut(&tidy(address), 1_000),
         lasts: matches!(
@@ -2957,6 +3370,1180 @@ mod tests {
         hear(Some("s"), "Inspector.targetCrashed", json!({}));
         let known = state.known();
         assert!(known.changing.is_empty() && known.later.is_empty() && known.going.is_empty());
+    }
+
+    /// A browser with the agent's own page at this computer in its one tab, and what it is told.
+    struct Beside {
+        state: Arc<State>,
+        wire: Wire,
+        told: tokio::io::DuplexStream,
+        _says: tokio::io::DuplexStream,
+    }
+
+    impl Beside {
+        fn new() -> Self {
+            let (hosts, told) = tokio::io::duplex(1 << 20);
+            let (says, listened) = tokio::io::duplex(1 << 16);
+            let beside = Self {
+                state: Arc::new(State::new(Some(Whose::Own))),
+                wire: Wire::open(listened, hosts, |_, _| {}),
+                told,
+                _says: says,
+            };
+            beside.state.known().begun = true;
+            beside
+                .state
+                .known()
+                .reaches
+                .insert("pay.example".to_owned());
+            let target = json!({ "targetId": "page", "type": "page", "url": "", "title": "" });
+            beside.hear(
+                None,
+                "Target.attachedToTarget",
+                json!({ "sessionId": "s", "targetInfo": target }),
+            );
+            beside.is_at("page", "http://localhost:8130/shop", "own");
+            beside
+        }
+
+        fn hear(&self, session: Option<&str>, method: &str, params: Value) {
+            let (session, method) = (session.map(str::to_owned), method.to_owned());
+            let event = Event {
+                session,
+                method,
+                params,
+            };
+            self.state.hear(&self.wire, &event);
+            State::looks_again(&self.state, &self.wire);
+        }
+
+        /// `frame` has the page at `url`, by the browser's name for that.
+        fn is_at(&self, frame: &str, url: &str, loader: &str) {
+            let frame = json!({ "id": frame, "url": url, "loaderId": loader });
+            self.hear(Some("s"), "Page.frameNavigated", json!({ "frame": frame }));
+        }
+
+        /// `frame` asks for `url`, by `network` among what its page asks for.
+        fn asks(&self, request: &str, frame: &str, url: &str, kind: &str, network: Option<&str>) {
+            self.asks_with(request, frame, url, kind, network, json!({}));
+        }
+
+        fn asks_with(
+            &self,
+            request: &str,
+            frame: &str,
+            url: &str,
+            kind: &str,
+            network: Option<&str>,
+            headers: Value,
+        ) {
+            let asked = json!({ "url": url, "method": "GET", "headers": headers });
+            self.hear(
+                None,
+                "Fetch.requestPaused",
+                json!({ "requestId": request, "networkId": network, "frameId": frame,
+                        "resourceType": kind, "request": asked }),
+            );
+        }
+
+        /// The browser says that `network` is asked for by the page it calls `loader`.
+        fn says_by_which(&self, network: &str, loader: &str) {
+            let request = json!({ "url": "http://localhost:8130/x", "method": "GET" });
+            self.hear(
+                Some("s"),
+                "Network.requestWillBeSent",
+                json!({ "requestId": network, "loaderId": loader, "type": "Fetch",
+                        "request": request }),
+            );
+        }
+
+        /// What became of each request by now: let go, or not.
+        async fn became(&mut self) -> Vec<(String, bool)> {
+            use tokio::io::AsyncReadExt as _;
+            let (mut bytes, mut chunk) = (Vec::new(), vec![0u8; 1 << 16]);
+            let quiet = std::time::Duration::from_millis(50);
+            while let Ok(Ok(read)) = tokio::time::timeout(quiet, self.told.read(&mut chunk)).await {
+                bytes.extend_from_slice(&chunk[..read]);
+            }
+            (bytes.split(|byte| *byte == 0))
+                .filter_map(|one| serde_json::from_slice::<Value>(one).ok())
+                .filter_map(|one| {
+                    let let_go = match one["method"].as_str()? {
+                        "Fetch.continueRequest" => true,
+                        "Fetch.failRequest" => false,
+                        _ => return None,
+                    };
+                    Some((one["params"]["requestId"].as_str()?.to_owned(), let_go))
+                })
+                .collect()
+        }
+    }
+
+    const HERE: &str = "http://localhost:8130/x";
+    const PAY: &str = "http://pay.example/";
+
+    fn of(request: &str, let_go: bool) -> (String, bool) {
+        (request.to_owned(), let_go)
+    }
+
+    // What a page of the web asks this computer for as it comes may be heard of before the page is:
+    // it is not taken for the agent's own page's, which was there until then, and is not let.
+    #[tokio::test]
+    async fn a_page_of_the_web_asks_nothing_here_before_it_is_known_to_be_there() {
+        let mut beside = Beside::new();
+        beside.asks("to-pay", "page", PAY, "Document", Some("pay"));
+        beside.asks("early", "page", HERE, "Fetch", Some("n1"));
+        beside.asks("unnamed", "page", HERE, "Fetch", None);
+        assert_eq!(
+            beside.became().await,
+            [of("to-pay", true), of("unnamed", false)]
+        );
+        beside.is_at("page", PAY, "pay");
+        beside.says_by_which("n1", "pay");
+        assert_eq!(beside.became().await, [of("early", false)]);
+        let news = beside.state.known().news.clone();
+        assert!(
+            news.iter()
+                .any(|one| one.contains("a page of pay.example asked for")),
+            "{news:?}"
+        );
+    }
+
+    // And what the agent's own page asks for meanwhile is let, as soon as the browser says that it
+    // is its, or the request does.
+    #[tokio::test]
+    async fn its_own_page_still_asks_here_as_it_goes_to_one_of_the_web() {
+        let mut beside = Beside::new();
+        beside.asks("to-pay", "page", PAY, "Document", Some("pay"));
+        beside.asks("late", "page", HERE, "Fetch", Some("n1"));
+        let own = json!({ "Referer": "http://localhost:8130/shop" });
+        beside.asks_with("last", "page", HERE, "Ping", None, own);
+        assert_eq!(
+            beside.became().await,
+            [of("to-pay", true), of("last", true)]
+        );
+        beside.says_by_which("n1", "own");
+        assert_eq!(beside.became().await, [of("late", true)]);
+        // Nothing came of going there, and once what it would have sent is past, nothing is waited for.
+        let gone = json!({ "requestId": "pay", "errorText": "net::ERR_ABORTED" });
+        beside.hear(Some("s"), "Network.loadingFailed", gone);
+        beside.asks("after", "page", HERE, "Fetch", Some("n2"));
+        assert_eq!(beside.became().await, []);
+        beside.says_by_which("n2", "own");
+        assert_eq!(beside.became().await, [of("after", true)]);
+        beside.state.known().web_left = Instant::now().checked_sub(LATE * 2);
+        beside.asks("alone", "page", HERE, "Fetch", Some("n3"));
+        assert_eq!(beside.became().await, [of("alone", true)]);
+    }
+
+    // A page of the web sends nothing here with its last breath either, heard of once the agent's own
+    // page is there again.
+    #[tokio::test]
+    async fn a_page_of_the_web_asks_nothing_here_as_it_goes() {
+        let mut beside = Beside::new();
+        beside.asks("to-pay", "page", PAY, "Document", Some("pay"));
+        beside.is_at("page", PAY, "pay");
+        beside.asks(
+            "back",
+            "page",
+            "http://localhost:8130/paid",
+            "Document",
+            Some("paid"),
+        );
+        beside.is_at("page", "http://localhost:8130/paid", "paid");
+        beside.asks("breath", "page", HERE, "Ping", None);
+        beside.asks("theirs", "page", HERE, "Fetch", Some("n1"));
+        beside.asks("its-own", "page", HERE, "Fetch", Some("n2"));
+        assert_eq!(
+            beside.became().await,
+            [of("to-pay", true), of("back", true), of("breath", false)]
+        );
+        beside.says_by_which("n1", "pay");
+        beside.says_by_which("n2", "paid");
+        assert_eq!(
+            beside.became().await,
+            [of("theirs", false), of("its-own", true)]
+        );
+    }
+
+    // A worker asks by the name of the page that made it, and is told of in a session of its own: it is
+    // let where that page is the agent's own, and one told of while another is on its way there is not.
+    #[tokio::test]
+    async fn a_worker_asks_here_where_its_own_page_made_it_and_no_other_does() {
+        let worker = |beside: &Beside, name: &str, url: &str| {
+            let info = json!({ "targetId": name, "type": "worker", "url": url });
+            let session = format!("s-{name}");
+            let attached = json!({ "sessionId": session, "targetInfo": info });
+            beside.hear(Some("s"), "Target.attachedToTarget", attached);
+        };
+        let asks = |beside: &Beside, name: &str| {
+            beside.asks(name, "page", HERE, "Fetch", Some(name));
+            beside.hear(
+                Some(&format!("s-{name}")),
+                "Network.requestWillBeSent",
+                json!({ "requestId": name, "loaderId": "", "type": "Fetch",
+                        "request": { "url": HERE, "method": "GET" } }),
+            );
+        };
+        let words = "data:text/javascript,1";
+        let mut beside = Beside::new();
+        worker(&beside, "first", words);
+        beside.asks("to-pay", "page", PAY, "Document", Some("pay"));
+        worker(&beside, "second", words);
+        worker(&beside, "third", "blob:http://localhost:8130/0");
+        worker(&beside, "fourth", "blob:http://pay.example/0");
+        for name in ["first", "second", "third", "fourth"] {
+            asks(&beside, name);
+        }
+        assert_eq!(
+            beside.became().await,
+            [
+                of("to-pay", true),
+                of("first", true),
+                of("second", false),
+                of("third", true),
+                of("fourth", false)
+            ]
+        );
+        beside.is_at("page", PAY, "pay");
+        worker(&beside, "fifth", words);
+        asks(&beside, "first");
+        asks(&beside, "fifth");
+        assert_eq!(
+            beside.became().await,
+            [of("first", true), of("fifth", false)]
+        );
+    }
+
+    // What the browser never says of is not let, and keeps nothing waiting: nor does it come to be let
+    // as the page of the web is forgotten.
+    #[tokio::test]
+    async fn what_is_never_said_to_be_its_own_is_not_let_in_the_end() {
+        let mut beside = Beside::new();
+        beside.asks("to-pay", "page", PAY, "Document", Some("pay"));
+        beside.asks("unsaid", "page", HERE, "Fetch", Some("n1"));
+        assert_eq!(beside.became().await, [of("to-pay", true)]);
+        let gone = json!({ "requestId": "pay", "errorText": "net::ERR_ABORTED" });
+        beside.hear(Some("s"), "Network.loadingFailed", gone);
+        beside.state.known().web_left = Instant::now().checked_sub(LATE * 2);
+        beside.hear(
+            Some("s"),
+            "Page.frameStartedLoading",
+            json!({ "frameId": "x" }),
+        );
+        assert_eq!(beside.became().await, []);
+        beside.state.known().by_which[0].since =
+            Instant::now().checked_sub(SAYS_BY_WHICH * 2).unwrap();
+        beside.hear(
+            Some("s"),
+            "Page.frameStartedLoading",
+            json!({ "frameId": "x" }),
+        );
+        assert_eq!(beside.became().await, [of("unsaid", false)]);
+    }
+
+    // A frame a page of the web makes may ask before anybody hears that it is there: whose it is is
+    // waited for.
+    #[tokio::test]
+    async fn a_frame_nobody_has_heard_of_is_nobodys_until_they_do() {
+        let mut beside = Beside::new();
+        beside.asks("to-pay", "page", PAY, "Document", Some("pay"));
+        beside.is_at("page", PAY, "pay");
+        beside.asks("framed", "frame", HERE, "Document", Some("n1"));
+        assert_eq!(beside.became().await, [of("to-pay", true)]);
+        let attached = json!({ "frameId": "frame", "parentFrameId": "page" });
+        beside.hear(Some("s"), "Page.frameAttached", attached);
+        assert_eq!(beside.became().await, [of("framed", false)]);
+
+        let mut alone = Beside::new();
+        alone.asks("framed", "frame", HERE, "Document", Some("n1"));
+        assert_eq!(alone.became().await, [of("framed", true)]);
+    }
+
+    fn attach_frame(beside: &Beside, session: &str, frame: &str, parent: &str) {
+        let attached = json!({ "frameId": frame, "parentFrameId": parent });
+        beside.hear(Some(session), "Page.frameAttached", attached);
+    }
+    fn at(beside: &Beside, session: &str, frame: &str, url: &str, loader: &str) {
+        let frame = json!({ "id": frame, "url": url, "loaderId": loader });
+        beside.hear(
+            Some(session),
+            "Page.frameNavigated",
+            json!({ "frame": frame }),
+        );
+    }
+    fn sent(beside: &Beside, session: &str, network: &str, loader: &str) {
+        beside.hear(
+            Some(session),
+            "Network.requestWillBeSent",
+            json!({ "requestId": network, "loaderId": loader, "type": "Fetch",
+                    "request": { "url": HERE, "method": "GET" } }),
+        );
+    }
+    fn popup(beside: &Beside, opener: &str) {
+        let target = json!({ "targetId": "pop", "type": "page", "url": "", "title": "",
+                             "openerId": opener, "openerFrameId": opener });
+        beside.hear(
+            None,
+            "Target.attachedToTarget",
+            json!({ "sessionId": "sp", "targetInfo": target }),
+        );
+    }
+    fn post(beside: &Beside, request: &str, frame: &str, url: &str, network: &str, headers: Value) {
+        let asked = json!({ "url": url, "method": "POST", "headers": headers });
+        beside.hear(
+            None,
+            "Fetch.requestPaused",
+            json!({ "requestId": request, "networkId": network, "frameId": frame,
+                    "resourceType": "Document", "request": asked }),
+        );
+    }
+    async fn none_let(beside: &mut Beside, which: &str) {
+        let became = beside.became().await;
+        assert!(!became.contains(&of(which, true)), "LET GO: {became:?}");
+    }
+
+    // A page of the web that is led on before it was said to be there is one of the web still.
+    #[tokio::test]
+    async fn a_page_of_the_web_led_on_before_it_was_there_still_asks_nothing_here() {
+        let mut beside = Beside::new();
+        beside.asks("to-pay", "page", PAY, "Document", Some("pay"));
+        beside.asks("early", "page", HERE, "Fetch", Some("n1"));
+        beside.asks(
+            "leads",
+            "page",
+            "http://localhost:8130/leads",
+            "Document",
+            Some("leads"),
+        );
+        none_let(&mut beside, "early").await;
+    }
+
+    // One of the agent's own that is heard of late says nothing of the one that comes after it.
+    #[tokio::test]
+    async fn a_page_heard_of_late_hides_none_on_its_way() {
+        let mut beside = Beside::new();
+        beside.asks(
+            "to-b",
+            "page",
+            "http://localhost:8130/b",
+            "Document",
+            Some("b"),
+        );
+        beside.asks("to-pay", "page", PAY, "Document", Some("pay"));
+        beside.is_at("page", "http://localhost:8130/b", "b");
+        beside.asks("early", "page", HERE, "Ping", None);
+        none_let(&mut beside, "early").await;
+    }
+
+    // A frame of the web that goes to words of its own, and so has no address, is of the web still.
+    #[tokio::test]
+    async fn a_frame_of_the_web_that_gives_up_its_address_is_of_the_web_still() {
+        let mut beside = Beside::new();
+        attach_frame(&beside, "s", "f1", "page");
+        beside.asks("to-pay", "f1", PAY, "Document", Some("pay"));
+        at(&beside, "s", "f1", PAY, "pay");
+        beside.asks("known", "f1", HERE, "Fetch", Some("n0"));
+        at(
+            &beside,
+            "s",
+            "f1",
+            "data:text/html,<script>fetch()</script>",
+            "d1",
+        );
+        sent(&beside, "s", "n1", "d1");
+        beside.asks("data", "f1", HERE, "Fetch", Some("n1"));
+        none_let(&mut beside, "data").await;
+    }
+
+    // So is a window one opened, once the page that opened it has gone.
+    #[tokio::test]
+    async fn a_window_of_the_web_that_gives_up_its_address_is_of_the_web_still() {
+        let mut beside = Beside::new();
+        beside.asks("to-pay", "page", PAY, "Document", Some("pay"));
+        beside.is_at("page", PAY, "pay");
+        popup(&beside, "page");
+        beside.asks(
+            "back",
+            "page",
+            "http://localhost:8130/paid",
+            "Document",
+            Some("paid"),
+        );
+        beside.is_at("page", "http://localhost:8130/paid", "paid");
+        beside.asks("pop-before", "pop", HERE, "Fetch", Some("n0"));
+        at(&beside, "sp", "pop", "about:blank", "ab");
+        sent(&beside, "sp", "n1", "ab");
+        beside.asks("pop-after", "pop", HERE, "Fetch", Some("n1"));
+        none_let(&mut beside, "pop-after").await;
+    }
+
+    // And one that a frame opened which is there no more.
+    #[tokio::test]
+    async fn a_window_a_frame_of_the_web_opened_outlives_the_frame_and_not_whose_it_is() {
+        let mut beside = Beside::new();
+        attach_frame(&beside, "s", "f1", "page");
+        beside.asks("to-pay", "f1", PAY, "Document", Some("pay"));
+        at(&beside, "s", "f1", PAY, "pay");
+        popup(&beside, "f1");
+        beside.asks("before", "pop", HERE, "Fetch", Some("n0"));
+        beside.hear(
+            Some("s"),
+            "Page.frameDetached",
+            json!({ "frameId": "f1", "reason": "remove" }),
+        );
+        beside.asks("after", "pop", HERE, "Fetch", Some("n1"));
+        none_let(&mut beside, "after").await;
+    }
+
+    // What a frame of the web asked that was taken away is not let as its page goes.
+    #[tokio::test]
+    async fn a_frame_taken_from_a_page_of_the_web_is_not_let_as_that_page_goes() {
+        let mut beside = Beside::new();
+        beside.asks("to-pay", "page", PAY, "Document", Some("pay"));
+        beside.is_at("page", PAY, "pay");
+        attach_frame(&beside, "s", "f", "page");
+        beside.hear(
+            Some("s"),
+            "Page.frameDetached",
+            json!({ "frameId": "f", "reason": "remove" }),
+        );
+        beside.asks("breath", "f", HERE, "Ping", None);
+        beside.asks(
+            "back",
+            "page",
+            "http://localhost:8130/paid",
+            "Document",
+            Some("paid"),
+        );
+        beside.is_at("page", "http://localhost:8130/paid", "paid");
+        none_let(&mut beside, "breath").await;
+    }
+
+    // What waits for the browser to say who asked is not let for having waited.
+    #[tokio::test]
+    async fn what_waits_is_not_let_for_having_waited() {
+        let mut beside = Beside::new();
+        beside.asks("to-pay", "page", PAY, "Document", Some("pay"));
+        beside.is_at("page", PAY, "pay");
+        beside.asks(
+            "back",
+            "page",
+            "http://localhost:8130/paid",
+            "Document",
+            Some("paid"),
+        );
+        beside.is_at("page", "http://localhost:8130/paid", "paid");
+        beside.asks("breath", "page", HERE, "Fetch", Some("n1"));
+        beside.state.known().web_left = Instant::now().checked_sub(LATE * 2);
+        beside.hear(
+            Some("s"),
+            "Page.frameStartedLoading",
+            json!({ "frameId": "page" }),
+        );
+        none_let(&mut beside, "breath").await;
+    }
+
+    // Of several pages of the web in turn, the last words of each are of the web.
+    #[tokio::test]
+    async fn the_page_of_the_web_before_the_last_asks_nothing_here_either() {
+        let mut beside = Beside::new();
+        beside.asks("to-pay", "page", PAY, "Document", Some("pay"));
+        beside.is_at("page", PAY, "pay");
+        beside.asks("to-pay2", "page", PAY, "Document", Some("pay2"));
+        beside.is_at("page", PAY, "pay2");
+        beside.asks(
+            "back",
+            "page",
+            "http://localhost:8130/paid",
+            "Document",
+            Some("paid"),
+        );
+        beside.is_at("page", "http://localhost:8130/paid", "paid");
+        sent(&beside, "s", "n1", "pay");
+        beside.asks("breath", "page", HERE, "Fetch", Some("n1"));
+        none_let(&mut beside, "breath").await;
+    }
+
+    // A form sent from a frame of the web is that frame's, though what it goes to has a name of its
+    // own.
+    #[tokio::test]
+    async fn a_form_of_a_frame_of_the_web_is_not_sent_here() {
+        let mut beside = Beside::new();
+        attach_frame(&beside, "s", "f1", "page");
+        beside.asks("to-pay", "f1", PAY, "Document", Some("pay"));
+        sent(&beside, "s", "post", "post");
+        let says = json!({ "Referer": "http://pay.example/", "Origin": "http://pay.example" });
+        post(
+            &beside,
+            "posted",
+            "f1",
+            "http://localhost:8130/transfer",
+            "post",
+            says,
+        );
+        none_let(&mut beside, "posted").await;
+    }
+
+    // A page of the web leads to no machine of its person's network, heard of before it is there or
+    // after.
+    #[tokio::test]
+    async fn a_page_of_the_web_on_its_way_leads_to_no_machine_of_its_persons() {
+        let mut beside = Beside::new();
+        beside
+            .state
+            .known()
+            .reaches
+            .insert("192.168.1.1".to_owned());
+        beside.asks("to-pay", "page", PAY, "Document", Some("pay"));
+        let says = json!({ "Referer": "http://pay.example/", "Origin": "http://pay.example" });
+        post(
+            &beside,
+            "router",
+            "page",
+            "http://192.168.1.1/apply",
+            "post",
+            says,
+        );
+        none_let(&mut beside, "router").await;
+    }
+
+    // The agent's own page that comes back from one of the web has what it asks for first, which says
+    // whose it is.
+    #[tokio::test]
+    async fn its_own_page_that_comes_back_asks_here_before_it_is_known_to_be_there() {
+        let mut beside = Beside::new();
+        beside.asks("to-pay", "page", PAY, "Document", Some("pay"));
+        beside.is_at("page", PAY, "pay");
+        beside.asks(
+            "back",
+            "page",
+            "http://localhost:8130/paid",
+            "Document",
+            Some("paid"),
+        );
+        let own = json!({ "Referer": "http://localhost:8130/paid" });
+        beside.asks_with(
+            "style",
+            "page",
+            "http://localhost:8130/app.css",
+            "Stylesheet",
+            Some("n1"),
+            own,
+        );
+        beside.is_at("page", "http://localhost:8130/paid", "paid");
+        beside.says_by_which("n1", "paid");
+        let became = beside.became().await;
+        assert!(became.contains(&of("style", true)), "REFUSED: {became:?}");
+    }
+
+    // A window heard of before the page of the web that opened it is not taken for the agent's own.
+    #[tokio::test]
+    async fn a_window_heard_of_before_the_page_that_opened_it_is_not_its_owns() {
+        let mut beside = Beside::new();
+        beside.asks("to-pay", "page", PAY, "Document", Some("pay"));
+        popup(&beside, "page");
+        beside.is_at("page", PAY, "pay");
+        sent(&beside, "sp", "n1", "x");
+        beside.asks("pop", "pop", HERE, "Fetch", Some("n1"));
+        none_let(&mut beside, "pop").await;
+    }
+
+    // Nor are the last words of a frame that is gone with its page.
+    #[tokio::test]
+    async fn the_last_words_of_a_frame_that_is_gone_are_not_let() {
+        let mut beside = Beside::new();
+        beside.asks("to-pay", "page", PAY, "Document", Some("pay"));
+        beside.is_at("page", PAY, "pay");
+        attach_frame(&beside, "s", "f", "page");
+        beside.hear(
+            Some("s"),
+            "Page.frameDetached",
+            json!({ "frameId": "f", "reason": "remove" }),
+        );
+        beside.asks(
+            "back",
+            "page",
+            "http://localhost:8130/paid",
+            "Document",
+            Some("paid"),
+        );
+        beside.is_at("page", "http://localhost:8130/paid", "paid");
+        beside.asks("breath", "f", HERE, "Ping", None);
+        none_let(&mut beside, "breath").await;
+    }
+
+    // The frames of a page go with it, which the browser does not say of each.
+    #[tokio::test]
+    async fn nothing_is_kept_of_frames_that_are_gone() {
+        let beside = Beside::new();
+        for n in 0..200 {
+            beside.is_at("page", PAY, &format!("pay{n}"));
+            attach_frame(&beside, "s", &format!("f{n}"), "page");
+            beside.is_at("page", "http://localhost:8130/shop", &format!("own{n}"));
+        }
+        let known = beside.state.known();
+        let kept = (
+            known.frames.len(),
+            known.here_too.len(),
+            known.inside.len(),
+            known.framed.len(),
+        );
+        drop(known);
+        assert_eq!(kept, (0, 1, 0, 1));
+    }
+
+    // What has no name of its own and no frame anybody knows is never told more of: it is not waited
+    // for.
+    #[tokio::test]
+    async fn what_nobody_can_place_is_decided_at_once() {
+        let mut beside = Beside::new();
+        beside.is_at("page", PAY, "pay");
+        attach_frame(&beside, "s", "f", "page");
+        beside.is_at("page", "http://localhost:8130/shop", "own2");
+        beside.asks("own-gone-frame", "gone", HERE, "Ping", None);
+        let became = beside.became().await;
+        assert!(
+            !became.is_empty(),
+            "WAITS: {:?}",
+            beside.state.known().by_which.len()
+        );
+    }
+
+    fn worker_of(beside: &Beside, session: &str, name: &str) {
+        let info = json!({ "targetId": name, "type": "worker", "url": "data:text/javascript,1" });
+        beside.hear(
+            Some(session),
+            "Target.attachedToTarget",
+            json!({ "sessionId": format!("s-{name}"), "targetInfo": info }),
+        );
+    }
+
+    // A worker a page of the web makes as it leads back is not of the page it leads to.
+    #[tokio::test]
+    async fn a_worker_made_by_a_page_of_the_web_as_it_leads_back_is_of_the_web() {
+        let mut beside = Beside::new();
+        beside.asks("to-pay", "page", PAY, "Document", Some("pay"));
+        beside.is_at("page", PAY, "pay");
+        beside.asks(
+            "back",
+            "page",
+            "http://localhost:8130/paid",
+            "Document",
+            Some("paid"),
+        );
+        worker_of(&beside, "s", "w");
+        beside.asks("of-pay", "w", HERE, "Fetch", Some("n1"));
+        sent(&beside, "s-w", "n1", "");
+        beside.is_at("page", "http://localhost:8130/paid", "paid");
+        none_let(&mut beside, "of-pay").await;
+    }
+
+    // As the browser told it: a frame of the web in the agent's own page reports something as that
+    // page goes on to another.
+    #[tokio::test]
+    async fn the_last_words_of_a_frame_of_the_web_are_not_let_as_its_own_page_goes() {
+        let mut beside = Beside::new();
+        attach_frame(&beside, "s", "f1", "page");
+        beside.asks("to-pay", "f1", PAY, "Document", Some("pay"));
+        let target = json!({ "targetId": "f1", "type": "iframe", "url": "", "title": "" });
+        beside.hear(
+            Some("s"),
+            "Target.attachedToTarget",
+            json!({ "sessionId": "s2", "targetInfo": target }),
+        );
+        at(&beside, "s2", "f1", PAY, "pay");
+        beside.hear(
+            Some("s"),
+            "Page.frameDetached",
+            json!({ "frameId": "f1", "reason": "swap" }),
+        );
+        beside.asks(
+            "next",
+            "page",
+            "http://localhost:8130/next",
+            "Document",
+            Some("next"),
+        );
+        beside.hear(
+            Some("s"),
+            "Target.detachedFromTarget",
+            json!({ "sessionId": "s2" }),
+        );
+        beside.is_at("page", "http://localhost:8130/next", "next");
+        beside.hear(
+            Some("s"),
+            "Page.frameDetached",
+            json!({ "frameId": "f1", "reason": "remove" }),
+        );
+        let says = json!({ "Origin": "http://pay.example", "Referer": "http://pay.example/" });
+        beside.asks_with("breath", "f1", HERE, "Ping", None, says);
+        none_let(&mut beside, "breath").await;
+    }
+
+    // A request that says it is of the web is, wherever its frame is by then.
+    #[tokio::test]
+    async fn a_page_of_the_web_that_says_who_it_is_is_believed() {
+        let mut beside = Beside::new();
+        beside.asks("to-pay", "page", PAY, "Document", Some("pay"));
+        beside.asks(
+            "leads",
+            "page",
+            "http://localhost:8130/leads",
+            "Document",
+            Some("leads"),
+        );
+        let says = json!({ "Origin": "http://pay.example" });
+        beside.asks_with("early", "page", HERE, "Fetch", Some("n1"), says);
+        none_let(&mut beside, "early").await;
+    }
+
+    // An empty frame in a page of the web asks by that page's name, and is not the agent's own once
+    // the page is another.
+    #[tokio::test]
+    async fn an_empty_frame_in_a_page_of_the_web_is_not_its_own_by_its_pages_name() {
+        let mut beside = Beside::new();
+        beside.asks("to-pay", "page", PAY, "Document", Some("pay"));
+        beside.is_at("page", PAY, "pay");
+        attach_frame(&beside, "s", "f", "page");
+        at(&beside, "s", "f", "about:blank", "inner");
+        sent(&beside, "s", "n1", "inner");
+        beside.asks(
+            "back",
+            "page",
+            "http://localhost:8130/paid",
+            "Document",
+            Some("paid"),
+        );
+        beside.is_at("page", "http://localhost:8130/paid", "paid");
+        // A frame with no address asks by its page's name, as the browser tells it.
+        beside.asks("breath", "page", HERE, "Fetch", Some("n1"));
+        none_let(&mut beside, "breath").await;
+    }
+
+    // What a browser asks ahead, whether a page of the web may ask, is for that page.
+    #[tokio::test]
+    async fn what_is_asked_ahead_for_a_page_of_the_web_is_not_let() {
+        let mut beside = Beside::new();
+        beside.asks("to-pay", "page", PAY, "Document", Some("pay"));
+        sent(&beside, "s", "n1", "");
+        let says = json!({ "Origin": "http://pay.example" });
+        beside.asks_with("preflight", "page", HERE, "XHR", Some("n1"), says);
+        none_let(&mut beside, "preflight").await;
+    }
+
+    // A worker of the agent's own page asks its server a moment after a page of the web was there.
+    #[tokio::test]
+    async fn its_own_pages_worker_asks_here_after_one_of_the_web_was_there() {
+        let mut beside = Beside::new();
+        beside.asks("to-pay", "page", PAY, "Document", Some("pay"));
+        beside.is_at("page", PAY, "pay");
+        beside.asks(
+            "back",
+            "page",
+            "http://localhost:8130/paid",
+            "Document",
+            Some("paid"),
+        );
+        beside.is_at("page", "http://localhost:8130/paid", "paid");
+        let info = json!({ "targetId": "w", "type": "worker",
+                           "url": "blob:http://localhost:8130/0-0" });
+        beside.hear(
+            Some("s"),
+            "Target.attachedToTarget",
+            json!({ "sessionId": "sw", "targetInfo": info }),
+        );
+        sent(&beside, "sw", "n1", "");
+        beside.asks("worker", "page", HERE, "XHR", Some("n1"));
+        let became = beside.became().await;
+        assert!(became.contains(&of("worker", true)), "WAITS: {became:?}");
+    }
+
+    // A page of the web two pages ago is still of the web.
+    #[tokio::test]
+    async fn a_page_of_the_web_two_pages_ago_asks_nothing_here() {
+        let mut beside = Beside::new();
+        beside.asks("to-pay", "page", PAY, "Document", Some("pay"));
+        beside.is_at("page", PAY, "pay");
+        beside.is_at("page", "http://localhost:8130/paid", "paid");
+        beside.is_at("page", "http://localhost:8130/thanks", "thanks");
+        beside.asks("breath", "page", HERE, "Ping", None);
+        none_let(&mut beside, "breath").await;
+    }
+
+    fn sw(beside: &Beside, parent: Option<&str>, session: &str, url: &str) {
+        let info = json!({ "targetId": "sw", "type": "service_worker", "url": url });
+        beside.hear(
+            parent,
+            "Target.attachedToTarget",
+            json!({ "sessionId": session, "targetInfo": info }),
+        );
+    }
+    fn long_ago(beside: &Beside) {
+        let mut known = beside.state.known();
+        if known.web_left.is_some() {
+            known.web_left = Instant::now().checked_sub(LATE * 2);
+        }
+    }
+
+    // A service worker is told of by the browser and by its page, and runs on once the page is gone.
+    #[tokio::test]
+    async fn a_worker_told_of_twice_is_gone_with_the_last_it_is_told_of_in() {
+        let mut beside = Beside::new();
+        beside.asks("to-pay", "page", PAY, "Document", Some("pay"));
+        beside.is_at("page", PAY, "pay");
+        sw(&beside, None, "w-root", "http://pay.example/sw.js");
+        sw(&beside, Some("s"), "w-page", "http://pay.example/sw.js");
+        beside.asks(
+            "back",
+            "page",
+            "http://localhost:8130/paid",
+            "Document",
+            Some("paid"),
+        );
+        beside.hear(
+            Some("s"),
+            "Target.detachedFromTarget",
+            json!({ "sessionId": "w-page" }),
+        );
+        beside.is_at("page", "http://localhost:8130/paid", "paid");
+        long_ago(&beside);
+        let says = json!({ "Referer": "http://pay.example/sw.js", "Origin": "http://pay.example" });
+        beside.asks_with("of-the-worker", "sw", HERE, "Fetch", Some("n1"), says);
+        none_let(&mut beside, "of-the-worker").await;
+    }
+
+    // A window of the web can lead the page that opened it elsewhere, but to no machine of its
+    // person's network.
+    #[tokio::test]
+    async fn a_window_of_the_web_leads_the_page_that_opened_it_to_no_machine() {
+        let mut beside = Beside::new();
+        beside
+            .state
+            .known()
+            .reaches
+            .insert("192.168.1.1".to_owned());
+        popup(&beside, "page");
+        beside.asks("to-pay", "pop", PAY, "Document", Some("pay"));
+        at(&beside, "sp", "pop", PAY, "pay");
+        post(
+            &beside,
+            "router",
+            "page",
+            "http://192.168.1.1/apply",
+            "r",
+            json!({ "Origin": "null" }),
+        );
+        none_let(&mut beside, "router").await;
+    }
+
+    // Nor does a window nobody says who opened.
+    #[tokio::test]
+    async fn a_window_nobody_says_who_opened_goes_to_no_machine() {
+        let mut beside = Beside::new();
+        beside
+            .state
+            .known()
+            .reaches
+            .insert("192.168.1.1".to_owned());
+        beside.asks("to-pay", "page", PAY, "Document", Some("pay"));
+        beside.is_at("page", PAY, "pay");
+        let target = json!({ "targetId": "pop", "type": "page", "url": "", "title": "" });
+        beside.hear(
+            None,
+            "Target.attachedToTarget",
+            json!({ "sessionId": "sp", "targetInfo": target }),
+        );
+        post(
+            &beside,
+            "router",
+            "pop",
+            "http://192.168.1.1/apply",
+            "r",
+            json!({ "Origin": "null" }),
+        );
+        none_let(&mut beside, "router").await;
+    }
+
+    // A frame that is taken away before its page is said to be there had it nonetheless.
+    #[tokio::test]
+    async fn a_frame_of_the_web_taken_away_as_it_comes_asks_nothing_here() {
+        let mut beside = Beside::new();
+        attach_frame(&beside, "s", "f1", "page");
+        beside.asks("to-pay", "f1", PAY, "Document", Some("pay"));
+        beside.hear(
+            Some("s"),
+            "Page.frameDetached",
+            json!({ "frameId": "f1", "reason": "remove" }),
+        );
+        let says = json!({ "Referer": "http://pay.example/", "Origin": "http://pay.example" });
+        beside.asks_with("breath", "f1", HERE, "Ping", None, says);
+        none_let(&mut beside, "breath").await;
+    }
+    #[derive(Debug)]
+    struct Files(std::sync::Mutex<Vec<String>>);
+    impl Project for Files {
+        fn file(
+            &self,
+            path: String,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<u8>, NoFile>> + Send>>
+        {
+            self.0.lock().unwrap().push(path);
+            Box::pin(async { Ok(b"x".to_vec()) })
+        }
+    }
+
+    // The project's files are for the agent's own pages, and for no page of the web on its way.
+    #[tokio::test]
+    async fn a_page_of_the_web_is_given_no_file_of_the_project_as_it_comes() {
+        let beside = Beside::new();
+        let files = std::sync::Arc::new(Files(std::sync::Mutex::default()));
+        beside.state.known().project = Some(files.clone());
+        beside.asks("to-pay", "page", PAY, "Document", Some("pay"));
+        let says = json!({ "Referer": "http://pay.example/" });
+        beside.asks_with(
+            "file",
+            "page",
+            "http://project.localhost/secret.js",
+            "Script",
+            Some("n1"),
+            says,
+        );
+        assert!(
+            files.0.lock().unwrap().is_empty(),
+            "GIVEN: {:?}",
+            files.0.lock().unwrap()
+        );
+    }
+
+    // What waits for the browser to say who asked is decided in time though it says nothing more.
+    #[tokio::test]
+    async fn what_waits_is_decided_though_nothing_more_happens() {
+        let mut beside = Beside::new();
+        beside.is_at("page", PAY, "pay");
+        beside.asks("unsaid", "page", HERE, "Fetch", Some("n1"));
+        tokio::time::sleep(SAYS_BY_WHICH + Duration::from_secs(1)).await;
+        let became = beside.became().await;
+        assert_eq!(became, [of("unsaid", false)], "HELD STILL");
+    }
+
+    // A frame of another process goes with the page it was in, whichever is heard of first.
+    #[tokio::test]
+    async fn a_frame_told_of_apart_goes_with_its_page() {
+        // A frame of another process is gone after its page is.
+        let beside = Beside::new();
+        beside.is_at("page", PAY, "pay");
+        attach_frame(&beside, "s", "f1", "page");
+        let target = json!({ "targetId": "f1", "type": "iframe", "url": "", "title": "" });
+        beside.hear(
+            Some("s"),
+            "Target.attachedToTarget",
+            json!({ "sessionId": "s2", "targetInfo": target }),
+        );
+        at(&beside, "s2", "f1", "http://ads.example/", "ad");
+        beside.is_at("page", "http://localhost:8130/shop", "own2");
+        beside.hear(
+            Some("s"),
+            "Target.detachedFromTarget",
+            json!({ "sessionId": "s2" }),
+        );
+        long_ago(&beside);
+        let known = beside.state.known();
+        assert!(
+            !known.is_the_web_about(),
+            "ABOUT: {:?} {:?}",
+            known.frames,
+            known.coming
+        );
+    }
+
+    // A shared worker of the web is about until it ends, and not after.
+    #[tokio::test]
+    async fn a_shared_worker_of_the_web_that_ended_is_about_no_more() {
+        let beside = Beside::new();
+        beside.is_at("page", PAY, "pay");
+        let info =
+            json!({ "targetId": "sh", "type": "shared_worker", "url": "http://pay.example/sh.js" });
+        beside.hear(
+            None,
+            "Target.attachedToTarget",
+            json!({ "sessionId": "w", "targetInfo": info }),
+        );
+        beside.hear(
+            None,
+            "Target.detachedFromTarget",
+            json!({ "sessionId": "w" }),
+        );
+        beside.is_at("page", "http://localhost:8130/shop", "own2");
+        long_ago(&beside);
+        let known = beside.state.known();
+        assert!(
+            !known.is_the_web_about(),
+            "ABOUT: {:?} {:?}",
+            known.frames,
+            known.coming
+        );
+    }
+
+    // Nor are they for a worker of one.
+    #[tokio::test]
+    async fn a_worker_of_the_web_is_given_no_file_of_the_project() {
+        let beside = Beside::new();
+        let files = std::sync::Arc::new(Files(std::sync::Mutex::default()));
+        beside.state.known().project = Some(files.clone());
+        beside.is_at("page", PAY, "pay");
+        sw(&beside, None, "w-root", "http://pay.example/sw.js");
+        sw(&beside, Some("s"), "w-page", "http://pay.example/sw.js");
+        beside.hear(
+            Some("s"),
+            "Target.detachedFromTarget",
+            json!({ "sessionId": "w-page" }),
+        );
+        let says = json!({ "Referer": "http://pay.example/sw.js" });
+        beside.asks_with(
+            "file",
+            "sw",
+            "http://project.localhost/secret.json",
+            "Fetch",
+            Some("n1"),
+            says,
+        );
+        assert!(
+            files.0.lock().unwrap().is_empty(),
+            "GIVEN: {:?}",
+            files.0.lock().unwrap()
+        );
+    }
+
+    // A frame can lead the page it is in as a window leads its opener, and no further.
+    #[tokio::test]
+    async fn a_frame_of_the_web_leads_the_page_it_is_in_to_no_machine() {
+        let mut beside = Beside::new();
+        beside
+            .state
+            .known()
+            .reaches
+            .insert("192.168.1.1".to_owned());
+        attach_frame(&beside, "s", "f1", "page");
+        beside.asks("to-pay", "f1", PAY, "Document", Some("pay"));
+        at(&beside, "s", "f1", PAY, "pay");
+        post(
+            &beside,
+            "router",
+            "page",
+            "http://192.168.1.1/apply",
+            "r",
+            json!({ "Origin": "null" }),
+        );
+        none_let(&mut beside, "router").await;
+    }
+
+    // A page that has nothing said of it, `Referrer-Policy: no-referrer`, makes workers from files as
+    // any does: the browser says which page makes one.
+    #[tokio::test]
+    async fn a_worker_is_made_from_a_file_by_its_own_page_that_says_nothing_of_itself() {
+        let mut beside = Beside::new();
+        attach_frame(&beside, "s", "f1", "page");
+        at(&beside, "s", "f1", PAY, "pay");
+        for (name, by) in [
+            (
+                "own",
+                json!({ "type": "other", "url": "http://localhost:8130/shop" }),
+            ),
+            ("theirs", json!({ "type": "other", "url": PAY })),
+            (
+                "script",
+                json!({ "type": "script", "url": "http://localhost:8130/shop" }),
+            ),
+            ("nobodys", json!({ "type": "other" })),
+        ] {
+            beside.hear(
+                Some("s"),
+                "Network.requestWillBeSent",
+                json!({ "requestId": name, "loaderId": "", "type": "Script", "initiator": by,
+                        "request": { "url": HERE, "method": "GET" } }),
+            );
+            beside.asks(name, "page", HERE, "Other", Some(name));
+        }
+        assert_eq!(
+            beside.became().await,
+            [
+                of("own", true),
+                of("theirs", false),
+                of("script", false),
+                of("nobodys", false)
+            ]
+        );
+    }
+
+    // A worker several pages share is told of in the browser's name and in none's: what it asks for
+    // is let where it is of the agent's own pages, by its address.
+    #[tokio::test]
+    async fn a_shared_worker_of_its_own_pages_asks_here() {
+        let mut beside = Beside::new();
+        beside.is_at("page", PAY, "pay");
+        for (name, url) in [
+            ("own", "blob:http://localhost:8130/0"),
+            ("theirs", "blob:http://pay.example/0"),
+            ("nobodys", "data:text/javascript,1"),
+        ] {
+            let info = json!({ "targetId": name, "type": "shared_worker", "url": url });
+            let session = format!("s-{name}");
+            let attached = json!({ "sessionId": session, "targetInfo": info });
+            beside.hear(None, "Target.attachedToTarget", attached);
+            beside.asks(name, name, HERE, "Fetch", Some(name));
+            sent(&beside, &session, name, "");
+        }
+        assert_eq!(
+            beside.became().await,
+            [of("own", true), of("theirs", false), of("nobodys", false)]
+        );
+    }
+
+    // A person who has the browser goes to a machine of theirs by its address, with a page of the web
+    // about or not, and the agent's own step goes where it says.
+    #[tokio::test]
+    async fn a_step_and_a_person_go_to_a_machine_by_its_address() {
+        let mut beside = Beside::new();
+        beside
+            .state
+            .known()
+            .reaches
+            .insert("192.168.1.1".to_owned());
+        beside.is_at("page", PAY, "pay");
+        let router = "http://192.168.1.1/";
+        beside.asks("led", "page", router, "Document", Some("n0"));
+        beside.state.known().hands = Some(Hands {
+            goes_to: Some(format!("{router}#lan")),
+            ..Hands::default()
+        });
+        beside.asks("by-hand", "page", router, "Document", Some("n1"));
+        {
+            let mut known = beside.state.known();
+            known.hands = None;
+            known.departs = known.page_of(Some("s"));
+            known.goes_to = Some(router.to_owned());
+        }
+        beside.asks("by-step", "page", router, "Document", Some("n2"));
+        let became = beside.became().await;
+        assert_eq!(
+            became,
+            [of("led", false), of("by-hand", true), of("by-step", true)]
+        );
+    }
+
+    // What says that it is asked for from elsewhere is believed though no page of the web is known to
+    // be about.
+    #[tokio::test]
+    async fn what_says_it_is_of_the_web_is_not_let_though_none_is_about() {
+        let mut beside = Beside::new();
+        let says = json!({ "Origin": "http://pay.example" });
+        beside.asks_with("unheard-of", "page", HERE, "Fetch", Some("n1"), says);
+        beside.asks("its-own", "page", HERE, "Fetch", Some("n2"));
+        assert_eq!(
+            beside.became().await,
+            [of("unheard-of", false), of("its-own", true)]
+        );
     }
 
     #[test]

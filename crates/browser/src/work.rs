@@ -330,7 +330,10 @@ impl Browser {
         let state = Arc::new(State::new(whose));
         state.known().project = project;
         let heard = Arc::clone(&state);
-        let wire = Wire::open(from, to, move |wire, event| heard.hear(wire, &event));
+        let wire = Wire::open(from, to, move |wire, event| {
+            heard.hear(wire, &event);
+            State::looks_again(&heard, wire);
+        });
         let browser = Self {
             wire,
             state,
@@ -405,8 +408,8 @@ impl Browser {
                 held.fail(&self.wire);
             }
             known.gives_up_going(&self.wire, |_| true);
-            for (_, asks) in std::mem::take(&mut known.by_which) {
-                if let Some(request) = asks["requestId"].as_str() {
+            for asks in std::mem::take(&mut known.by_which) {
+                if let Some(request) = asks.said["requestId"].as_str() {
                     stop(&self.wire, request);
                 }
             }
@@ -1157,7 +1160,7 @@ impl Browser {
     fn is_still(&self) -> bool {
         let known = self.state.known();
         !known.is_held()
-            && known.by_which.is_empty()
+            && (known.by_which.iter()).all(|asks| known.is_its_own() && asks.is_late())
             && known
                 .here()
                 .is_none_or(|tab| tab.loading.is_empty() && tab.waiting() == 0 && !tab.coming)

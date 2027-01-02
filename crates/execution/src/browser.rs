@@ -266,8 +266,9 @@ const ALWAYS: [&str; 17] = [
     "--password-store=basic",
     // A page that is left is gone, and what runs in it with it. And a sandboxed frame made of its
     // page's own words is of that page's process: in one of its own its scripts run before anybody
-    // hears that it is there.
-    "--disable-features=BackForwardCache,IsolateSandboxedIframes",
+    // hears that it is there. And no page has the browser pay: it asks whatever address a page names
+    // whether it takes payments, itself, and tells nobody that it does.
+    "--disable-features=BackForwardCache,IsolateSandboxedIframes,WebPayments",
     "--hide-scrollbars",
 ];
 

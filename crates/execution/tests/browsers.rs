@@ -1082,6 +1082,11 @@ fn a_script_runs_in_the_page_and_what_it_comes_to_is_told() {
             ("document.querySelector('nothing')", "null"),
             ("undefined", "undefined"),
             ("NaN", "NaN"),
+            // What would have the browser ask an address of a page's choosing itself, unheard.
+            (
+                "[isSecureContext, typeof PaymentRequest].join()",
+                "true,undefined",
+            ),
         ] {
             let told = worked.told(run(code)).await;
             assert!(told.contains(came), "{code}: {told}");

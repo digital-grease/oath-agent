@@ -108,7 +108,8 @@ impl Wire {
         wire
     }
 
-    fn weak(&self) -> Listening {
+    /// The same, held by one who does not keep it going.
+    pub(crate) fn weak(&self) -> Listening {
         Listening {
             next: Arc::clone(&self.next),
             waiting: Arc::clone(&self.waiting),
@@ -197,14 +198,14 @@ impl Wire {
 }
 
 /// The conversation as its reader holds it.
-struct Listening {
+pub(crate) struct Listening {
     next: Arc<AtomicU64>,
     waiting: Arc<Mutex<Waiting>>,
     saying: mpsc::WeakUnboundedSender<Vec<u8>>,
 }
 
 impl Listening {
-    fn wire(&self) -> Option<Wire> {
+    pub(crate) fn wire(&self) -> Option<Wire> {
         Some(Wire {
             next: Arc::clone(&self.next),
             waiting: Arc::clone(&self.waiting),
